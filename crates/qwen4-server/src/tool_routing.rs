@@ -1,20 +1,15 @@
-//! Generic tool request routing, privacy contracts, and lossless JSON schema structural lookahead.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::extension::{DefaultRequestExtension, RequestExtension};
 
-/// Default tool release tag when a caller omits an explicit release header or body field.
 pub const DEFAULT_TOOL_RELEASE: &str = "1.0.0";
 
-/// Default HTTP request header prefix used by Perence (`x-perence-*`).
 pub const HEADER_PREFIX: &str = "x-perence-";
 
 const HEADER_TOOL_SUFFIX: &str = "tool";
 const HEADER_RELEASE_SUFFIX: &str = "release";
 
-/// Normalized tool identifier (`x-perence-tool`, `metadata.tool`, or custom classifier output).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ToolId(pub String);
 
@@ -36,7 +31,6 @@ impl ToolId {
     }
 }
 
-/// Resolved tool + release routing hint for selecting a `.q4state` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestToolHint {
     pub tool: ToolId,
@@ -51,7 +45,6 @@ impl RequestToolHint {
         }
     }
 
-    /// Parses `x-perence-tool` and `x-perence-release` (plus any extension aliases) from HTTP headers.
     pub fn from_headers_with_ext<'a, I>(headers: I, ext: &dyn RequestExtension) -> Option<Self>
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -64,7 +57,6 @@ impl RequestToolHint {
         })
     }
 
-    /// Parses `x-perence-tool` and `x-perence-release` from HTTP request headers (case-insensitive).
     pub fn from_headers<'a, I>(headers: I) -> Option<Self>
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -72,8 +64,6 @@ impl RequestToolHint {
         Self::from_headers_with_ext(headers, &DefaultRequestExtension)
     }
 
-    /// Parses tool and release hints from an OpenAI chat completion request body
-    /// (`metadata`, `extra_body`, `user`, or extension system-prompt classifier fallback).
     pub fn from_openai_body_with_ext(body: &Value, ext: &dyn RequestExtension) -> Option<Self> {
         let (explicit_tool, explicit_release) = extract_body_explicit_parts(body);
         if let Some(tool) = explicit_tool {
@@ -90,13 +80,10 @@ impl RequestToolHint {
         Some(detected)
     }
 
-    /// Parses tool and release hints from an OpenAI chat completion request body using the default extension.
     pub fn from_openai_body(body: &Value) -> Option<Self> {
         Self::from_openai_body_with_ext(body, &DefaultRequestExtension)
     }
 
-    /// Resolves the tool hint in strict priority order:
-    /// HTTP headers > OpenAI body (`metadata` / `extra_body` / `user`) > extension prompt classifier.
     pub fn resolve_with_ext<'a, I>(
         headers: I,
         body: Option<&Value>,
@@ -135,7 +122,6 @@ impl RequestToolHint {
         })
     }
 
-    /// Resolves the tool hint using [`DefaultRequestExtension`].
     pub fn resolve<'a, I>(
         headers: I,
         body: Option<&Value>,
@@ -157,8 +143,6 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
     }
 }
 
-/// Returns `true` when HTTP header `name` matches `<prefix><suffix>` for either the default
-/// `x-perence-` prefix or any alias prefix provided by `ext`.
 pub(crate) fn header_matches_suffix(name: &str, suffix: &str, ext: &dyn RequestExtension) -> bool {
     for prefix in std::iter::once(HEADER_PREFIX).chain(ext.header_prefix_aliases().iter().copied()) {
         if name.len() == prefix.len() + suffix.len()
@@ -287,7 +271,6 @@ fn extract_system_prompt_from_body(body: &Value) -> Option<String> {
     None
 }
 
-/// Expected JSON value category for a schema property, used only to open unambiguous delimiters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum JsonValueKind {
     String,
@@ -298,7 +281,6 @@ pub enum JsonValueKind {
     Any,
 }
 
-/// Ordered property specification inside a top-level JSON object schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonFieldSpec {
     pub name: String,
@@ -314,14 +296,10 @@ impl JsonFieldSpec {
     }
 }
 
-/// Formatting preference for speculative JSON structural delimiters (auto-detected from prefix when possible).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonFormattingStyle {
-    /// Standard single-line spaced JSON (`": "`, `", "`).
     Spaced,
-    /// Compact JSON (`":"`, `","`).
     Compact,
-    /// Pretty-printed multi-line JSON with `indent_spaces` spaces per nesting depth.
     Pretty { indent_spaces: usize },
 }
 
@@ -331,7 +309,6 @@ impl Default for JsonFormattingStyle {
     }
 }
 
-/// Single property specification inside a recursive [`JsonSchemaNode::Object`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonObjectField {
     pub name: String,
@@ -339,31 +316,22 @@ pub struct JsonObjectField {
     pub schema: JsonSchemaNode,
 }
 
-/// Recursive JSON Schema AST used for lossless structural lookahead across arbitrary nesting depths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonSchemaNode {
-    /// JSON object schema with ordered properties (`required` first, then remaining) and optional
-    /// schema for dynamic keys (`additionalProperties`).
     Object {
         fields: Vec<JsonObjectField>,
         additional_properties: Option<Box<JsonSchemaNode>>,
     },
-    /// JSON array schema with optional element schema (`items`).
     Array { items: Option<Box<JsonSchemaNode>> },
-    /// Single unambiguous JSON literal value derived from `"const"` or a 1-element `"enum"`.
     Constant {
         kind: JsonValueKind,
         literal: String,
     },
-    /// String value restricted to two or more options (`"enum": ["important", "minor", ...]`):
-    /// the opening quote is unambiguous and a typed prefix completes once it matches one option.
     StringEnum(Vec<String>),
-    /// Primitive or open-ended value (`string`, `number`/`integer`, `boolean`, or `any`/nullable).
     Primitive(JsonValueKind),
 }
 
 impl JsonSchemaNode {
-    /// Parses a JSON Schema value recursively into a [`JsonSchemaNode`] tree.
     pub fn from_schema(schema: &Value) -> Self {
         let Some(obj) = schema.as_object() else {
             return Self::Primitive(JsonValueKind::Any);
@@ -396,7 +364,6 @@ impl JsonSchemaNode {
                 if arr.len() == 1 {
                     arr[0].as_str()
                 } else {
-                    // Multi-type union such as `["string", "null"]`: opener is ambiguous.
                     return Self::Primitive(JsonValueKind::Any);
                 }
             }
@@ -557,21 +524,13 @@ impl PartialEq for ScanCache {
 
 impl Eq for ScanCache {}
 
-/// Lightweight, 100%-lossless recursive speculative structural literal planner for JSON outputs.
-///
-/// Candidate tokens proposed here are verified identically to MTP by the target model, so any
-/// mismatch is safely rejected at zero accuracy cost while exact structural matches skip decode steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonSchemaLookahead {
     fields: Vec<JsonFieldSpec>,
     root: JsonSchemaNode,
     default_style: JsonFormattingStyle,
     close_after_all_fields: bool,
-    /// Also drafts likely (not forced) steps: an array's first element opener, `]` after one
-    /// scalar element, and the next optional key once an optional key was written. Each guess
-    /// is still verified, so a wrong one only costs the draft.
     eager: bool,
-    /// Verbatim text the model is likely to copy, for suffix-matcher seeding.
     seeds: Vec<String>,
     cache: ScanCache,
 }
@@ -616,8 +575,6 @@ impl JsonSchemaLookahead {
         )
     }
 
-    /// Builds a lookahead planner directly from a [`JsonSchemaNode::Object`] tree, preserving the
-    /// exact declared field ordering inside `root`.
     pub fn from_root_schema(root: JsonSchemaNode) -> Option<Self> {
         let fields = match &root {
             JsonSchemaNode::Object { fields, .. } if !fields.is_empty() => fields
@@ -647,27 +604,20 @@ impl JsonSchemaLookahead {
         self
     }
 
-    /// Enables drafting likely, not only forced, steps (see the `eager` field).
     pub fn with_eager_drafting(mut self, eager: bool) -> Self {
         self.eager = eager;
         self
     }
 
-    /// Keeps the hints' verbatim seed fragments as [`Self::seed_fragments`].
     pub fn with_schema_hints(mut self, hints: &SchemaHints) -> Self {
         self.seeds = hints.seed_fragments();
         self
     }
 
-    /// Verbatim text the model is likely to copy, for seeding a [`SuffixDraftMatcher`].
     pub fn seed_fragments(&self) -> Vec<String> {
         self.seeds.clone()
     }
 
-    /// Builds a recursive lookahead planner from a JSON Schema object (`type == "object"` with `"properties"`).
-    ///
-    /// Properties listed in `"required"` are ordered first in their declared order, followed by
-    /// any remaining properties from `"properties"`, recursively across nested objects and arrays.
     pub fn from_json_schema(schema: &Value) -> Option<Self> {
         let obj = schema.as_object()?;
         if let Some(ty) = obj.get("type").and_then(Value::as_str)
@@ -684,9 +634,6 @@ impl JsonSchemaLookahead {
         Self::from_root_schema(root)
     }
 
-    /// Builds a recursive lookahead planner from an OpenAI `response_format` JSON object
-    /// (`{"type": "json_schema", "json_schema": {"schema": {...}}}`), consulting `ext` to decide
-    /// whether a named schema should use compact formatting and eager array drafting.
     pub fn from_response_format_with_ext(
         response_format: &Value,
         ext: &dyn RequestExtension,
@@ -714,22 +661,14 @@ impl JsonSchemaLookahead {
         })
     }
 
-    /// Builds a recursive lookahead planner from an OpenAI `response_format` JSON object using
-    /// [`DefaultRequestExtension`].
     pub fn from_response_format(response_format: &Value) -> Option<Self> {
         Self::from_response_format_with_ext(response_format, &DefaultRequestExtension)
     }
 
-    /// Alias for [`Self::propose_next_literal`].
     pub fn next_literal(&self, generated_prefix: &str) -> Option<String> {
         self.propose_next_literal(generated_prefix)
     }
 
-    /// Post-MTP speculative lookahead: predicts the exact structural literal immediately following
-    /// `generated_prefix` concatenated with a speculative `candidate_suffix`.
-    ///
-    /// Reuses the cached incremental scanner state for `generated_prefix` so repeated candidate
-    /// evaluations do O(delta) work without mutating or re-scanning the committed prefix.
     pub fn next_literal_for_candidate(
         &self,
         generated_prefix: &str,
@@ -750,8 +689,6 @@ impl JsonSchemaLookahead {
         self.propose_from_cursor(&candidate_cursor)
     }
 
-    /// Proposes the next structural literal directly from an externally maintained
-    /// [`JsonLookaheadCursor`] with zero prefix re-scanning.
     pub fn next_literal_from_cursor(&self, cursor: &JsonLookaheadCursor) -> Option<String> {
         if !self.is_plannable() {
             return None;
@@ -759,8 +696,6 @@ impl JsonSchemaLookahead {
         self.propose_from_cursor(cursor)
     }
 
-    /// Proposes the next structural literal from an externally maintained [`JsonLookaheadCursor`]
-    /// followed by a speculative `candidate_suffix` without mutating `cursor`.
     pub fn next_literal_from_cursor_with_candidate(
         &self,
         cursor: &JsonLookaheadCursor,
@@ -777,8 +712,6 @@ impl JsonSchemaLookahead {
         self.propose_from_cursor(&candidate)
     }
 
-    /// Builds a compact-JSON planner for one XML tool-call parameter value whose schema is an
-    /// object (with fields or `additionalProperties`) or an array.
     fn for_tool_parameter(root: JsonSchemaNode) -> Option<Self> {
         let fields = match &root {
             JsonSchemaNode::Object { fields, .. } => fields
@@ -799,7 +732,6 @@ impl JsonSchemaLookahead {
         })
     }
 
-    /// A planner can draft when its root declares fields, dynamic keys, or array items.
     fn is_plannable(&self) -> bool {
         !self.fields.is_empty()
             || matches!(
@@ -815,14 +747,10 @@ impl JsonSchemaLookahead {
         &self.fields
     }
 
-    /// Returns the parsed recursive root [`JsonSchemaNode`].
     pub fn root_schema(&self) -> &JsonSchemaNode {
         &self.root
     }
 
-    /// Proposes the exact next JSON structural literal string if `generated_prefix` ends at an
-    /// unambiguous JSON structural position (at any nesting depth or mid-key BPE boundary);
-    /// returns `None` everywhere else.
     pub fn propose_next_literal(&self, generated_prefix: &str) -> Option<String> {
         if !self.is_plannable() {
             return None;
@@ -832,7 +760,6 @@ impl JsonSchemaLookahead {
         self.propose_from_cursor(&cache.cursor)
     }
 
-    /// Encodes the proposed structural literal (if any) into at most `max_tokens` speculative token IDs.
     pub fn propose_next_tokens<F>(
         &self,
         generated_prefix: &str,
@@ -853,9 +780,6 @@ impl JsonSchemaLookahead {
         tokens
     }
 
-    /// Chains [`Self::propose_next_literal`] across every deterministic step: an enum or
-    /// constant string completion carries on into the `",\n  "next_key": "` transition and the
-    /// next value opener, stopping at the first position the model must choose freely.
     pub fn propose_chained_literal(&self, generated_prefix: &str) -> Option<String> {
         if !self.is_plannable() {
             return None;
@@ -868,7 +792,6 @@ impl JsonSchemaLookahead {
         self.chain_from_cursor(cursor)
     }
 
-    /// [`Self::propose_chained_literal`] from an externally maintained cursor, without mutating it.
     pub fn next_chained_literal_from_cursor(&self, cursor: &JsonLookaheadCursor) -> Option<String> {
         if !self.is_plannable() {
             return None;
@@ -876,9 +799,6 @@ impl JsonSchemaLookahead {
         self.chain_from_cursor(cursor.clone())
     }
 
-    /// Like [`Self::propose_chained_literal`] but without the 8-step cap, stopping at
-    /// `max_chars` characters instead. Call it on committed text plus decoded DFlash2 drafts to
-    /// extend a draft block past 7 tokens.
     pub fn propose_chained_after(&self, committed_text: &str, max_chars: usize) -> Option<String> {
         if !self.is_plannable() || max_chars == 0 {
             return None;
@@ -951,7 +871,6 @@ impl JsonSchemaLookahead {
         let top_schema = schema_stack[top_idx];
         let style = resolve_effective_style(&detected, top_inline, self.default_style);
 
-        // Case 1: Inside a JSON string (BPE-boundary key completion or constant string completion).
         if scan.in_string {
             if scan.escaped {
                 return None;
@@ -978,7 +897,6 @@ impl JsonSchemaLookahead {
                 return Some(out);
             }
 
-            // Inside a string value: only complete if the schema forces a single exact constant string.
             if scan.string_truncated || scan.string_has_complex_escape {
                 return None;
             }
@@ -1006,7 +924,6 @@ impl JsonSchemaLookahead {
             return None;
         }
 
-        // Case 2: Outside a string, dispatch on the active container's state.
         match &top_frame.state {
             ContainerState::ObjExpectFirstKey { trailing_ws } => {
                 let JsonSchemaNode::Object { fields, .. } = top_schema? else {
@@ -1112,8 +1029,6 @@ impl JsonSchemaLookahead {
                 Some(format!("{rem_ws}{opener}"))
             }
             ContainerState::ArrAfterElem if self.eager => {
-                // Guess a single scalar element (such as one `evidence` reference). After an
-                // object element another one is as likely as `]`, so stop there.
                 let JsonSchemaNode::Array {
                     items: Some(item_schema),
                 } = top_schema?
@@ -1197,7 +1112,6 @@ impl JsonSchemaLookahead {
                 !has_any_required || wrote_optional,
             ) {
                 if trailing_ws.contains('\n') {
-                    // Model emitted a newline after value without a comma, which indicates closing `}`.
                     break;
                 }
                 out.push(',');
@@ -1226,8 +1140,6 @@ impl JsonSchemaLookahead {
                 break;
             }
             idx -= 1;
-            // After closing a child object inside an array, the array could either add another
-            // element or close with `]`, so stop deterministically at the child's closing brace.
             if stack[idx].kind != Container::Object {
                 break;
             }
@@ -1238,7 +1150,6 @@ impl JsonSchemaLookahead {
 }
 
 const MAX_CHAIN_DEPTH: usize = 8;
-/// Upper bound on chained single-step literals; 7 draft tokens never need more steps.
 const MAX_LITERAL_CHAIN_STEPS: usize = 8;
 const MAX_VALUE_STRING_CAPTURE_BYTES: usize = 128;
 
@@ -1487,7 +1398,6 @@ fn match_partial_key_field<'a>(
     next_unemitted_matching(fields, emitted_keys, |f| f.name.starts_with(key_prefix))
 }
 
-/// Returns the rest of the only `options` entry starting with a non-empty `typed` prefix.
 fn unique_enum_completion<'a>(options: &'a [String], typed: &str) -> Option<&'a str> {
     if typed.is_empty() {
         return None;
@@ -1524,8 +1434,6 @@ fn push_key_and_opener(
     push_value_opener(out, &field.schema, depth, style, chain_depth);
 }
 
-/// Appends the unambiguous structural opener (or constant literal) for `node` when nested inside a
-/// container at `parent_depth`. Returns `true` if at least one character was appended.
 fn push_value_opener(
     out: &mut String,
     node: &JsonSchemaNode,
@@ -1695,11 +1603,6 @@ impl OpeningFenceState {
     }
 }
 
-/// Incremental O(delta) JSON structural scanner cursor for [`JsonSchemaLookahead`].
-///
-/// Tolerates an optional leading Markdown code fence (` ```json\n ` / ` ```\r\n ` / ` ```\n `,
-/// including partial opening fences mid-token) and advances character-by-character so callers can
-/// scan only newly emitted token deltas instead of re-scanning the entire JSON prefix each step.
 #[derive(Debug, Clone, Default)]
 pub struct JsonLookaheadCursor {
     stack: Vec<ScanFrame>,
@@ -1748,7 +1651,6 @@ impl JsonLookaheadCursor {
         self.root_closed
     }
 
-    /// Advances the incremental JSON scanner over `delta` in O(`delta.len()`) time.
     pub fn advance(&mut self, delta: &str) {
         self.bytes_scanned += delta.len();
         if self.invalid {
@@ -1812,7 +1714,6 @@ impl JsonLookaheadCursor {
                 continue;
             }
 
-            // Outside string literal.
             if self.stack.is_empty() {
                 if !self.root_closed && self.fence != OpeningFenceState::Done {
                     match self.fence {
@@ -2152,9 +2053,6 @@ impl JsonLookaheadCursor {
         }
     }
 
-    /// Computes a non-mutating `(DetectedFormat, top_frame_inline)` view that accounts for
-    /// incomplete trailing whitespace at the end of the prefix (e.g. `"{\n  "` or
-    /// `"{\n  \"price\": {\n    "`) without baking partial indentation into incremental state.
     fn effective_detected_and_top_inline(&self) -> (DetectedFormat, Option<bool>) {
         let mut detected = self.detected.clone();
         let top_depth = self.stack.len();
@@ -2182,7 +2080,6 @@ impl JsonLookaheadCursor {
     }
 }
 
-/// Sentinel separating static boilerplate segments from live history in [`SuffixDraftMatcher`].
 const SUFFIX_SEGMENT_SENTINEL: i32 = i32::MIN;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -2220,20 +2117,12 @@ impl std::hash::BuildHasher for FastNgramBuildHasher {
     }
 }
 
-/// Result of a [`SuffixDraftMatcher::propose`] lookup: proposed continuation tokens and the
-/// matched n-gram order (`4`, `3`, or `0` when no `order >= 3` match exists).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuffixDraftMatch {
     pub tokens: Vec<i32>,
     pub order: usize,
 }
 
-/// Zero-weight, O(1)-lookup incremental 3-gram and 4-gram suffix draft matcher.
-///
-/// Indexes all 3-grams and 4-grams from optional static per-tool JSON boilerplate, the prompt,
-/// and newly emitted generated tokens as they arrive. Overwriting entries on each `push` gives
-/// strict recency priority while lookups check 4-grams before 3-grams (rejecting noisy `order < 3`
-/// matches completely) with zero heap allocations per decode round.
 #[derive(Debug, Clone)]
 pub struct SuffixDraftMatcher {
     corpus: Vec<i32>,
@@ -2250,8 +2139,6 @@ impl Default for SuffixDraftMatcher {
 }
 
 impl SuffixDraftMatcher {
-    /// Pre-allocates corpus and hash tables for `capacity` expected tokens so decode rounds
-    /// perform zero reallocations.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             corpus: Vec::with_capacity(capacity),
@@ -2268,11 +2155,6 @@ impl SuffixDraftMatcher {
         }
     }
 
-    /// Indexes a static boilerplate token sequence before live prompt/generated history starts.
-    ///
-    /// Separated by a sentinel so cross-boundary n-grams are never indexed and continuations
-    /// stop cleanly at the end of the boilerplate fragment. Any later prompt or generated
-    /// occurrence overrides boilerplate entries by recency.
     pub fn seed_boilerplate(&mut self, tokens: &[i32]) {
         if tokens.len() < 4 || self.live_start != self.corpus.len() {
             return;
@@ -2285,7 +2167,6 @@ impl SuffixDraftMatcher {
         self.live_start = self.corpus.len();
     }
 
-    /// Incrementally indexes one committed token in O(1) time.
     #[inline]
     pub fn push(&mut self, tok: i32) {
         if tok == SUFFIX_SEGMENT_SENTINEL {
@@ -2315,7 +2196,6 @@ impl SuffixDraftMatcher {
         self.run_len += 1;
     }
 
-    /// Incrementally indexes a slice of committed tokens in O(len) time.
     #[inline]
     pub fn push_slice(&mut self, tokens: &[i32]) {
         self.corpus.reserve(tokens.len());
@@ -2324,8 +2204,6 @@ impl SuffixDraftMatcher {
         }
     }
 
-    /// Computes the trailing up to 4 tokens of `[..live_history, cur_tok, ..existing_drafts]`
-    /// on the stack without allocating.
     #[inline]
     fn extract_tail(&self, cur_tok: i32, existing_drafts: &[i32]) -> ([i32; 4], usize) {
         let live = &self.corpus[self.live_start..];
@@ -2346,8 +2224,6 @@ impl SuffixDraftMatcher {
         (tail, tail_len)
     }
 
-    /// Looks up the longest `order >= 3` match (`4-gram > 3-gram`) for a pre-extracted tail,
-    /// returning `(cont_start, matched_order)`.
     #[inline]
     fn lookup_tail(&self, tail: [i32; 4], tail_len: usize) -> Option<(usize, usize)> {
         if tail_len == 4
@@ -2364,9 +2240,6 @@ impl SuffixDraftMatcher {
         None
     }
 
-    /// Zero-allocation O(1) peek: returns the matched n-gram order (`4`, `3`, or `0`) for
-    /// `[..live_history, cur_tok, ..existing_drafts]` when at least one non-sentinel continuation
-    /// token is available.
     #[inline]
     pub fn peek_match_order(&self, cur_tok: i32, existing_drafts: &[i32]) -> usize {
         let (tail, tail_len) = self.extract_tail(cur_tok, existing_drafts);
@@ -2390,8 +2263,6 @@ impl SuffixDraftMatcher {
         }
     }
 
-    /// Zero-allocation O(1) lookup: appends up to `max_extra` continuation tokens into `out`
-    /// and returns the matched n-gram order (`4`, `3`, or `0` when no `order >= 3` match exists).
     pub fn propose_into(
         &self,
         cur_tok: i32,
@@ -2411,8 +2282,6 @@ impl SuffixDraftMatcher {
         if out.len() > before { order } else { 0 }
     }
 
-    /// Zero-allocation in-place extension of `drafts` up to `max_total_drafts`, returning the
-    /// matched n-gram order (`4`, `3`, or `0` when no tokens were appended).
     pub fn extend_drafts_in_place(
         &self,
         cur_tok: i32,
@@ -2432,7 +2301,6 @@ impl SuffixDraftMatcher {
         if drafts.len() > before { order } else { 0 }
     }
 
-    /// Convenience wrapper returning a [`SuffixDraftMatch`] with up to `max_extra` tokens.
     pub fn propose(
         &self,
         cur_tok: i32,
@@ -2445,8 +2313,6 @@ impl SuffixDraftMatcher {
     }
 }
 
-/// Optional static structural boilerplate supplied by a [`RequestExtension`] profile for
-/// pre-seeding [`SuffixDraftMatcher`] (prompt and generated tokens always override by recency).
 pub fn static_tool_json_boilerplate_with_ext(
     tool: &ToolId,
     ext: &dyn RequestExtension,
@@ -2462,36 +2328,23 @@ const XML_FUNCTION_CLOSE: &str = "</function>";
 const XML_PARAMETER_OPEN: &str = "<parameter=";
 const XML_PARAMETER_CLOSE: &str = "</parameter>";
 const THINK_CLOSE: &str = "</think>";
-/// Whitespace Qwen4 emits between `</think>` and the turn's `<tool_call>`.
 const THINK_TO_TOOL_CALL_GAP: &str = "\n\n";
-/// What follows `<tool_call>` before the function name.
 const XML_FUNCTION_HEADER: &str = "\n<function=";
-/// What follows the last `</parameter>` (or an argument-less `<function=NAME>`).
 const XML_CALL_TAIL: &str = "\n</function>\n</tool_call>";
-/// Step cap for [`ToolCallGrammarDrafter::propose_chained_after`]; `max_chars` is the real bound.
 const MAX_EXTENDED_CHAIN_STEPS: usize = 64;
 
-/// Optional request-scoped schema knowledge (`perence_schema_hints`) used to pre-seed
-/// [`ToolCallGrammarDrafter`] and [`SuffixDraftMatcher`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SchemaHints {
-    /// Tool function name the model is expected to call next.
     pub expected_tool: Option<String>,
-    /// Optional target function name whose object parameter receives `object_fields`.
     pub target_function: Option<String>,
-    /// Optional target object parameter name (defaults to `"item"` when `target_function` is set).
     pub target_object_param: Option<String>,
-    /// Dynamic object field names, in preferred order.
     pub object_fields: Vec<String>,
-    /// Fixed enum options per field path (`/condition` or `condition`).
     pub enum_options: std::collections::BTreeMap<String, Vec<String>>,
-    /// Verbatim text fragments the model is likely to copy into structured output.
     pub seed_fragments: Vec<String>,
 }
 
 impl SchemaHints {
-    /// Non-empty verbatim text fragments for suffix-matcher seeding.
     pub fn seed_fragments(&self) -> Vec<String> {
         self.seed_fragments
             .iter()
@@ -2511,9 +2364,7 @@ impl SchemaHints {
 #[derive(Debug, Clone)]
 struct ToolFunctionGrammar {
     name: String,
-    /// Parameters in schema order (`required` first, then the remaining properties).
     params: Vec<JsonObjectField>,
-    /// Compact JSON planner per parameter whose value is an object or array.
     json: Vec<Option<JsonSchemaLookahead>>,
 }
 
@@ -2534,7 +2385,6 @@ impl ToolFunctionGrammar {
         self.params.iter().position(|p| p.name == name)
     }
 
-    /// The unambiguous start of a parameter's value right after `<parameter=KEY>\n`.
     fn value_opener(&self, idx: usize) -> String {
         self.json[idx]
             .as_ref()
@@ -2542,8 +2392,6 @@ impl ToolFunctionGrammar {
             .unwrap_or_default()
     }
 
-    /// The literal after a closed parameter: the next unemitted parameter after the last one
-    /// written (tool-call arguments are written forward in schema order), or the call tail.
     fn after_params_literal(&self, emitted: &[String]) -> String {
         let start = emitted
             .last()
@@ -2564,12 +2412,6 @@ impl ToolFunctionGrammar {
     }
 }
 
-/// Lossless grammar drafter for Qwen4's XML tool calls, built from OpenAI-style `tools`.
-///
-/// Once `<function=NAME>` is known it drafts the schema-ordered `<parameter=KEY>` openers and
-/// `</parameter>` closers, completes enum values, and delegates JSON-valued parameters to a
-/// compact [`JsonSchemaLookahead`]. Every proposal is verified by the target model like any
-/// other draft, so a wrong guess costs nothing.
 #[derive(Debug, Clone)]
 pub struct ToolCallGrammarDrafter {
     functions: Vec<ToolFunctionGrammar>,
@@ -2578,13 +2420,10 @@ pub struct ToolCallGrammarDrafter {
 }
 
 impl ToolCallGrammarDrafter {
-    /// Builds the drafter from an OpenAI `tools` array (`[{"type":"function","function":{...}}]`).
     pub fn from_openai_tools(tools: &Value) -> Option<Self> {
         Self::from_openai_tools_with_eager(tools, &[])
     }
 
-    /// Builds the drafter from an OpenAI `tools` array, enabling eager JSON parameter drafting
-    /// on function names listed in `eager_functions`.
     pub fn from_openai_tools_with_eager(tools: &Value, eager_functions: &[&str]) -> Option<Self> {
         let mut functions = Vec::new();
         for tool in tools.as_array()? {
@@ -2613,8 +2452,6 @@ impl ToolCallGrammarDrafter {
         })
     }
 
-    /// Applies request-scoped [`SchemaHints`]: expected tool name, dynamic object fields and
-    /// enum options on `target_function` (or `expected_tool`), and verbatim seed fragments.
     pub fn with_schema_hints(mut self, hints: &SchemaHints) -> Self {
         self.expected_tool = hints.expected_tool.clone();
         self.seeds = hints.seed_fragments();
@@ -2661,7 +2498,6 @@ impl ToolCallGrammarDrafter {
         self.functions.iter().map(|f| f.name.as_str()).collect()
     }
 
-    /// Parameter names of `function` in the order the drafter proposes them.
     pub fn parameter_order(&self, function: &str) -> Option<Vec<&str>> {
         self.function(function)
             .map(|f| f.params.iter().map(|p| p.name.as_str()).collect())
@@ -2671,7 +2507,6 @@ impl ToolCallGrammarDrafter {
         self.functions.iter().find(|f| f.name == name)
     }
 
-    /// The function to draft before its name is typed: the hinted tool, or the only tool.
     fn default_function(&self) -> Option<&ToolFunctionGrammar> {
         match &self.expected_tool {
             Some(name) => self.function(name),
@@ -2680,7 +2515,6 @@ impl ToolCallGrammarDrafter {
         }
     }
 
-    /// The function a partially typed name resolves to: the hinted tool, else a unique match.
     fn match_function(&self, typed: &str) -> Option<&ToolFunctionGrammar> {
         if let Some(expected) = self.default_function()
             && expected.name.starts_with(typed)
@@ -2695,8 +2529,6 @@ impl ToolCallGrammarDrafter {
         Some(only)
     }
 
-    /// Proposes the exact next literal of the open XML tool call at the end of
-    /// `generated_prefix`, or `None` outside a tool call or at an ambiguous position.
     pub fn propose_next_literal(&self, generated_prefix: &str) -> Option<String> {
         if let Some(envelope) = self.propose_hinted_envelope(generated_prefix) {
             return Some(envelope);
@@ -2770,9 +2602,6 @@ impl ToolCallGrammarDrafter {
         non_empty(wanted.strip_prefix(cursor)?.to_string())
     }
 
-    /// The rest of `</think>\n\n<tool_call>` while only that whitespace follows `</think>`. Only
-    /// with a hinted `expected_tool`: callers set it when the turn must end in that call, whereas
-    /// an unhinted request may answer in prose.
     fn propose_hinted_envelope(&self, generated_prefix: &str) -> Option<String> {
         self.expected_tool.as_ref()?;
         self.default_function()?;
@@ -2782,9 +2611,6 @@ impl ToolCallGrammarDrafter {
         Some(format!("{rest}{XML_TOOL_CALL_OPEN}"))
     }
 
-    /// Chains [`Self::propose_next_literal`] across every deterministic step, for example an
-    /// enum completion followed by the next `"key":` of a JSON parameter or the next
-    /// `</parameter>\n<parameter=KEY>\n` opener.
     pub fn propose_chained_literal(&self, generated_prefix: &str) -> Option<String> {
         let mut text = generated_prefix.to_string();
         for _ in 0..MAX_LITERAL_CHAIN_STEPS {
@@ -2796,9 +2622,6 @@ impl ToolCallGrammarDrafter {
         non_empty(text.split_off(generated_prefix.len()))
     }
 
-    /// Like [`Self::propose_chained_literal`] but bounded by `max_chars` characters instead of
-    /// 8 steps. Call it on committed text plus decoded DFlash2 drafts to extend a draft block
-    /// past 7 tokens.
     pub fn propose_chained_after(&self, committed_text: &str, max_chars: usize) -> Option<String> {
         let mut text = committed_text.to_string();
         let mut chars = 0;
@@ -2818,7 +2641,6 @@ impl ToolCallGrammarDrafter {
         ))
     }
 
-    /// Verbatim seed fragments from [`SchemaHints`], for suffix-matcher seeding.
     pub fn seed_fragments(&self) -> Vec<String> {
         self.seeds.clone()
     }
@@ -2867,7 +2689,6 @@ impl ToolCallGrammarDrafter {
             return Some(format!("{rest}{closing}"));
         }
 
-        // A value ending in a partial `</parameter>` (at least `</`) closes the parameter.
         let mut typed_at = value_region.rfind("</")?;
         if close.starts_with('\n') && value_region[..typed_at].ends_with('\n') {
             typed_at -= 1;
@@ -2875,8 +2696,6 @@ impl ToolCallGrammarDrafter {
         non_empty(closing.strip_prefix(&value_region[typed_at..])?.to_string())
     }
 
-    /// Structural fragments of every tool call plus [`Self::seed_fragments`], for
-    /// suffix-matcher seeding.
     pub fn boilerplate_fragments(&self) -> Vec<String> {
         let mut fragments = Vec::new();
         for function in &self.functions {
@@ -2902,7 +2721,6 @@ impl ToolCallGrammarDrafter {
         fragments
     }
 
-    /// Seeds `matcher` with [`Self::boilerplate_fragments`] encoded by `encode`.
     pub fn seed_suffix_matcher<F>(&self, matcher: &mut SuffixDraftMatcher, mut encode: F)
     where
         F: FnMut(&str) -> Vec<i32>,
@@ -2917,7 +2735,6 @@ fn non_empty(s: String) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-/// The first `max_chars` characters of `s`.
 fn truncate_chars(mut s: String, max_chars: usize) -> String {
     if let Some((cut, _)) = s.char_indices().nth(max_chars) {
         s.truncate(cut);
@@ -2925,8 +2742,6 @@ fn truncate_chars(mut s: String, max_chars: usize) -> String {
     s
 }
 
-/// Rewrites `["string", "null"]`-style types to the non-null type and drops `null` from enums,
-/// recursively, so eager drafting opens the non-null type directly (`null` is still accepted).
 fn draft_nullable_as_non_null(schema: &mut Value) {
     let Some(obj) = schema.as_object_mut() else {
         return;
@@ -2954,44 +2769,28 @@ fn draft_nullable_as_non_null(schema: &mut Value) {
     }
 }
 
-/// Largest verify batch (`B`): the committed token plus up to 7 drafts.
 pub const V14_MAX_BATCH_B: usize = 8;
-/// Most draft tokens a V14 verify round carries.
 pub const V14_MAX_DRAFT_TOKENS: usize = V14_MAX_BATCH_B - 1;
-/// MTP steps for open prose, where no grammar or suffix token is ready (`B = 3`).
 pub const V14_PROSE_MTP_STEPS: usize = 2;
-/// Verify batch cap when only 1 or 2 grammar/suffix tokens are ready.
 pub const V14_MID_BATCH_B: usize = 4;
-/// Most MTP steps the draft head runs in one round.
 pub const V14_MAX_MTP_STEPS: usize = 4;
-/// Grammar + suffix tokens from which MTP is skipped entirely (V12's `>= 3`: at 3 tokens
-/// `combine_v14_drafts` would discard most MTP drafts anyway, so the `216 us` MTP run is waste).
 const V14_SKIP_MTP_MIN_TOKENS: usize = 3;
 
-/// MTP draft steps and verify batch size for one round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct V14VerifyBudget {
     pub mtp_budget: usize,
     pub target_batch_b: usize,
 }
 
-/// One V14 verify round: deterministic grammar tokens, then suffix-copied tokens chained behind
-/// them, plus how many MTP drafts follow and the resulting verify batch size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V14DraftPlan {
-    /// `grammar_count` structural tokens followed by `suffix_count` suffix-matched tokens.
     pub draft_tokens: Vec<i32>,
     pub grammar_count: usize,
     pub suffix_count: usize,
-    /// MTP draft steps to run after `draft_tokens` (`0` skips the MTP head this round).
     pub mtp_budget: usize,
-    /// `1 + draft_tokens.len() + mtp_budget`, at most [`V14_MAX_BATCH_B`].
     pub target_batch_b: usize,
 }
 
-/// Adaptive verify batch: open prose stays at `B = 3` (2 MTP drafts) so it never pays the
-/// `B = 8` MoE expert cost, 1..2 grammar/suffix tokens cap at `B = 4`, and 3 or more skip MTP
-/// (and its draft time) entirely; the post-MTP extension then grows the batch toward `B = 8`.
 pub fn select_v14_verify_budget(grammar_count: usize, suffix_count: usize) -> V14VerifyBudget {
     let deterministic = (grammar_count + suffix_count).min(V14_MAX_DRAFT_TOKENS);
     let mtp_budget = match deterministic {
@@ -3014,16 +2813,6 @@ fn strip_think_prefix(raw: &str) -> &str {
     }
 }
 
-/// Plans one V14 verify round. The open XML tool call ([`ToolCallGrammarDrafter`]) or JSON
-/// output ([`JsonSchemaLookahead`]) supplies the chained structural literal, encoded by `encode`
-/// and capped at [`V14_MAX_DRAFT_TOKENS`]. Those speculated tokens then extend the suffix
-/// matcher's lookup tail, so prompt-copied seller words follow in the same round.
-///
-/// Without a grammar anchor, only an `order >= 4` suffix match may pre-fill and skip MTP; shorter
-/// 3-token matches collide frequently in long system prompts and are left to MTP + post-MTP
-/// extension instead.
-///
-/// `generated_text` is the committed output including `cur_tok`, the last committed token.
 pub fn plan_v14_chained_drafts<F>(
     generated_text: &str,
     cur_tok: i32,
@@ -3058,35 +2847,23 @@ where
     }
 }
 
-/// Inputs of [`extend_v14_drafts_post_mtp`].
 pub struct V14PostMtpCtx<'a> {
-    /// Committed output including `cur_tok`.
     pub committed_text: &'a str,
     pub cur_tok: i32,
-    /// `true` when the pre-MTP plan already produced a grammar literal this round.
     pub pre_grammar: bool,
     pub grammar: Option<&'a ToolCallGrammarDrafter>,
     pub json: Option<&'a JsonSchemaLookahead>,
     pub suffix: &'a SuffixDraftMatcher,
-    /// Engine draft cap (at most [`V14_MAX_DRAFT_TOKENS`] is used).
     pub max_total_drafts: usize,
-    /// Draft cap when neither a grammar literal nor an `order >= 3` suffix match backs the tail.
     pub max_prose_drafts: usize,
 }
 
-/// Tokens [`extend_v14_drafts_post_mtp`] appended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct V14PostMtpExtension {
     pub grammar_added: usize,
     pub suffix_added: usize,
 }
 
-/// Post-MTP chained lookahead + suffix extension: the round's combined drafts (deterministic
-/// and/or MTP) are decoded behind the committed text, the XML / JSON grammar proposes the next
-/// structural literal after them, and the suffix matcher copies prompt tokens behind that. Every
-/// appended token is a deterministic function of the drafts before it, so verifying it as a
-/// point mass stays lossless. Grammar-backed or `order >= 3` tails may fill `B = 8`; otherwise
-/// the tail stops at `max_prose_drafts` so unpredictable prose never over-speculates.
 pub fn extend_v14_drafts_post_mtp<D, E>(
     drafts: &mut Vec<i32>,
     ctx: V14PostMtpCtx<'_>,
@@ -3141,26 +2918,17 @@ const HEADER_CACHE_KEY_SUFFIX: &str = "cache-key";
 const HEADER_CACHE_TURN_SUFFIX: &str = "cache-turn";
 const BODY_SCHEMA_HINTS: &str = "perence_schema_hints";
 
-/// Longest any ephemeral prefix-cache entry may live, whatever the request asks for.
-/// Hard ceiling on two-factor blind ephemeral cache lifetimes (5 minutes).
-pub const MAX_EPHEMERAL_CACHE_TTL_SECS: u64 = 300;
-/// Maximum cache lifetime honored for non-blind server-managed prefix/session caches (24 hours).
+pub const MAX_EPHEMERAL_CACHE_TTL_SECS: u64 = qwen4_cache::ephemeral_blind_cache::MAX_RUN_TTL_SECS;
 pub const MAX_NON_BLIND_CACHE_TTL_SECS: u64 = 86_400;
-/// Length of a canonical padded standard base64 encoding of 32 bytes.
 const BLIND_CACHE_KEY_B64_LEN: usize = 44;
 
-/// Prefix-cache lifetime for a non-ZDR request that names none: one hour.
 pub const DEFAULT_CACHE_TTL_SECS: u64 = 3600;
-/// Anthropic `cache_control: {"type": "ephemeral"}` without a `ttl` lives five minutes.
 const ANTHROPIC_EPHEMERAL_TTL_SECS: u64 = 300;
 
-/// Scheduling class of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RequestPriority {
-    /// A person is waiting on the answer (interactive chat).
     Interactive,
-    /// Batch-like background work.
     Background,
 }
 
@@ -3174,30 +2942,21 @@ impl RequestPriority {
     }
 }
 
-/// Request metadata parsed from `x-perence-*` headers (plus extension aliases) and OpenAI /
-/// Anthropic body fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestContract {
     pub tool: ToolId,
     pub release: String,
-    /// `x-perence-run-id`, else OpenAI `prompt_cache_key`.
     pub run_id: Option<String>,
     pub tenant_id: Option<String>,
     pub priority: RequestPriority,
-    /// Zero data retention: nothing from this request may outlive it, so no prefix cache.
     pub zdr: bool,
-    /// How long this request's prefix may stay cached; always `0` under ZDR.
     pub cache_ttl_secs: u64,
     pub schema_hints: Option<SchemaHints>,
-    /// Deletion-fence ticket the server took when it admitted the request. Every commit of
-    /// run-keyed state the request leaves behind (a queued checkpoint save, a blind seal, a
-    /// vision-index entry) presents it, so a run deleted meanwhile is never recreated.
     #[serde(skip)]
     pub run_generation: qwen4_cache::RunGeneration,
 }
 
 impl RequestContract {
-    /// Parses the contract using `ext`; `None` when no tool id resolves.
     pub fn parse_with_ext<'a, I>(
         headers: I,
         body: Option<&Value>,
@@ -3240,7 +2999,6 @@ impl RequestContract {
         })
     }
 
-    /// Parses the contract with [`DefaultRequestExtension`].
     pub fn parse<'a, I>(headers: I, body: Option<&Value>) -> Option<Self>
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -3252,14 +3010,11 @@ impl RequestContract {
         RequestToolHint::new(self.tool.clone(), self.release.clone())
     }
 
-    /// Whether a person is waiting on this request.
     pub fn interactive_priority(&self) -> bool {
         self.priority == RequestPriority::Interactive
     }
 }
 
-/// Case-insensitive `x-perence-*` (and extension alias) header and OpenAI body field reads shared
-/// by [`RequestContract`] and [`PrivacyPolicy`], so both agree on ZDR and cache lifetime.
 struct RequestFields<'h, 'b, 'e> {
     headers: &'h [(&'h str, &'h str)],
     body: Option<&'b Value>,
@@ -3281,7 +3036,6 @@ impl<'h, 'b, 'e> RequestFields<'h, 'b, 'e> {
         }
     }
 
-    /// The last non-empty value of `<prefix><suffix>` (default prefix `x-perence-` or alias).
     fn header_suffix(&self, suffix: &str) -> Option<String> {
         self.headers
             .iter()
@@ -3305,8 +3059,6 @@ impl<'h, 'b, 'e> RequestFields<'h, 'b, 'e> {
             .and_then(non_empty_trimmed)
     }
 
-    /// Zero data retention: `x-perence-zdr: true`, `store: false`, or
-    /// `prompt_cache_retention: "none"`.
     fn zdr(&self) -> bool {
         self.header_flag(HEADER_ZDR_SUFFIX) == Some(true)
             || self
@@ -3319,8 +3071,6 @@ impl<'h, 'b, 'e> RequestFields<'h, 'b, 'e> {
                 .is_some_and(|r| r.eq_ignore_ascii_case("none"))
     }
 
-    /// The cache lifetime the request names, uncapped: `x-perence-cache-ttl-sec`, then
-    /// `prompt_cache_retention`, then Anthropic `cache_control`.
     fn requested_cache_ttl_secs(&self) -> Option<u64> {
         self.header_suffix(HEADER_CACHE_TTL_SECS_SUFFIX)
             .and_then(|v| v.parse::<u64>().ok())
@@ -3333,15 +3083,10 @@ impl<'h, 'b, 'e> RequestFields<'h, 'b, 'e> {
     }
 }
 
-/// A client-derived 32-byte prefix-cache key (`x-perence-cache-key`). The server only compares
-/// it, so its bytes must never reach a log or outlive the value: `Debug` prints
-/// `BlindCacheKey([REDACTED])` and `Drop` overwrites every byte.
 #[derive(Clone)]
 pub struct BlindCacheKey([u8; 32]);
 
 impl BlindCacheKey {
-    /// Accepts exactly the canonical padded standard base64 encoding of 32 bytes (44
-    /// characters, one `=`, zero trailing bits); anything else is `None`.
     pub fn parse(raw: &str) -> Option<Self> {
         use base64::Engine as _;
         if raw.len() != BLIND_CACHE_KEY_B64_LEN {
@@ -3365,7 +3110,6 @@ impl std::fmt::Debug for BlindCacheKey {
     }
 }
 
-/// Constant-time, so comparing keys does not leak how many leading bytes match.
 impl PartialEq for BlindCacheKey {
     fn eq(&self, other: &Self) -> bool {
         self.0
@@ -3380,36 +3124,19 @@ impl Eq for BlindCacheKey {}
 
 impl Drop for BlindCacheKey {
     fn drop(&mut self) {
-        for byte in self.0.iter_mut() {
-            // SAFETY: `byte` is a valid, aligned, exclusive reference into `self.0`. A volatile
-            // write cannot be removed as a dead store, unlike a plain assignment before free.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        zeroize::Zeroize::zeroize(&mut self.0);
     }
 }
 
-/// What a request allows the server to keep, parsed from headers and body alone, before and
-/// independently of tool resolution, so an unrecognised tool can never bypass ZDR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivacyPolicy {
-    /// Zero data retention: no cache read or write.
     pub zdr: bool,
-    /// Prefix-cache lifetime, at most [`MAX_EPHEMERAL_CACHE_TTL_SECS`]; `0` means no cache
-    /// access (always `0` under ZDR or with a rejected cache key).
     pub cache_ttl_secs: u64,
-    /// Whether this request may write the cache: `false` under `x-perence-cache-write: false`,
-    /// on the final turn, under ZDR, or with a rejected cache key.
     pub cache_write: bool,
-    /// `x-perence-final-turn: true`: no later turn will reuse this prefix.
     pub final_turn: bool,
-    /// `x-perence-priority`, when the request names one.
     pub priority: Option<RequestPriority>,
-    /// Valid `x-perence-cache-key`.
     pub cache_key: Option<BlindCacheKey>,
-    /// `x-perence-cache-key` was present but malformed, so cache access is off (fail closed).
     pub cache_key_rejected: bool,
-    /// `x-perence-cache-turn`: the conversation turn the cache key belongs to.
     pub cache_turn: Option<u32>,
 }
 
@@ -3471,19 +3198,15 @@ impl PrivacyPolicy {
         }
     }
 
-    /// Whether a cached prefix may be restored for this request.
     pub fn allows_cache_read(&self) -> bool {
         !self.zdr && self.cache_ttl_secs > 0
     }
 
-    /// Whether this request's prefix may be stored.
     pub fn allows_cache_write(&self) -> bool {
         self.allows_cache_read() && self.cache_write
     }
 }
 
-/// A request's [`PrivacyPolicy`], always present, next to its [`RequestContract`], which
-/// is `None` when no tool id resolves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestEnvelope {
     pub privacy: PrivacyPolicy,
@@ -3526,8 +3249,6 @@ impl RequestEnvelope {
     }
 }
 
-/// Parses a cache lifetime: `"5m"`, `"1h"`, `"24h"`, `"90s"`, `"7d"`, plain seconds, OpenAI
-/// `"in-memory"` (five minutes), or `"none"` (zero).
 pub fn parse_cache_retention_secs(raw: &str) -> Option<u64> {
     let normalized = raw.trim().to_ascii_lowercase();
     match normalized.as_str() {
@@ -3550,8 +3271,6 @@ pub fn parse_cache_retention_secs(raw: &str) -> Option<u64> {
     amount.checked_mul(scale)
 }
 
-/// Longest Anthropic `cache_control` lifetime on the body, its `system` blocks, or any message
-/// content part.
 fn anthropic_cache_control_ttl_secs(body: &Value) -> Option<u64> {
     let ttl_of = |part: &Value| {
         let control = part.get("cache_control")?;
@@ -3579,8 +3298,6 @@ fn anthropic_cache_control_ttl_secs(body: &Value) -> Option<u64> {
     parts.into_iter().filter_map(ttl_of).max()
 }
 
-/// `perence_schema_hints` (or extension alias) at the body top level, in `extra_body`, or in
-/// `metadata` (where OpenAI only allows strings, so a JSON-encoded string is accepted).
 fn extract_schema_hints(
     root: &serde_json::Map<String, Value>,
     ext: &dyn RequestExtension,
@@ -3741,7 +3458,6 @@ mod tests {
         assert!(zdr_policy.zdr);
         assert!(!zdr_policy.allows_cache_read());
 
-        // Non-blind caches honor 3600s and 24h TTLs; blind caches still clamp to 300s.
         let non_blind_24h = PrivacyPolicy::parse([("x-perence-cache-ttl-sec", "86400")], None);
         assert_eq!(non_blind_24h.cache_ttl_secs, 86_400);
         assert!(non_blind_24h.allows_cache_read());

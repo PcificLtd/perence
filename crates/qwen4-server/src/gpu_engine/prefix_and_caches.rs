@@ -7,10 +7,6 @@ use super::config_and_types::*;
 use super::scheduler::*;
 use super::spec_and_grammar::*;
 
-
-/// Bounded LRU cache of static, non-secret system+tool prefix continuation states (full GDN SSM,
-/// conv, PLE, and KV rows at the Auto-L1 system boundary). Never stores user or customer turns,
-/// preserving strict ZDR isolation while skipping redundant Turn-1 prefill compute.
 #[derive(Debug)]
 pub(in crate::gpu_engine) struct StaticPrefixEntry<T> {
     pub(in crate::gpu_engine) tenant_id: Option<String>,
@@ -19,8 +15,6 @@ pub(in crate::gpu_engine) struct StaticPrefixEntry<T> {
     pub(in crate::gpu_engine) value: T,
     pub(in crate::gpu_engine) expires_at: std::time::Instant,
     pub(in crate::gpu_engine) last_used: u64,
-    /// Per-run claims (`run_id`, `expires_at`) so `DELETE /v1/cache/run/{id}` purges static
-    /// prefix entries created/claimed exclusively by deleted runs.
     pub(in crate::gpu_engine) run_claims: Vec<(String, std::time::Instant)>,
 }
 
@@ -53,7 +47,6 @@ impl<T> StaticPrefixStateCache<T> {
         (tokens.len(), qwen4_cache::fnv1a64_bytes(&bytes))
     }
 
-    /// Drops every expired entry (and lapsed per-run claims) so idle VRAM/RAM is reclaimed.
     pub fn prune_expired(&mut self, now: std::time::Instant) -> usize {
         let before = self.entries.len();
         self.entries.retain_mut(|e| {
@@ -63,8 +56,6 @@ impl<T> StaticPrefixStateCache<T> {
         before - self.entries.len()
     }
 
-    /// Releases `run_id`'s claim on entries owned by `tenant_id`, removing entries that were
-    /// created by run-scoped requests once all their run claims are deleted.
     pub fn release_run(&mut self, tenant_id: &str, run_id: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain_mut(|e| {
@@ -126,7 +117,6 @@ impl<T> StaticPrefixStateCache<T> {
                     slot.run_claims.push((rid.to_string(), expires_at));
                 }
             } else {
-                // Unscoped/shared static prefix claim survives individual run deletions.
                 slot.run_claims.clear();
             }
             return;
@@ -171,10 +161,6 @@ impl<T> StaticPrefixStateCache<T> {
         })
     }
 
-    /// The deepest live entry of `tenant_id` whose exact tokens lead `prompt_tokens` and end at
-    /// or before `prefix_len`. An earlier, shorter boundary (for example a system prompt cached
-    /// before another system block was appended to it) still matches, so its prefill is
-    /// skipped; the caller restores the depth the returned state carries.
     pub fn lookup_prefix(
         &mut self,
         tenant_id: Option<&str>,
@@ -205,8 +191,6 @@ impl<T> StaticPrefixStateCache<T> {
         Some(&self.entries[idx].value)
     }
 
-    /// Longest live cached prefix up to and including `prompt_tokens.len()`, used by prefill-only
-    /// paths (`/v1/ws/prefill`) that do not need a trailing unprefilled token for `tok0` logits.
     pub fn lookup_prefix_inclusive(
         &mut self,
         tenant_id: Option<&str>,
@@ -236,8 +220,6 @@ impl<T> StaticPrefixStateCache<T> {
         Some(&self.entries[idx].value)
     }
 
-    /// Iterates over every unexpired shared entry (entries without per-run deletion claims) so
-    /// graceful hibernation can persist warm tenant static prefixes to `--state-dir`.
     pub fn iter_unexpired_shared(
         &self,
         now: std::time::Instant,
@@ -249,8 +231,6 @@ impl<T> StaticPrefixStateCache<T> {
     }
 }
 
-/// Minimum newly prefilled draft tokens before capturing a 16-token-aligned checkpoint into
-/// `unified_radix_cache` (`1` exact FP8 KV page instead of waiting for `64` tokens).
 pub const WS_DRAFT_RADIX_CHECKPOINT_MIN_TOKENS: usize = qwen4_core::DEFAULT_PAGE_SIZE;
 
 #[derive(Debug)]
@@ -264,12 +244,6 @@ pub(in crate::gpu_engine) struct DraftResidentEntry<T> {
     pub(in crate::gpu_engine) last_used: u64,
 }
 
-/// Multi-tenant LRU registry of live typing drafts keyed by `(tenant_id, session_id)`.
-///
-/// Prevents concurrent typing users or interleaved `Generate` batches from wiping an active
-/// WebSocket session's draft state when `live_single_prefix` is reused by another caller. Under
-/// capacity pressure, the least-recently-used draft is evicted and returned so callers can spill
-/// or drop it cleanly without touching active decoding slots.
 #[derive(Debug)]
 pub struct DraftResidentPool<T> {
     pub(in crate::gpu_engine) cap: usize,
@@ -300,7 +274,6 @@ impl<T> DraftResidentPool<T> {
         before - self.entries.len()
     }
 
-    /// Removes every draft entry belonging to `(tenant_id, run_id)` on `DELETE /v1/cache/run/{id}`.
     pub fn release_run(&mut self, tenant_id: &str, run_id: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|e| {
@@ -310,7 +283,6 @@ impl<T> DraftResidentPool<T> {
         before - self.entries.len()
     }
 
-    /// Inserts or updates `(tenant_id, session_id)` in place without a run claim.
     pub fn upsert(
         &mut self,
         tenant_id: Option<&str>,
@@ -323,8 +295,6 @@ impl<T> DraftResidentPool<T> {
         self.upsert_with_run((tenant_id, None, session_id), tokens, state, now, ttl_secs)
     }
 
-    /// Inserts or updates `(tenant_id, run_id, session_id)` in place, retaining an optional
-    /// `run_id` deletion claim so `DELETE /v1/cache/run/{id}` purges private draft checkpoints.
     pub fn upsert_with_run(
         &mut self,
         (tenant_id, run_id, session_id): (Option<&str>, Option<&str>, &str),
@@ -375,8 +345,6 @@ impl<T> DraftResidentPool<T> {
         evicted
     }
 
-    /// Returns `(matched_depth, &state)` if `(tenant_id, session_id)` holds a live exact prefix of
-    /// `tokens` (strict tenant isolation: different tenants never match each other's sessions).
     pub fn lookup_longest_prefix(
         &self,
         tenant_id: Option<&str>,
@@ -395,9 +363,6 @@ impl<T> DraftResidentPool<T> {
         Some((entry.tokens.len(), &entry.state))
     }
 
-    /// Looks up the longest strict resident draft prefix across active sessions belonging to
-    /// `tenant_id` so concurrent `commit` requests promote their exact draft checkpoint without
-    /// ever bleeding across tenants.
     pub fn lookup_longest_for_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -417,8 +382,6 @@ impl<T> DraftResidentPool<T> {
             .map(|e| (e.tokens.len(), &e.state))
     }
 
-    /// Promotes a resident draft on `commit` (Enter), removing it from the pool and returning its
-    /// saved state if it is a strict prefix of `tokens`.
     pub fn promote_and_take(
         &mut self,
         tenant_id: Option<&str>,
@@ -452,13 +415,6 @@ impl<T> DraftResidentPool<T> {
     }
 }
 
-/// Unified GPU-resident hybrid radix prefix cache over 16-token FP8 KV CoW pages + GPU SSM
-/// checkpoint slots for all non-ZDR, non-blind traffic (generic OpenAI multi-turn requests and
-/// tool-contract sessions alike), backed by [`qwen4_cache::radix::HybridRadixTree`].
-///
-/// Each tenant gets its own isolated radix tree so prefixes never cross tenant boundaries. Each
-/// checkpoint carries per-run claims and a TTL deadline so `DELETE /v1/cache/run/{id}` and expiry
-/// sweeps reclaim GPU SSM checkpoint slots and KV page pins cleanly.
 #[derive(Debug)]
 pub struct UnifiedPrefixRadixCache<S> {
     pub(in crate::gpu_engine) page_size: usize,
@@ -491,6 +447,17 @@ pub struct UnifiedRadixHit<'a, S> {
     pub ssm_slot_data: &'a S,
 }
 
+#[cfg(feature = "cuda")]
+const HOST_SNAPSHOT_NO_KV_PAGE_ID: u32 = u32::MAX;
+
+#[inline]
+fn normalize_radix_tenant(tenant_id: Option<&str>) -> &str {
+    match tenant_id.map(str::trim) {
+        Some(t) if !t.is_empty() => t,
+        _ => "__generic__",
+    }
+}
+
 impl<S> UnifiedPrefixRadixCache<S> {
     pub fn new(page_size: usize, max_nodes_per_tenant: usize, max_ssm_checkpoints: usize) -> Self {
         Self {
@@ -503,6 +470,28 @@ impl<S> UnifiedPrefixRadixCache<S> {
             tick: 0,
             hits: 0,
             misses: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu_engine) fn total_radix_pages(&self) -> usize {
+        self.trees.values().map(|t| t.cached_pages()).sum()
+    }
+
+    fn prune_checkpoint_from_tree(&mut self, ssm_id: u32, ckpt: &UnifiedRadixCheckpoint<S>) {
+        let token_u32: Vec<u32> = ckpt.prefix_tokens.iter().map(|&t| t as u32).collect();
+        let page_hashes = qwen4_cache::radix::compute_page_hashes(&token_u32, self.page_size);
+        let tenant_key = ckpt.tenant_id.clone();
+        let mut drop_tree = false;
+        if let Some(tree) = self.trees.get_mut(&tenant_key) {
+            let _ = tree.remove_prefix_metadata_only(
+                &page_hashes,
+                qwen4_cache::ssm_pool::SsmSlotId(ssm_id),
+            );
+            drop_tree = tree.cached_pages() == 0 && tree.cached_ssm_checkpoints() == 0;
+        }
+        if drop_tree {
+            self.trees.remove(&tenant_key);
         }
     }
 
@@ -522,9 +511,6 @@ impl<S> UnifiedPrefixRadixCache<S> {
         self.misses
     }
 
-    /// Inserts a 16-token-aligned prefix (full KV page list + GPU SSM checkpoint handle) into
-    /// `tenant_id`'s radix tree. Returns any LRU-evicted checkpoint data so the caller can free
-    /// its GPU pages/slot.
     pub fn insert(
         &mut self,
         scope: (Option<&str>, Option<&str>),
@@ -534,7 +520,8 @@ impl<S> UnifiedPrefixRadixCache<S> {
         now: std::time::Instant,
         ttl_secs: u64,
     ) -> Option<(u32, UnifiedRadixCheckpoint<S>)> {
-        let (tenant_id, run_id) = scope;
+        let (raw_tenant_id, run_id) = scope;
+        let tenant_key = Some(normalize_radix_tenant(raw_tenant_id).to_string());
         let aligned_len = (prompt_tokens.len() / self.page_size) * self.page_size;
         let expected_pages = aligned_len / self.page_size;
         if aligned_len == 0 || kv_pages.len() < expected_pages || ttl_secs == 0 {
@@ -554,7 +541,10 @@ impl<S> UnifiedPrefixRadixCache<S> {
                     .map(|(&id, _)| id)
             });
             if let Some(vid) = victim {
-                evicted = self.checkpoints.remove(&vid).map(|c| (vid, c));
+                evicted = self.checkpoints.remove(&vid).map(|c| {
+                    self.prune_checkpoint_from_tree(vid, &c);
+                    (vid, c)
+                });
             }
         }
 
@@ -573,7 +563,7 @@ impl<S> UnifiedPrefixRadixCache<S> {
         let page_hashes = qwen4_cache::radix::compute_page_hashes(&token_u32, self.page_size);
         let tree = self
             .trees
-            .entry(tenant_id.map(str::to_string))
+            .entry(tenant_key.clone())
             .or_insert_with(|| {
                 qwen4_cache::radix::HybridRadixTree::new(
                     self.page_size,
@@ -581,7 +571,6 @@ impl<S> UnifiedPrefixRadixCache<S> {
                 )
                 .expect("valid HybridRadixTree config")
             });
-        // Register the prefix path in the radix tree so longest-prefix lookup is O(prefix pages).
         let _ = tree.insert_prefix_metadata_only(
             &page_hashes,
             &page_ids,
@@ -591,7 +580,7 @@ impl<S> UnifiedPrefixRadixCache<S> {
         self.checkpoints.insert(
             ssm_id,
             UnifiedRadixCheckpoint {
-                tenant_id: tenant_id.map(str::to_string),
+                tenant_id: tenant_key,
                 prefix_tokens,
                 kv_pages: aligned_pages,
                 ssm_slot_data,
@@ -605,8 +594,6 @@ impl<S> UnifiedPrefixRadixCache<S> {
         evicted
     }
 
-    /// Finds the longest live, exact-token-verified cached prefix strictly shorter than
-    /// `prompt_tokens.len()` for `tenant_id`.
     pub fn lookup_longest(
         &mut self,
         tenant_id: Option<&str>,
@@ -616,8 +603,6 @@ impl<S> UnifiedPrefixRadixCache<S> {
         self.lookup_longest_inner(tenant_id, prompt_tokens, now, false)
     }
 
-    /// Finds the longest live, exact-token-verified cached prefix up to and including
-    /// `prompt_tokens.len()` for `tenant_id` (used by prefill-only paths such as `/v1/ws/prefill`).
     pub fn lookup_longest_inclusive(
         &mut self,
         tenant_id: Option<&str>,
@@ -653,7 +638,8 @@ impl<S> UnifiedPrefixRadixCache<S> {
             .map(|&t| t as u32)
             .collect();
         let page_hashes = qwen4_cache::radix::compute_page_hashes(&token_u32, self.page_size);
-        let tenant_key = tenant_id.map(str::to_string);
+        let norm_tenant = normalize_radix_tenant(tenant_id);
+        let tenant_key = Some(norm_tenant.to_string());
         let candidate_id = self
             .trees
             .get_mut(&tenant_key)
@@ -669,12 +655,10 @@ impl<S> UnifiedPrefixRadixCache<S> {
                 })
             })
             .or_else(|| {
-                // Fallback scan among this tenant's live checkpoints if a deeper branch was
-                // evicted from the radix tree while a shorter ancestor checkpoint is still live.
                 self.checkpoints
                     .iter()
                     .filter(|(_, c)| {
-                        c.tenant_id.as_deref() == tenant_id
+                        normalize_radix_tenant(c.tenant_id.as_deref()) == norm_tenant
                             && c.expires_at > now
                             && c.prefix_tokens.len() <= max_prefix
                             && c.prefix_tokens.as_slice() == &prompt_tokens[..c.prefix_tokens.len()]
@@ -709,10 +693,14 @@ impl<S> UnifiedPrefixRadixCache<S> {
                 (c.expires_at <= now).then_some(id)
             })
             .collect();
-        doomed
-            .into_iter()
-            .filter_map(|id| self.checkpoints.remove(&id).map(|c| (id, c)))
-            .collect()
+        let mut removed = Vec::with_capacity(doomed.len());
+        for id in doomed {
+            if let Some(c) = self.checkpoints.remove(&id) {
+                self.prune_checkpoint_from_tree(id, &c);
+                removed.push((id, c));
+            }
+        }
+        removed
     }
 
     pub fn release_run(
@@ -720,11 +708,14 @@ impl<S> UnifiedPrefixRadixCache<S> {
         tenant_id: &str,
         run_id: &str,
     ) -> Vec<(u32, UnifiedRadixCheckpoint<S>)> {
+        let norm_tenant = normalize_radix_tenant(Some(tenant_id));
         let doomed: Vec<u32> = self
             .checkpoints
             .iter_mut()
             .filter_map(|(&id, c)| {
-                if c.tenant_id.as_deref().unwrap_or("") != tenant_id || c.run_claims.is_empty() {
+                if normalize_radix_tenant(c.tenant_id.as_deref()) != norm_tenant
+                    || c.run_claims.is_empty()
+                {
                     return None;
                 }
                 if !c.run_claims.iter().any(|(r, _)| r == run_id) {
@@ -734,17 +725,17 @@ impl<S> UnifiedPrefixRadixCache<S> {
                 c.run_claims.is_empty().then_some(id)
             })
             .collect();
-        doomed
-            .into_iter()
-            .filter_map(|id| self.checkpoints.remove(&id).map(|c| (id, c)))
-            .collect()
+        let mut removed = Vec::with_capacity(doomed.len());
+        for id in doomed {
+            if let Some(c) = self.checkpoints.remove(&id) {
+                self.prune_checkpoint_from_tree(id, &c);
+                removed.push((id, c));
+            }
+        }
+        removed
     }
 }
 
-/// [`plan_concurrent_slot_capacity_with_limits`] with the speculative pool reserved first: when
-/// `spec` is wanted and it fits ([`concurrent_spec_pool_fits`]), its bytes leave
-/// `free_vram_bytes` before the KV pages are sized, and the plan must still hold
-/// [`CONCURRENT_SPEC_MIN_KV_PAGES`]; otherwise the plan is exactly the non-speculative one.
 pub fn plan_concurrent_pool_with_spec(
     free_vram_bytes: usize,
     kv_dtype: KvCacheDType,
@@ -764,9 +755,6 @@ pub fn plan_concurrent_pool_with_spec(
     )
 }
 
-/// Context-aware [`plan_concurrent_pool_with_spec`] reserving page tables for `max_seq_len`
-/// (including `1_048_576`-token contexts) and letting `target_kv_pages` scale above
-/// [`DYNAMIC_SPEC_KV_PAGE_CAP`] (`49,152`) on high-VRAM GPUs.
 pub fn plan_concurrent_pool_with_spec_for_ctx(
     free_vram_bytes: usize,
     kv_dtype: KvCacheDType,
@@ -825,23 +813,16 @@ pub fn plan_concurrent_pool_with_spec_for_ctx(
     .map(|plan| (plan, None))
 }
 
-/// Up to [`DFLASH2_CTX_SHORTLIST_CAP`] conversation-local token ids (recent prompt and anchor
-/// tokens of the active slots that the static shortlist lacks) appended to the DFlash2 shortlist.
-/// A released slot's tokens leave the table at once (strict ZDR: nothing outlives a request).
 #[derive(Debug, Default)]
 pub struct DynamicShortlistAppendix {
     pub(in crate::gpu_engine) base: std::collections::HashSet<i32>,
     pub(in crate::gpu_engine) base_len: usize,
-    /// Per slot: unique non-base tokens, latest first, at most the cap.
     pub(in crate::gpu_engine) slots: std::collections::BTreeMap<usize, Vec<i32>>,
     pub(in crate::gpu_engine) table: Vec<i32>,
     pub(in crate::gpu_engine) dirty: bool,
 }
 
 impl VisionCachePolicy {
-    /// A contract's tenant, run and TTL; otherwise the generic request's. Blind runs and ZDR
-    /// requests are strictly isolated from plaintext vision caches (`allow_read = false`,
-    /// `write_ttl_secs = None`), and a final turn stores nothing.
     pub fn for_request(ext: &GenerateRequestExt) -> Self {
         let is_blind = ext.blind_cache_key.is_some();
         let may_write = !is_blind && !ext.final_turn;
@@ -872,8 +853,6 @@ impl VisionCachePolicy {
         }
     }
 
-    /// `POST /v1/prewarm`: the contract's owner and TTL, or the shared scope under the default
-    /// ephemeral TTL without one.
     pub fn for_prewarm(contract: Option<&crate::tool_routing::RequestContract>) -> Self {
         Self::for_prewarm_scoped(
             contract,
@@ -885,8 +864,6 @@ impl VisionCachePolicy {
         )
     }
 
-    /// Scoped `POST /v1/prewarm`: preserves `tenant_id` / `run_id` / `ttl_secs` even when
-    /// `contract` is `None` (generic prewarm), and refuses plaintext writes for ZDR or blind keys.
     pub fn for_prewarm_scoped(
         contract: Option<&crate::tool_routing::RequestContract>,
         tenant_id: Option<&str>,
@@ -928,7 +905,6 @@ impl VisionCachePolicy {
         }
     }
 
-    /// `false` when this policy names a `(tenant, run_id)` that was deleted after admission.
     pub fn admitted_by(&self, fence: &qwen4_cache::RunDeletionFence) -> bool {
         match (self.tenant.as_deref(), self.run_id.as_deref()) {
             (Some(t), Some(r)) => fence.admits(t, r, self.run_generation),
@@ -937,9 +913,6 @@ impl VisionCachePolicy {
     }
 }
 
-/// Key of an image embedding in the host store. A tenant only sees its own scope, and
-/// anonymous requests only the shared scope, so a `perence-sha256:` reference can never probe
-/// whether another tenant uploaded an image.
 pub fn vision_cache_key(
     tenant: Option<&str>,
     sha256: &[u8; 32],
@@ -952,9 +925,6 @@ pub fn vision_cache_key(
     }
 }
 
-/// Runs deleted through `DELETE /v1/cache/run/{id}` whose GPU-side state the GPU worker still
-/// has to release: device image claims and automatic prefix pins. The HTTP task records each
-/// deletion here before answering, and the worker drains it before its next lookup.
 #[derive(Debug, Default)]
 pub struct PendingRunDeletions {
     pub(in crate::gpu_engine) prefix_pins: Vec<(String, String)>,
@@ -970,30 +940,23 @@ impl PendingRunDeletions {
         self.static_prefixes.push(run);
     }
 
-    /// `(tenant, run)` pairs whose automatic prefix pin claims are still to be dropped.
     pub fn take_prefix_pins(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.prefix_pins)
     }
 
-    /// `(tenant, run)` pairs whose device image claims are still to be dropped.
     pub fn take_device_images(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.device_images)
     }
 
-    /// `(tenant, run)` pairs whose static-prefix / unified-radix claims are still to be dropped.
     pub fn take_static_prefixes(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.static_prefixes)
     }
 
-    /// Total pending deletion claims waiting to be drained from GPU/prefix state.
     pub fn pending_len(&self) -> usize {
         self.prefix_pins.len() + self.device_images.len() + self.static_prefixes.len()
     }
 }
 
-/// Lock-free JSON payload for `GET /debug/kernel-coverage`, reporting per-kernel launch counts,
-/// grid CTA ranges (`min_grid_ctas`, `max_grid_ctas`), runtime performance-invariant health
-/// counters, and a profiler-vs-live symbol parity self-check.
 pub fn kernel_coverage_snapshot_json() -> serde_json::Value {
     let cov = qwen4_kernels::global_kernel_coverage();
     let entries = cov.snapshot();
@@ -1097,28 +1060,22 @@ pub fn kernel_coverage_snapshot_json() -> serde_json::Value {
     })
 }
 
-/// The run-scoped caches the HTTP task reaches without the checkpoint store's lock: the host
-/// image store (claimed by the HTTP image probe) and the GPU-side deletion queue.
 #[derive(Debug, Clone)]
 pub struct RunScopedCacheHandles {
     pub vision: std::sync::Arc<std::sync::Mutex<qwen4_cache::ttl_session_cache::VisionCacheStore>>,
     pub run_deletions: std::sync::Arc<std::sync::Mutex<PendingRunDeletions>>,
 }
 
-/// Locks a run-scoped cache, recovering it from a poisoned lock.
 pub fn lock_run_scoped<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// L2 conversation checkpoints + L3 pre-decode vision cache + RAM-only session pattern store,
-/// all honoring client TTL, explicit run deletion, and ZDR.
 #[derive(Debug)]
 pub struct EngineSessionCaches {
     pub(in crate::gpu_engine) checkpoints: qwen4_cache::ttl_session_cache::ConversationCheckpointStore,
     pub(in crate::gpu_engine) run_scoped: RunScopedCacheHandles,
     pub(in crate::gpu_engine) session_patterns: std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
     pub(in crate::gpu_engine) draft_ring_purges: std::sync::Arc<Dflash2RingPurgeQueue>,
-    /// Run deletions and tombstones, shared with the blind cache and the HTTP layer.
     pub(in crate::gpu_engine) run_fence: std::sync::Arc<qwen4_cache::RunDeletionFence>,
     pub(in crate::gpu_engine) weights_fingerprint: u64,
 }
@@ -1129,10 +1086,25 @@ impl EngineSessionCaches {
         vision_budget_bytes: usize,
         weights_fingerprint: u64,
     ) -> Result<Self, qwen4_cache::ttl_session_cache::SessionCacheError> {
+        Self::new_with_persistence(
+            checkpoint_config,
+            vision_budget_bytes,
+            weights_fingerprint,
+            false,
+        )
+    }
+
+    pub fn new_with_persistence(
+        checkpoint_config: qwen4_cache::ttl_session_cache::CheckpointStoreConfig,
+        vision_budget_bytes: usize,
+        weights_fingerprint: u64,
+        persist_across_restart: bool,
+    ) -> Result<Self, qwen4_cache::ttl_session_cache::SessionCacheError> {
         let max_ttl = checkpoint_config.max_ttl;
         Ok(Self {
-            checkpoints: qwen4_cache::ttl_session_cache::ConversationCheckpointStore::new(
+            checkpoints: qwen4_cache::ttl_session_cache::ConversationCheckpointStore::open_with_persistence(
                 checkpoint_config,
+                persist_across_restart,
             )?,
             run_scoped: RunScopedCacheHandles {
                 vision: std::sync::Arc::new(std::sync::Mutex::new(
@@ -1147,8 +1119,6 @@ impl EngineSessionCaches {
                 qwen4_cache::SessionPatternStore::default(),
             )),
             draft_ring_purges: std::sync::Arc::default(),
-            // Every cache write lives at most `MAX_EPHEMERAL_CACHE_TTL_SECS`, so a tombstone that
-            // long outlives anything a deleted run could have left behind.
             run_fence: std::sync::Arc::new(qwen4_cache::RunDeletionFence::new(
                 std::time::Duration::from_secs(crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS),
             )),
@@ -1156,25 +1126,20 @@ impl EngineSessionCaches {
         })
     }
 
-    /// Shared queue of deleted runs whose DFlash2 ring snapshots the GPU worker must purge.
     pub fn draft_ring_purges(&self) -> std::sync::Arc<Dflash2RingPurgeQueue> {
         std::sync::Arc::clone(&self.draft_ring_purges)
     }
 
-    /// The run deletion fence every run-keyed store of this engine commits through.
     pub fn run_fence(&self) -> std::sync::Arc<qwen4_cache::RunDeletionFence> {
         std::sync::Arc::clone(&self.run_fence)
     }
 
-    /// Shared handle to the RAM-only session pattern store (dedicated lock so decode hot paths
-    /// never wait behind checkpoint SSD I/O, while `evict_run` and `evict_expired` wipe it).
     pub fn session_patterns(
         &self,
     ) -> std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>> {
         std::sync::Arc::clone(&self.session_patterns)
     }
 
-    /// ZDR wins; otherwise the client TTL (`0` retains nothing).
     pub fn retention_policy(
         contract: &crate::tool_routing::RequestContract,
     ) -> qwen4_cache::ttl_session_cache::CacheRetentionPolicy {
@@ -1184,20 +1149,14 @@ impl EngineSessionCaches {
         )
     }
 
-    /// Handles to the host image store and the GPU-side run deletion queue, which have locks of
-    /// their own so the HTTP task never waits behind checkpoint I/O.
     pub fn run_scoped_handles(&self) -> RunScopedCacheHandles {
         self.run_scoped.clone()
     }
 
-    /// `true` when a live BF16 embedding for this raw-image hash exists in the caller's scope.
     pub fn lookup_vision_hash(&mut self, tenant: Option<&str>, sha256: &[u8; 32]) -> bool {
         self.lookup_vision(tenant, sha256).is_some()
     }
 
-    /// Returns the cached `(grid_t, grid_h, grid_w)` when a live BF16 embedding for this
-    /// raw-image hash exists in the caller's scope, allowing `perence-sha256:` hash-only refs
-    /// to size their `<|image_pad|>` span without re-uploading bytes.
     pub fn lookup_vision_grid(
         &mut self,
         tenant: Option<&str>,
@@ -1223,8 +1182,6 @@ impl EngineSessionCaches {
         )
     }
 
-    /// Stores an embedding in `policy`'s tenant scope, claimed by its run until its TTL; a
-    /// policy that may not write stores nothing (`SkippedZeroDataRetention`).
     pub fn put_vision(
         &mut self,
         policy: &VisionCachePolicy,
@@ -1257,10 +1214,6 @@ impl EngineSessionCaches {
         Some((contract.tenant_id.as_deref()?, contract.run_id.as_deref()?))
     }
 
-    /// Stores the state after `depth` prompt tokens. `None` when the request carries no
-    /// `run_id` / `tenant_id` to key it; ZDR returns `SkippedZeroDataRetention` with zero bytes
-    /// written, and a run deleted after the contract's admission `SkippedDeletedRun`.
-    /// `mrope_positions` is empty for text-only `(i, i, i)` positions.
     pub fn save_checkpoint(
         &mut self,
         contract: &crate::tool_routing::RequestContract,
@@ -1304,9 +1257,6 @@ impl EngineSessionCaches {
             .map(Some)
     }
 
-    /// Lock-free I/O variant of [`Self::save_checkpoint`]: inserts into the RAM index under lock
-    /// and returns any LRU overflow entries to spill via [`ConversationCheckpointStore::execute_ssd_spill`]
-    /// completely outside the mutex.
     pub fn save_checkpoint_no_io(
         &mut self,
         contract: &crate::tool_routing::RequestContract,
@@ -1352,9 +1302,6 @@ impl EngineSessionCaches {
         Ok((Some(outcome), spills))
     }
 
-    /// Inserts a pre-hashed, `Arc`-backed checkpoint prepared off-lock via
-    /// [`ConversationCheckpointStore::prepare_checkpoint_off_lock`]. Holds the `session_caches`
-    /// mutex only for O(1) RAM map bookkeeping (`< 10 us` even for 300 MiB 40K checkpoints).
     pub fn save_preencoded_checkpoint_no_io(
         &mut self,
         contract: &crate::tool_routing::RequestContract,
@@ -1403,9 +1350,6 @@ impl EngineSessionCaches {
         self.checkpoints.abort_ssd_spill(spill)
     }
 
-    /// Lock-free I/O variant of [`Self::restore_checkpoint`]: returns RAM hits immediately and
-    /// SSD hits as [`qwen4_cache::ttl_session_cache::LookupStep::NeedSsdRead`] so disk reads and
-    /// CRC32C+AAD verification run outside the `session_caches` mutex.
     pub fn restore_checkpoint_no_io(
         &mut self,
         contract: &crate::tool_routing::RequestContract,
@@ -1433,8 +1377,6 @@ impl EngineSessionCaches {
             .lookup_best_no_io(tenant_id, run_id, &prefix, std::time::SystemTime::now())
     }
 
-    /// Deepest live checkpoint matching this prompt, from the run itself or the tenant's static
-    /// prefix; never consulted under ZDR.
     pub fn restore_checkpoint(
         &mut self,
         contract: &crate::tool_routing::RequestContract,
@@ -1462,8 +1404,6 @@ impl EngineSessionCaches {
             .lookup_best_for_request(tenant_id, run_id, &prefix, std::time::SystemTime::now())
     }
 
-    /// Depth [`Self::restore_checkpoint`] would restore, decided from the index alone: no
-    /// checkpoint file is opened. `None` under ZDR, without ids, or without a match.
     pub fn checkpoint_depth(
         &self,
         contract: &crate::tool_routing::RequestContract,
@@ -1488,9 +1428,6 @@ impl EngineSessionCaches {
             .flatten()
     }
 
-    /// Removes every plaintext checkpoint and RAM-only session pattern ring of
-    /// `(tenant_id, run_id)` and queues its DFlash2 ring snapshots for the GPU worker to purge;
-    /// returns how many checkpoints were removed.
     pub fn evict_run(
         &mut self,
         tenant_id: &str,
@@ -1512,8 +1449,6 @@ impl EngineSessionCaches {
         self.checkpoints.evict_run(tenant_id, run_id)
     }
 
-    /// Drops expired checkpoints, vision embeddings, and RAM-only session pattern rings; returns
-    /// how many entries were removed.
     pub fn evict_expired(
         &mut self,
     ) -> Result<usize, qwen4_cache::ttl_session_cache::SessionCacheError> {
@@ -1544,28 +1479,19 @@ impl EngineSessionCaches {
     }
 }
 
-/// Default RAM budget of the blind encrypted L2 cache; `QWEN4_BLIND_CACHE_MIB` overrides it.
 pub const DEFAULT_BLIND_CACHE_BYTES: usize = 1024 * 1024 * 1024;
-/// Each blind run keeps at least 2 sealed L2 checkpoint slots so a retry or post-cue save never
-/// overwrites the earlier turn-boundary checkpoint; `open_checkpoint` opens the deepest matching
-/// prefix across all slots.
 pub(in crate::gpu_engine) const BLIND_CHECKPOINT_SLOTS: [&str; 2] = ["l2-checkpoint-0", "l2-checkpoint-1"];
-/// Length of the prefix key sealed in front of each blind checkpoint payload.
 pub(in crate::gpu_engine) const BLIND_PREFIX_KEY_BYTES: usize = 32;
 
-/// `QWEN4_BLIND_CACHE_MIB` in bytes; unset or unparsable means [`DEFAULT_BLIND_CACHE_BYTES`].
 pub fn blind_cache_bytes_from_env(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
         .map_or(DEFAULT_BLIND_CACHE_BYTES, |mib| mib.saturating_mul(1024 * 1024))
 }
 
-/// `true` when a request may store an L2 checkpoint: [`should_save_session_checkpoint`] and
-/// not the final turn.
 pub fn session_checkpoint_save_allowed(ext: &GenerateRequestExt) -> bool {
     should_save_session_checkpoint(ext.contract.as_ref()) && !ext.final_turn
 }
 
-/// Next 1D text RoPE position: strictly after every 3D mRoPE position (`0` when empty).
 pub fn mrope_next_pos(pos_t: &[i32], pos_h: &[i32], pos_w: &[i32]) -> i32 {
     pos_t
         .iter()
@@ -1577,18 +1503,8 @@ pub fn mrope_next_pos(pos_t: &[i32], pos_h: &[i32], pos_w: &[i32]) -> i32 {
         + 1
 }
 
-/// Shortest L2 checkpoint worth sealing at a turn boundary: a shorter one saves less prefill
-/// than its capture sync costs.
 pub const MIN_SESSION_CHECKPOINT_TOKENS: usize = 32;
 
-/// Depth of the L2 checkpoint a prompt can seal so the next turn of the conversation hits it:
-/// right after the prompt's last `<|im_end|>`. Everything behind it is the generation cue
-/// (`\n<|im_start|>assistant\n<think>` plus `</think>` with effort off), which the next turn
-/// renders differently (the historical reply replaces the cue), so a checkpoint of the whole
-/// prompt never matches the next turn. Every chat template turn ends with `<|im_end|>`, so the
-/// tokens up to it are byte-identical in the next turn. `None` without an `<|im_end|>`, when
-/// the boundary is the prompt's end, or when the checkpoint is shorter than
-/// [`MIN_SESSION_CHECKPOINT_TOKENS`].
 pub fn safe_session_checkpoint_depth(prompt_tokens: &[i32]) -> Option<usize> {
     let idx = prompt_tokens
         .iter()
@@ -1597,11 +1513,8 @@ pub fn safe_session_checkpoint_depth(prompt_tokens: &[i32]) -> Option<usize> {
     (depth >= MIN_SESSION_CHECKPOINT_TOKENS && depth < prompt_tokens.len()).then_some(depth)
 }
 
-/// Shared by the engine (seal / open around prefill) and the HTTP task (run deletion, stats),
-/// so `DELETE /v1/cache/run/{id}` never queues behind a GPU batch.
 pub type SharedBlindCache = std::sync::Arc<EngineBlindCache>;
 
-/// Counters exposed in `/debug/profile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlindCacheStats {
     pub active_runs: usize,
@@ -1623,30 +1536,17 @@ impl BlindCacheStats {
     }
 }
 
-/// L2 checkpoints of `x-perence-cache-key` requests, held only as two-factor ciphertext in RAM
-/// ([`qwen4_cache::ConcurrentEphemeralRunCache`]): the client key plus a server erase secret per
-/// object. Encryption and decryption run lock-free in parallel across 256 KiB chunks so an in-flight
-/// seal never stalls opens or deletes on the GPU thread.
-///
-/// The sealed plaintext is the checkpoint's prefix key followed by the session payload, so a
-/// restore matches tokens, image hashes and M-RoPE positions exactly as the plaintext store's
-/// key does. Nothing here touches disk or the plaintext [`EngineSessionCaches`].
 #[derive(Debug)]
 pub struct EngineBlindCache {
     pub(in crate::gpu_engine) cache: qwen4_cache::ConcurrentEphemeralRunCache,
-    /// The engine's run deletion fence (see [`EngineSessionCaches::run_fence`]).
     pub(in crate::gpu_engine) run_fence: std::sync::Arc<qwen4_cache::RunDeletionFence>,
     pub(in crate::gpu_engine) weights_fingerprint: u64,
-    /// Per-`(tenant_id, run_id)` monotonic seal counter so each run alternates across the 2
-    /// checkpoint slots independently of other runs or concurrent seals.
     pub(in crate::gpu_engine) run_slot_counters: std::sync::Mutex<std::collections::HashMap<(String, String), usize>>,
     pub(in crate::gpu_engine) hits: std::sync::atomic::AtomicU64,
     pub(in crate::gpu_engine) seals: std::sync::atomic::AtomicU64,
     pub(in crate::gpu_engine) deletes: std::sync::atomic::AtomicU64,
 }
 
-/// The prompt a blind checkpoint is keyed by: tokens, `(position, raw image SHA-256)` pairs,
-/// and per-token M-RoPE positions (empty for text-only `(i, i, i)`).
 #[derive(Debug, Clone, Copy)]
 pub struct BlindPrefix<'a> {
     pub tokens: &'a [i32],
@@ -1654,14 +1554,11 @@ pub struct BlindPrefix<'a> {
     pub mrope_positions: &'a [[i32; 3]],
 }
 
-/// Overwrites a plaintext staging buffer with volatile writes before it is freed.
 pub(in crate::gpu_engine) struct WipeOnDrop(pub(in crate::gpu_engine) Vec<u8>);
 
 impl Drop for WipeOnDrop {
     fn drop(&mut self) {
         for byte in self.0.iter_mut() {
-            // SAFETY: `byte` is a valid, aligned, exclusive reference into the live buffer. A
-            // volatile write cannot be removed as a dead store before the free.
             unsafe { std::ptr::write_volatile(byte, 0) };
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
@@ -1669,8 +1566,6 @@ impl Drop for WipeOnDrop {
 }
 
 impl EngineBlindCache {
-    /// RAM-only cache of `max_bytes`; erase secrets get best-effort `mlock` + `MADV_DONTDUMP`.
-    /// Seals commit through `run_fence`, the fence the engine's other run-keyed stores share.
     pub fn new(
         max_bytes: usize,
         weights_fingerprint: u64,
@@ -1692,7 +1587,6 @@ impl EngineBlindCache {
         }
     }
 
-    /// Budget from `QWEN4_BLIND_CACHE_MIB` (see [`blind_cache_bytes_from_env`]).
     pub fn from_env(
         weights_fingerprint: u64,
         run_fence: std::sync::Arc<qwen4_cache::RunDeletionFence>,
@@ -1715,7 +1609,6 @@ impl EngineBlindCache {
         }
     }
 
-    /// Binds every sealed object to the tenant, run, tool, release and loaded weights.
     pub(in crate::gpu_engine) fn binding<'a>(
         contract: &'a crate::tool_routing::RequestContract,
         manifest_sha256: [u8; 32],
@@ -1738,7 +1631,6 @@ impl EngineBlindCache {
         qwen4_cache::ttl_session_cache::sha256(&seed)
     }
 
-    /// The plaintext store's prefix key at `depth` (tenant-salted, weights-bound).
     pub(in crate::gpu_engine) fn prefix_key(
         &self,
         tenant_id: &str,
@@ -1755,9 +1647,6 @@ impl EngineBlindCache {
         prefix.keys_at(&[depth]).ok()?[0].map(|k| k.0)
     }
 
-    /// Seals the session `payload` captured after all of `prefix.tokens`. ZDR or a zero TTL
-    /// seals nothing, and a run deleted after the contract's admission is refused as closed.
-    /// The plaintext staging copy is wiped before returning.
     pub fn seal_checkpoint(
         &self,
         client_key: &crate::tool_routing::BlindCacheKey,
@@ -1811,10 +1700,6 @@ impl EngineBlindCache {
         Ok(outcome)
     }
 
-    /// Opens the deepest matching checkpoint across the run's sealed slots when it covers a prefix
-    /// of this request (tokens, images and positions). A wrong key, another tenant, a closed or
-    /// expired run, failed authentication, or a prefix mismatch is an error that callers treat as
-    /// a cold miss; decrypted buffers zeroize themselves on drop.
     pub fn open_checkpoint(
         &self,
         client_key: &crate::tool_routing::BlindCacheKey,
@@ -1878,8 +1763,6 @@ impl EngineBlindCache {
         }
     }
 
-    /// Zeroizes the run's erase secrets (its ciphertext becomes undecryptable) and tombstones
-    /// it. `false` when the run does not exist or belongs to another tenant.
     pub fn delete_run(&self, tenant_id: &str, run_id: &str) -> bool {
         self.run_slot_counters
             .lock()
@@ -1893,9 +1776,6 @@ impl EngineBlindCache {
         deleted
     }
 
-    /// Closes a blind run once its declared final turn ends, only when `client_key` proves
-    /// ownership of the run: a key that failed to open it is no evidence. `true` when a run was
-    /// closed.
     pub fn close_run_after_final_turn(
         &self,
         contract: Option<&crate::tool_routing::RequestContract>,
@@ -1921,31 +1801,18 @@ impl EngineBlindCache {
         closed
     }
 
-    /// Erases runs past their deadline; returns how many.
     pub fn evict_expired(&self, now_unix: u64) -> usize {
         self.cache.evict_expired(now_unix)
     }
 }
 
-/// What happened to the plaintext L2 checkpoints of a deleted run.
 #[derive(Debug)]
 pub enum CheckpointEviction {
-    /// Evicted inline; the count removed.
     Evicted(usize),
-    /// The store was busy (a save or lookup held it), so a background thread evicts the run
-    /// once it is free. The run's tombstone already blocks every read meanwhile, and its
-    /// deletion generation every write.
     Deferred(std::thread::JoinHandle<()>),
-    /// A spill file could not be unlinked. It stays recorded and is retried by the next
-    /// deletion of the run or expiry sweep.
     Failed(String),
 }
 
-/// Exit guard of a request that declared `x-perence-final-turn: true`. Armed once the request
-/// is accepted, it closes the run when the request ends on any path (completion, client
-/// disconnect, worker error, failed write): the blind run only for the request's verified
-/// client key, and the run's session pattern ring, which a final turn never binds to because it
-/// may not write.
 pub struct FinalTurnFinalizer {
     pub(in crate::gpu_engine) blind: SharedBlindCache,
     pub(in crate::gpu_engine) patterns: std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
@@ -1954,7 +1821,6 @@ pub struct FinalTurnFinalizer {
 }
 
 impl FinalTurnFinalizer {
-    /// `None` unless `final_turn` is declared and the contract names its run.
     pub fn arm(
         blind: &SharedBlindCache,
         patterns: &std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
@@ -1992,21 +1858,12 @@ impl Drop for FinalTurnFinalizer {
     }
 }
 
-/// Result of [`delete_run_caches`].
 #[derive(Debug)]
 pub struct RunCacheDeletion {
-    /// The run's blind erase secrets were zeroized.
     pub blind_erased: bool,
     pub checkpoints: CheckpointEviction,
 }
 
-/// `DELETE /v1/cache/run/{id}`: advances the run's deletion generation first (so no save, seal
-/// or index entry admitted before now can commit afterwards, even for a run that holds nothing
-/// yet, and later requests of the run are tombstoned), shreds the blind run (zeroizing 32-byte
-/// secrets under a lock nothing holds for long), drops the run's claims on host image embeddings,
-/// queues its device image claims and automatic prefix pins for the GPU worker, then evicts
-/// plaintext checkpoints inline when the store is free or on a background thread when it is not,
-/// so the caller never waits behind a save.
 pub fn delete_run_caches(
     fence: &qwen4_cache::RunDeletionFence,
     blind: &EngineBlindCache,
@@ -2046,28 +1903,18 @@ pub fn delete_run_caches(
     }
 }
 
-// ============================================================================================
-// Wave 2A-Finish: live L2 session checkpoints (capture after prefill, restore before prefill)
-// and the Tier-0 `%globaltimer` trace ring readback.
-// ============================================================================================
-
-/// Byte sizes of the live state regions an L2 checkpoint captures.
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CaptureSizes {
-    /// One full-attention layer: KV rows of the prompt plus FP8 scales.
     pub kv_layer_bytes: usize,
     pub num_full_layers: usize,
-    /// MTP K / V (one `kv_layer_bytes` each) and its boundary hidden state are captured.
     pub mtp: bool,
     pub ssm_bytes: usize,
     pub conv_bytes: usize,
     pub ple_conv_bytes: Option<usize>,
-    /// MTP boundary `hc_streams` row.
     pub hc_bytes: usize,
 }
 
-/// Where each region lands in the single pinned capture buffer (contiguous, in copy order).
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CaptureSpans {
@@ -2084,14 +1931,12 @@ pub(crate) struct CaptureSpans {
     pub total: usize,
 }
 
-/// Lays the capture regions out back to back, so one buffer receives every async D2H copy.
 #[cfg(any(feature = "cuda", test))]
 #[cfg(test)]
 pub(crate) fn plan_capture_spans(sizes: CaptureSizes) -> CaptureSpans {
     plan_capture_spans_with_qsa(sizes, None, 0)
 }
 
-/// [`plan_capture_spans`] with an optional compact BF16 QSA indexer pooled-K cache section.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn plan_capture_spans_with_qsa(
     sizes: CaptureSizes,
@@ -2130,11 +1975,8 @@ pub(crate) fn plan_capture_spans_with_qsa(
     }
 }
 
-/// Live state copied to the host in one pinned D2H batch, plus everything needed to turn it
-/// into a [`qwen4_cache::FrozenToolState`] off the decode thread.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) struct RawCapturedSessionState<B> {
-    /// Capture buffer (at least `spans.total` bytes): the pinned buffer in the engine.
     pub buf: B,
     pub spans: CaptureSpans,
     pub tool_id: String,
@@ -2183,11 +2025,6 @@ impl<B: AsRef<[u8]>> RawCapturedSessionState<B> {
     }
 }
 
-/// Owns a reusable host capture buffer. When `sanitize` is set (a blind run), every byte of the
-/// buffer, including any tail an earlier, larger capture left behind, is zeroized whenever
-/// ownership leaves the save: when [`Self::into_reusable`] hands it back to the idle pool, and when
-/// it is dropped on an error or a panic. A blind checkpoint is only ever stored encrypted, so no
-/// plaintext copy may outlive the save in a buffer that the pool keeps for later requests.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) struct SanitizingCaptureBuf<B: AsMut<[u8]>> {
     pub(in crate::gpu_engine) buf: Option<B>,
@@ -2203,7 +2040,6 @@ impl<B: AsMut<[u8]>> SanitizingCaptureBuf<B> {
         }
     }
 
-    /// Returns the buffer for reuse, zeroized in full first when it held blind state.
     pub fn into_reusable(mut self) -> B {
         let mut buf = self.buf.take().expect("capture buffer present");
         if self.sanitize {
@@ -2238,11 +2074,6 @@ impl<B: AsMut<[u8]>> AsMut<[u8]> for SanitizingCaptureBuf<B> {
     }
 }
 
-/// Copies `payload` into the front of the reusable host `staging` buffer and runs `upload` on that
-/// prefix. `upload` must finish every transfer that reads the prefix before it returns. When
-/// `sanitize` is set (a decrypted blind checkpoint), the whole staging buffer, including the tail
-/// an earlier, larger payload used, is zeroized afterwards whether the upload succeeded, failed or
-/// panicked, so no plaintext survives in the buffer for the next request.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn upload_via_staging<B: AsMut<[u8]> + ?Sized, T>(
     staging: &mut B,
@@ -2250,8 +2081,6 @@ pub(crate) fn upload_via_staging<B: AsMut<[u8]> + ?Sized, T>(
     sanitize: bool,
     upload: impl FnOnce(&[u8]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    /// Zeroizes the whole staging buffer when dropped, which covers success, early error returns
-    /// and unwinding alike.
     struct WipeStaging<'a> {
         bytes: &'a mut [u8],
         sanitize: bool,
@@ -2277,8 +2106,6 @@ pub(crate) fn upload_via_staging<B: AsMut<[u8]> + ?Sized, T>(
     upload(&staged.bytes[..payload.len()])
 }
 
-/// One L2 checkpoint save handed to the background saver thread (owned: no borrows of the
-/// request outlive the decode thread's call).
 #[cfg(any(feature = "cuda", test))]
 pub(crate) struct SessionSaveJob<B> {
     pub raw: RawCapturedSessionState<B>,
@@ -2287,8 +2114,6 @@ pub(crate) struct SessionSaveJob<B> {
     pub mrope: Vec<[i32; 3]>,
 }
 
-/// Builds, encodes and stores one checkpoint (the CPU / RAM / SSD part of a save) at depth
-/// `prompt_tokens.len()`. Runs on the background saver thread.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
     caches: &std::sync::Mutex<EngineSessionCaches>,
@@ -2306,8 +2131,6 @@ pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
     };
     let state = job.raw.build_state()?;
     let payload = encode_session_payload(&state);
-    // Compute SHA-256 prefix key and convert payload Vec -> Arc<[u8]> completely OUTSIDE
-    // `session_caches` lock so unrelated requests never block on 300 MiB copies/hashing.
     let weights_fingerprint = lock_session_caches(caches).weights_fingerprint;
     let prefix = PrefixKeyInput {
         tenant_salt: tenant_id.as_bytes(),
@@ -2322,8 +2145,6 @@ pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
         payload,
     )
     .map_err(|err| anyhow::anyhow!("{err}"))?;
-    // Insert into RAM index under a short O(1) lock, then run any SSD spill + hardware CRC32C
-    // completely outside the mutex so HTTP vision checks and GPU worker lookups never stall.
     let (outcome, spills) = lock_session_caches(caches)
         .save_preencoded_checkpoint_no_io(&job.contract, job.raw.prompt_tokens.len(), prepared)
         .map_err(|err| anyhow::anyhow!("{err}"))?;
@@ -2335,7 +2156,6 @@ pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
             }
             Err(err) => {
-                // Evict the overflow RAM entry so disk-full failures never grow RAM past budget.
                 let _ = lock_session_caches(caches).abort_ssd_spill(&spill);
                 return Err(anyhow::anyhow!("{err}"));
             }
@@ -2344,9 +2164,6 @@ pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
     Ok(outcome)
 }
 
-/// Blind counterpart of [`run_session_save_job`]: builds and encodes the checkpoint, then seals
-/// it in the [`EngineBlindCache`] under the client key. The encoded plaintext is wiped after
-/// sealing, and nothing reaches the plaintext checkpoint store or disk.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn run_blind_session_save_job<B: AsRef<[u8]>>(
     blind: &EngineBlindCache,
@@ -2372,8 +2189,6 @@ pub(crate) fn run_blind_session_save_job<B: AsRef<[u8]>>(
         .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
-/// Where a background save stores its checkpoint: sealed in the blind cache under the client key,
-/// or in the plaintext checkpoint store when `None`.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) type BlindSaveTarget<'a> = (
     &'a EngineBlindCache,
@@ -2381,9 +2196,6 @@ pub(crate) type BlindSaveTarget<'a> = (
     Option<u64>,
 );
 
-/// The body of one background save thread: stores the checkpoint (sealed when `blind` is set,
-/// plaintext otherwise), logs the outcome and returns the capture buffer for reuse. A blind
-/// capture buffer comes back zeroized in full; see [`SanitizingCaptureBuf`].
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn run_session_save_and_recycle<B: AsRef<[u8]> + AsMut<[u8]>>(
     caches: &std::sync::Mutex<EngineSessionCaches>,
@@ -2397,14 +2209,13 @@ pub(crate) fn run_session_save_and_recycle<B: AsRef<[u8]> + AsMut<[u8]>>(
             Err(err) => tracing::warn!(error = %err, "failed to seal blind L2 session checkpoint"),
         },
         None => match run_session_save_job(caches, &job) {
-            Ok(outcome) => tracing::info!(?outcome, depth, "saved L2 session checkpoint"),
-            Err(err) => tracing::warn!(error = %err, "failed to save L2 session checkpoint"),
+            Ok(outcome) => tracing::info!(?outcome, depth, run_id = %job.raw.release, "saved L2 session checkpoint"),
+            Err(err) => tracing::warn!(error = %err, depth, run_id = %job.raw.release, "failed to save L2 session checkpoint"),
         },
     }
     job.raw.buf.into_reusable()
 }
 
-/// Wall-clock unix seconds, the time base of the blind cache.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -2412,7 +2223,6 @@ pub(crate) fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Locks the L2 / L3 caches; a panicked saver thread cannot poison them for later requests.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn lock_session_caches(
     caches: &std::sync::Mutex<EngineSessionCaches>,
@@ -2420,23 +2230,13 @@ pub(in crate::gpu_engine) fn lock_session_caches(
     caches.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// At most one L2 checkpoint save in flight. Every reader of the checkpoint store joins it
-/// first (`join`), and dropping the saver joins it, so the next lookup always sees the save.
-#[cfg(any(feature = "cuda", test))]
-/// Maximum number of concurrent background L2 session saves kept in flight before the GPU worker
-/// waits on the oldest save to recycle its pinned buffer (matches `MAX_CONCURRENT_SLOTS = 64`
-/// so a full 64-slot admission burst never stalls on background CPU serialization).
 #[cfg(any(feature = "cuda", test))]
 pub(crate) const SESSION_SAVER_MAX_INFLIGHT: usize =
     qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
 
-/// Maximum number of idle pinned capture buffers retained after a burst finishes so host RAM
-/// returns to a small steady-state footprint.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) const SESSION_PINNED_POOL_MAX_IDLE: usize = 4;
 
-/// Pushes a recycled buffer onto `pool` only while `pool.len() < cap`, dropping excess burst
-/// buffers cleanly once in-flight saves drain.
 #[cfg(any(feature = "cuda", test))]
 #[cfg(test)]
 pub(crate) fn push_pinned_buf_capped<T>(pool: &mut Vec<T>, buf: T, cap: usize) {
@@ -2445,8 +2245,6 @@ pub(crate) fn push_pinned_buf_capped<T>(pool: &mut Vec<T>, buf: T, cap: usize) {
     }
 }
 
-/// Starts a session save thread on the service's CPUs: the GPU worker that starts it is pinned
-/// to one core, which the thread and its encryption workers would otherwise inherit.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn spawn_saver_thread<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
@@ -2457,19 +2255,10 @@ pub(in crate::gpu_engine) fn spawn_saver_thread<T: Send + 'static>(
     })
 }
 
-/// Minimum prompt length for generic (`__generic_turns__`) post-tok0 L2 checkpoint saves on
-/// discrete Blackwell GPUs (RTX 5090 / RTX PRO 6000): re-prefilling `< 1024` tokens takes
-/// `<= 30 ms` while capturing + background-saving + joining an L2 checkpoint can stall `160-230 ms`.
 pub const GENERIC_POST_TOK0_MIN_TOKENS_DISCRETE: usize = 1_024;
-/// Maximum prompt length for generic (`__generic_turns__`) post-tok0 L2 checkpoint saves on
-/// discrete Blackwell GPUs: above `32_768` tokens (~320 MiB FP8 KV), synchronous D2H capture of
-/// one-shot long-context prompts (64K..1M = 0.65..10.2 GiB) stalls decode for 0.4..6.1 seconds
-/// right after `tok0`. Explicit `x-perence-run-id` sessions bypass this cap.
 pub const GENERIC_POST_TOK0_MAX_TOKENS_DISCRETE: usize = 32_768;
-/// Minimum prompt length for generic post-tok0 L2 checkpoint saves on unified-memory GB10.
 pub const GENERIC_POST_TOK0_MIN_TOKENS_UMA: usize = 256;
 
-/// Returns `true` when post-tok0 L2 checkpoint saving is worth the capture cost for this request.
 pub fn should_save_generic_post_tok0_checkpoint(
     is_generic_session: bool,
     unified_memory: bool,
@@ -2488,9 +2277,6 @@ pub fn should_save_generic_post_tok0_checkpoint(
     within_max && prompt_len >= min_tokens && prompt_len.saturating_sub(restored_start) >= 64
 }
 
-/// Bounded pool of background L2 session save threads tagged by `run_id` and saved prompt depth
-/// so concurrent requests with unrelated `run_id`s (or repeated same-length synthetic generic
-/// prompts) never stall waiting for an earlier request's CPU checkpoint write.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) struct BackgroundSessionSaver<T> {
     pub(in crate::gpu_engine) pending: Vec<(Option<String>, usize, std::thread::JoinHandle<T>)>,
@@ -2507,7 +2293,6 @@ impl<T> Default for BackgroundSessionSaver<T> {
 
 #[cfg(any(feature = "cuda", test))]
 impl<T: Send + 'static> BackgroundSessionSaver<T> {
-    /// Non-blockingly reclaims every finished background save handle.
     pub fn reclaim_finished(&mut self) -> Vec<T> {
         let mut reclaimed = Vec::new();
         let mut i = 0;
@@ -2524,8 +2309,6 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
         reclaimed
     }
 
-    /// Joins any finished saves (and the oldest save if at `SESSION_SAVER_MAX_INFLIGHT`), then
-    /// spawns `work` tagged with `run_id` and saved prompt `depth`.
     pub fn spawn_tagged_with_depth<F>(&mut self, run_id: Option<String>, depth: usize, work: F) -> Vec<T>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -2541,8 +2324,6 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
         reclaimed
     }
 
-    /// Joins any finished saves (and the oldest save if at `SESSION_SAVER_MAX_INFLIGHT`), then
-    /// spawns `work` tagged with `run_id`.
     pub fn spawn_tagged<F>(&mut self, run_id: Option<String>, work: F) -> Vec<T>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -2550,9 +2331,6 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
         self.spawn_tagged_with_depth(run_id, 0, work)
     }
 
-    /// Joins matching in-flight saves for explicit `run_id`s without ever blocking synthetic
-    /// `__generic_turns__:*` lookups (which only non-blockingly reclaim already-finished saves,
-    /// preventing 160-700 ms stalls when unrelated prompts happen to share a 64-token prefix).
     pub fn join_for_run_id_and_len(&mut self, target: Option<&str>, _prompt_len: usize) -> Vec<T> {
         let mut reclaimed = self.reclaim_finished();
         let Some(target_id) = target else {
@@ -2575,14 +2353,11 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
         reclaimed
     }
 
-    /// Joins every in-flight save whose `run_id` matches `target` (plus opportunistically reclaims
-    /// any already-finished saves), without blocking on unrelated in-flight `run_id`s.
     #[cfg(test)]
     pub fn join_for_run_id(&mut self, target: Option<&str>) -> Vec<T> {
         self.join_for_run_id_and_len(target, usize::MAX)
     }
 
-    /// Joins all in-flight saves and returns every reclaimed output.
     pub fn join_all(&mut self) -> Vec<T> {
         let mut reclaimed = Vec::with_capacity(self.pending.len());
         for (_, _, handle) in self.pending.drain(..) {
@@ -2593,7 +2368,6 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
         reclaimed
     }
 
-    /// Joins all previous saves (returning the last output), then starts `work` on a new thread.
     #[cfg(test)]
     pub fn spawn<F>(&mut self, work: F) -> Option<T>
     where
@@ -2604,7 +2378,6 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
         previous
     }
 
-    /// Waits for all in-flight saves and returns the last output (or `None` when idle).
     #[cfg(test)]
     pub fn join(&mut self) -> Option<T> {
         self.join_all().pop()
@@ -2625,13 +2398,9 @@ impl<T> Drop for BackgroundSessionSaver<T> {
     }
 }
 
-/// `tool_id` stamped into L2 session snapshots (the `release` field carries the `run_id`).
 pub const SESSION_SNAPSHOT_TOOL_ID: &str = "perence-session";
 pub(in crate::gpu_engine) const SESSION_PAYLOAD_MAGIC: &[u8; 8] = b"Q4SESS01";
 
-/// `(start position, raw image SHA-256)` of every `<|image_pad|>` span, in prompt order, for the
-/// checkpoint prefix key. `None` when the span count differs from the hash count, so a prompt
-/// whose images cannot be attributed is never keyed (and never restored from a wrong image).
 pub fn image_hash_positions(
     prompt: &[i32],
     image_pad_id: i32,
@@ -2647,7 +2416,6 @@ pub fn image_hash_positions(
     hashes_iter.next().is_none().then_some(out)
 }
 
-/// Per-token `[t, h, w]` M-RoPE positions for the checkpoint prefix key.
 pub fn mrope_positions(pos_t: &[i32], pos_h: &[i32], pos_w: &[i32]) -> Vec<[i32; 3]> {
     pos_t
         .iter()
@@ -2657,13 +2425,80 @@ pub fn mrope_positions(pos_t: &[i32], pos_h: &[i32], pos_w: &[i32]) -> Vec<[i32;
         .collect()
 }
 
-/// `true` only when the request may retain a checkpoint: a contract with `tenant_id` +
-/// `run_id`, no ZDR, and a non-zero TTL. Checked BEFORE the GPU state is copied to the host, so
-/// ZDR requests write zero bytes anywhere.
-/// Returns `true` when a stateless generic OpenAI request (no explicit session contract) should
-/// split prefill at `depth` (`prompt_len - 6`) to save an L2 session checkpoint before `tok0`.
-/// Keeps multi-turn conversations (`<= 8,192` tokens) cached while skipping synchronous `>100 MiB`
-/// D2H stalls + 6-token tail splits on long cold single-turn prompts (`9.6K` / `40K`).
+pub const LCP_RADIX_MAX_PROMPT_TOKENS: usize = 32_768;
+pub const LCP_RADIX_MAX_CAPTURED_TOKENS: usize = 16_384;
+pub const LCP_RADIX_TOOL_ID: &str = "auto_lcp_radix";
+
+pub fn should_restore_radix_snapshot(
+    prompt_len: usize,
+    header: &qwen4_cache::StateSnapshotHeader,
+) -> bool {
+    prompt_len <= LCP_RADIX_MAX_PROMPT_TOKENS
+        || header.tool_id != LCP_RADIX_TOOL_ID
+        || header.qsa_valid_len > 0
+}
+
+pub fn compute_lcp_radix_split_depth(
+    recent: &[(Option<String>, Option<String>, Vec<i32>)],
+    tenant_id: Option<&str>,
+    prompt_tokens: &[i32],
+    min_exclusive: usize,
+) -> Option<usize> {
+    if prompt_tokens.len() > LCP_RADIX_MAX_PROMPT_TOKENS {
+        return None;
+    }
+    let norm = normalize_radix_tenant(tenant_id);
+    let page = qwen4_core::DEFAULT_PAGE_SIZE;
+    let mut best = 0usize;
+    for (t, _, prev) in recent {
+        if normalize_radix_tenant(t.as_deref()) != norm {
+            continue;
+        }
+        let lcp = prev
+            .iter()
+            .zip(prompt_tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let aligned = (lcp / page) * page;
+        if aligned > best {
+            best = aligned;
+        }
+    }
+    (best >= AUTO_PREFIX_MIN_TOKENS
+        && best < prompt_tokens.len()
+        && best > min_exclusive)
+        .then_some(best)
+}
+
+pub fn record_recent_prefix_prompt_into(
+    recent: &mut Vec<(Option<String>, Option<String>, Vec<i32>)>,
+    tenant_id: Option<&str>,
+    run_id: Option<&str>,
+    tokens: &[i32],
+) {
+    if tokens.len() > LCP_RADIX_MAX_PROMPT_TOKENS {
+        return;
+    }
+    let cap = tokens.len().min(LCP_RADIX_MAX_CAPTURED_TOKENS);
+    if cap < AUTO_PREFIX_MIN_TOKENS {
+        return;
+    }
+    let norm = normalize_radix_tenant(tenant_id);
+    recent.retain(|(t, r, prev)| {
+        !(normalize_radix_tenant(t.as_deref()) == norm
+            && r.as_deref() == run_id
+            && prev.as_slice() == &tokens[..cap])
+    });
+    if recent.len() >= 4 {
+        recent.remove(0);
+    }
+    recent.push((
+        tenant_id.map(str::to_string),
+        run_id.map(str::to_string),
+        tokens[..cap].to_vec(),
+    ));
+}
+
 pub fn should_split_generic_session_checkpoint(depth: usize, restored_start: usize) -> bool {
     (256..=8192).contains(&depth) && depth.saturating_sub(restored_start) >= 64
 }
@@ -2679,12 +2514,6 @@ pub fn should_save_session_checkpoint(
     })
 }
 
-/// [`should_save_session_checkpoint`] that also honors the request's [`PrivacyPolicy`]: a
-/// request without cache writes (`x-perence-cache-write: false`) or on its final turn
-/// (`x-perence-final-turn: true`, e.g. `doc-summary`, `tool-faq`, `tool-eval`) saves
-/// no L2 checkpoint, since no later turn reuses it.
-///
-/// [`PrivacyPolicy`]: crate::tool_routing::PrivacyPolicy
 pub fn should_save_session_checkpoint_with_privacy(
     contract: Option<&crate::tool_routing::RequestContract>,
     privacy: Option<&crate::tool_routing::PrivacyPolicy>,
@@ -2693,20 +2522,14 @@ pub fn should_save_session_checkpoint_with_privacy(
         && privacy.is_none_or(|p| p.cache_write && !p.final_turn)
 }
 
-/// `true` when a released slot's private VRAM (SSM banks, conv state, DFlash2 ring, private KV
-/// and scale pages) is zeroed before its pages return to the free pool: always for ZDR, and for
-/// every request with `QWEN4_SCRUB_VRAM_ON_RELEASE=1`.
 pub fn should_scrub_slot_vram(zdr: bool, scrub_all: bool) -> bool {
     zdr || scrub_all
 }
 
-/// `QWEN4_SCRUB_VRAM_ON_RELEASE`: `1` / `true` scrubs every released slot, not only ZDR ones.
 pub fn parse_scrub_vram_env(raw: Option<&str>) -> bool {
     matches!(raw.map(str::trim), Some("1" | "true" | "on"))
 }
 
-/// Consecutive KV page ids as `(first page, pages)` runs, so a scrub issues one
-/// `cuMemsetD8Async` per run and buffer instead of one per page.
 pub fn coalesce_page_runs(pages: &[u32]) -> Vec<(u32, u32)> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for &p in pages {
@@ -2718,27 +2541,17 @@ pub fn coalesce_page_runs(pages: &[u32]) -> Vec<(u32, u32)> {
     runs
 }
 
-/// `true` when the single-stream decode state is committed exactly up to the next feed: every
-/// prompt and generated token except the last one has its KV row written (`kv_rows`), so the
-/// state can move into a concurrent slot whose next step feeds that last token.
 pub fn single_stream_can_yield(kv_rows: usize, prompt_len: usize, generated: usize) -> bool {
     generated > 0 && kv_rows + 1 == prompt_len + generated
 }
 
-/// Which cached prefix seeds the GPU state before prefill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixSource {
     None,
-    /// L1 static `.q4state` tool snapshot covering this many tokens.
     ToolBank(usize),
-    /// L2 conversation checkpoint covering this many tokens.
     Session(usize),
 }
 
-/// Tokens of the L1 `.q4state` prefix a concurrent slot may map from shared pinned pages: the
-/// L1 match must win [`select_prefix_source`] against the request's actual L2 checkpoint depth
-/// (`None` when there is no checkpoint, the request is ZDR, or it has no run ID), and image
-/// requests never share. `None` gives the slot private pages.
 pub fn l1_cow_prefix_tokens(
     l1_tokens: Option<usize>,
     l2_depth: Option<usize>,
@@ -2754,9 +2567,6 @@ pub fn l1_cow_prefix_tokens(
     }
 }
 
-/// Picks the prefix that reuses more tokens. A depth must leave at least one prompt token to
-/// prefill (its logits produce the first completion token). Ties keep the L1 bank, whose VRAM
-/// DtoD restore is cheaper than the L2 host upload.
 pub fn select_prefix_source(
     tool_len: Option<usize>,
     session_depth: Option<usize>,
@@ -2776,10 +2586,8 @@ pub(in crate::gpu_engine) fn push_session_section(out: &mut Vec<u8>, bytes: &[u8
     out.extend_from_slice(bytes);
 }
 
-/// Serializes a captured live state (KV + SSM + conv + PLE + MTP boundary) for the L2 store.
 pub fn encode_session_payload(state: &qwen4_cache::FrozenToolState) -> Vec<u8> {
     let hdr = state.header();
-    // Customer prompt text: this temporary copy is wiped when it goes.
     let tokens: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(
         state
             .prompt_tokens()
@@ -2849,12 +2657,6 @@ impl<'a> SessionPayloadReader<'a> {
     }
 }
 
-/// Inverse of [`encode_session_payload`]; rejects truncated, padded, or foreign bytes.
-/// Tag used by `BackgroundSessionSaver` to match in-flight L2 saves with follow-up lookups.
-/// Explicit `run_id`s keep their exact ID; synthetic `"__generic_turns__"` requests include a
-/// 64-bit FNV-1a fingerprint of the first 64 prompt tokens so unrelated generic prompts never
-/// stall waiting on a prior prompt's CPU checkpoint serialization while multi-turn continuations
-/// (which share the exact leading tokens) still join Turn 1's save cleanly.
 pub fn session_save_tag(run_id: &str, tokens: &[i32]) -> String {
     if run_id != "__generic_turns__" {
         return run_id.to_string();
@@ -2940,9 +2742,6 @@ pub fn decode_session_payload(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenT
     Ok(state)
 }
 
-/// Fast ephemeral session-payload decoder for live HostRam / CRC-verified SSD restores in
-/// `lookup_session_state`: uses `FrozenToolState::build_ephemeral` to skip the double byte-by-byte
-/// FNV-1a64 + CRC32C scan (~140 ms saved per Multi-Turn restore).
 pub fn decode_session_payload_ephemeral(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenToolState> {
     let mut r = SessionPayloadReader { raw };
     if &r.array::<8>()? != SESSION_PAYLOAD_MAGIC {
@@ -3014,22 +2813,15 @@ pub fn decode_session_payload_ephemeral(raw: &[u8]) -> anyhow::Result<qwen4_cach
     Ok(state)
 }
 
-/// Power-of-two `%globaltimer` stamp slots in the 128 KiB VRAM trace ring.
 pub const TRACE_RING_SLOTS: usize = 2048;
-/// `g_perence_trace_mask`: the kernels index the ring with `round & mask`.
 pub const TRACE_RING_MASK: u32 = (TRACE_RING_SLOTS - 1) as u32;
-/// Bytes of stamps the end-of-turn readback copies (2,048 x 48 B = 96 KiB).
 pub const TRACE_RING_STAMP_BYTES: usize =
     TRACE_RING_SLOTS * crate::telemetry::GPU_ROUND_STAMP_BYTES;
 
-/// Little-endian bytes written into `g_perence_trace_ring` (ring device pointer) and
-/// `g_perence_trace_mask` at boot.
 pub fn trace_ring_bind_payload(ring_ptr: u64) -> ([u8; 8], [u8; 4]) {
     (ring_ptr.to_le_bytes(), TRACE_RING_MASK.to_le_bytes())
 }
 
-/// Decodes the end-of-turn readback: closed GPU rounds ordered by round, and the
-/// `u32[40][256]` MoE routing histogram.
 pub fn decode_turn_gpu_readback(
     ring: &[u8],
     hist: &[u8],
@@ -3042,19 +2834,14 @@ pub fn decode_turn_gpu_readback(
     )
 }
 
-/// Parses `QWEN4_V13_FUSED_STOCH_VERIFY`: only `1|true|on` enables the fused V13 kernel, so the
-/// default stays on the A/B-verified two-kernel reduce + verify path.
 pub fn parse_fused_stoch_verify_env(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
 }
 
-/// `lmhead_topk_stoch_reduce_verify_v13_sm120` replaces reduce + verify for `B = 1..=8` when
-/// opted in and present in the cubin.
 pub fn use_v13_fused_stoch_verify(enabled: bool, has_kernel: bool, b: usize) -> bool {
     enabled && has_kernel && (1..=MAX_DECODE_BATCH).contains(&b)
 }
 
-/// f32 -> BF16 bit pattern, round-to-nearest-even (NaN stays a quiet NaN).
 pub fn f32_to_bf16_bits(x: f32) -> u16 {
     let bits = x.to_bits();
     if x.is_nan() {
@@ -3064,12 +2851,10 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
     (bits.wrapping_add(round) >> 16) as u16
 }
 
-/// BF16 bit pattern -> f32 (exact).
 pub fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
-/// Packs a ViT output (`num_merged_tokens x 2048` f32) as an L3 BF16 embedding.
 pub fn vision_embedding_from_f32(
     img: &PreprocessedImage,
     embeds: &[f32],
@@ -3092,7 +2877,6 @@ pub fn vision_embedding_from_f32(
     })
 }
 
-/// Result of [`LiveQwen4Engine::prewarm_request`] (`POST /v1/prewarm`).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct PrewarmStats {
     pub tool_state_ready: bool,
@@ -3102,22 +2886,15 @@ pub struct PrewarmStats {
     pub images_stored: usize,
     pub state_ms: f64,
     pub vision_ms: f64,
-    /// Exact SHA-256 hashes of every image confirmed present in L3 (already cached or newly
-    /// stored), so `handle_prewarm` indexes every cached image without skipping on duplicates.
     #[serde(skip)]
     pub cached_shas: Vec<[u8; 32]>,
 }
 
-/// `true` when the snapshot was stamped by the engine's exact weights fingerprint (strict when
-/// `weights_fingerprint != 0`, rejecting unfingerprinted `0` snapshots).
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn snapshot_weights_match(hdr: &qwen4_cache::StateSnapshotHeader, weights_fingerprint: u64) -> bool {
     hdr.validate_fingerprint_strict(weights_fingerprint).is_ok()
 }
 
-/// State layout checks shared by L1 tool snapshots and L2 session checkpoints: a usable depth,
-/// the engine's KV dtype and weights, and the PLE conv / MTP boundary sections the active
-/// features need.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn snapshot_state_is_compatible(
     hdr: &qwen4_cache::StateSnapshotHeader,
@@ -3134,8 +2911,6 @@ pub(in crate::gpu_engine) fn snapshot_state_is_compatible(
             || (hdr.has_mtp_kv && hdr.mtp_last_hc_bytes.len == SNAPSHOT_HC_STREAM_BYTES))
 }
 
-/// L1 tool snapshots are keyed only by tool + release, so their prefix must also be text-only
-/// with `(i, i, i)` positions.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn snapshot_is_compatible(
     hdr: &qwen4_cache::StateSnapshotHeader,
@@ -3172,9 +2947,6 @@ impl VramKvPrefixSig {
     }
 }
 
-/// Shared L1 prefix page key for one `.q4state` snapshot: FNV-1a over its tool id, release,
-/// prompt hash, length and payload checksum, so two requests share pages only when they restore
-/// byte-identical prefix KV.
 pub fn l1_prefix_key(hdr: &qwen4_cache::StateSnapshotHeader) -> u64 {
     let mut bytes = Vec::with_capacity(hdr.tool_id.len() + hdr.release.len() + 26);
     bytes.extend_from_slice(hdr.tool_id.as_bytes());
@@ -3190,10 +2962,7 @@ pub fn l1_prefix_key(hdr: &qwen4_cache::StateSnapshotHeader) -> u64 {
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::gpu_engine) enum ToolRestoreMode {
-    /// Upload KV caches + SSM + conv + PLE conv from host snapshot into VRAM.
     FullUpload,
-    /// Immutable KV prefix `[0..L)` is already resident in VRAM; restore only mutated recurrent
-    /// state (33.1 MiB SSM + GDN conv + PLE conv) via async GDDR7 DtoD copy (~20 us).
     RecurrentOnlyDtod,
 }
 
@@ -3259,7 +3028,6 @@ where
 pub(in crate::gpu_engine) struct VramToolBankLru {
     pub(in crate::gpu_engine) budget_bytes: usize,
     pub(in crate::gpu_engine) used_bytes: usize,
-    /// Ordered oldest (LRU) at index 0 to newest (MRU) at the back.
     pub(in crate::gpu_engine) order: Vec<(qwen4_cache::ToolStateKey, usize)>,
 }
 
@@ -3287,7 +3055,6 @@ impl VramToolBankLru {
         self.order.iter().any(|(k, _)| k == key)
     }
 
-    /// Marks `key` as most-recently-used. Returns `true` if `key` was present.
     pub(in crate::gpu_engine) fn touch(&mut self, key: &qwen4_cache::ToolStateKey) -> bool {
         if let Some(pos) = self.order.iter().position(|(k, _)| k == key) {
             let entry = self.order.remove(pos);
@@ -3298,7 +3065,6 @@ impl VramToolBankLru {
         }
     }
 
-    /// Removes `key` from the LRU table and releases its accounted bytes.
     pub(in crate::gpu_engine) fn remove(&mut self, key: &qwen4_cache::ToolStateKey) -> bool {
         if let Some(pos) = self.order.iter().position(|(k, _)| k == key) {
             let (_, old_bytes) = self.order.remove(pos);
@@ -3309,8 +3075,6 @@ impl VramToolBankLru {
         }
     }
 
-    /// Inserts or updates `key` with `bytes`, evicting oldest entries until `used_bytes <= budget_bytes`.
-    /// Returns the list of evicted keys (empty if everything fit).
     pub(in crate::gpu_engine) fn insert(
         &mut self,
         key: qwen4_cache::ToolStateKey,
@@ -3334,8 +3098,6 @@ impl VramToolBankLru {
     }
 }
 
-/// Unified 68-byte packed decode control block (`[tok0..tok7, pos0..pos7, seq_pos]`) copied in a
-/// single pinned `cuMemcpyHtoDAsync` call before replaying any `B = 1..=8` CUDA Graph.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const DECODE_CTRL_BYTES: usize = 68;
 #[cfg(any(feature = "cuda", test))]
@@ -3345,8 +3107,6 @@ pub(in crate::gpu_engine) const DECODE_CTRL_POS_BYTE_OFF: usize = 32;
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const DECODE_CTRL_SEQ_POS_BYTE_OFF: usize = 64;
 
-/// Packs `[cur_tok_0..7, rope_pos_0..7, seq_pos]` into the 68-byte little-endian control block
-/// consumed directly by `embed_tokens_to_hc4` and all `_devpos` FP8 attention kernels.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn pack_decode_ctrl(
     tokens: &[i32],
@@ -3368,10 +3128,6 @@ pub(in crate::gpu_engine) fn pack_decode_ctrl(
     out
 }
 
-/// Bit-exact zero-rollback reconstruction of Layer-1 PLE rolling 9-tap `conv_state` (`[C, 9]` F32)
-/// after an MTP verification batch of size `verify_b` (`2..=8`) accepts `adv` (`1..verify_b`) tokens.
-///
-/// CPU reference verified against V8 GPU `splice_ple_conv_state_after_reject_gpu`.
 #[cfg(test)]
 pub(in crate::gpu_engine) fn splice_ple_conv_state_after_reject(
     pre: &[f32],
@@ -3396,15 +3152,10 @@ pub(in crate::gpu_engine) fn splice_ple_conv_state_after_reject(
     }
 }
 
-/// All 11 canonical `cuBLASLt` NVFP4 prefill `M` buckets warmed during idle prewarm and matched
-/// at runtime by [`cublaslt_nvfp4_bucket_m`].
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const CUBLASLT_NVFP4_CANONICAL_BUCKETS: [i32; 11] =
     [16, 32, 64, 128, 256, 384, 512, 640, 768, 896, 1024];
 
-/// Rounds prefill token count `b` up to canonical `cuBLASLt` NVFP4 buckets
-/// `{16, 32, 64, 128, 256, 384, 512, 640, 768, 896, 1024}` (or next multiple of 16 above 1024)
-/// so heuristic + descriptor cache hit rate is ~100% and `M_padded` is always a multiple of 16.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn cublaslt_nvfp4_bucket_m(b: i32) -> i32 {
     let b = b.max(1);
@@ -3416,11 +3167,6 @@ pub(in crate::gpu_engine) fn cublaslt_nvfp4_bucket_m(b: i32) -> i32 {
     ((b + 15) / 16) * 16
 }
 
-/// Returns `true` when an NVFP4 dense projection may safely dispatch through fixed-scale W4A4
-/// `CublasLtNvfp4` (`SAFE_ACT_TENSOR_SCALE = 0.0625`, clipping `|x| <= 168.0`).
-///
-/// `moe.shared_down_proj` MUST pass `allow_cublaslt_nvfp4 = false` so Qwen4's SwiGLU activation
-/// spikes (`> 65,504`) stay in BF16x2 with full FP32 exponent range instead of being truncated 400x!
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn can_use_cublaslt_nvfp4_for_dense(
     b: i32,
@@ -3442,15 +3188,11 @@ pub(in crate::gpu_engine) fn can_use_cublaslt_nvfp4_for_dense(
         && k <= 8192
 }
 
-/// V8-P0 2D launch grid `(4, B, 1)` for `fused_hc_inject_rmsnorm_fp16_{bf16,fp8}_sm120`, giving
-/// `B x` more active SMs and only 2 `__syncthreads()` per `(stream, token)` block.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn hc_inject_rmsnorm_grid(b: i32) -> (u32, u32, u32) {
     (4, b.max(1) as u32, 1)
 }
 
-/// V8-P2 exact-`B` kernel selector for `fused_gdn_in_proj_4way_conv_b{1,2,4,8}_sm120` and
-/// `fused_qkv_proj_3way_b{1,2,4,8}_sm120`.
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::gpu_engine) enum FusedProjBatchVariant {
@@ -3463,8 +3205,6 @@ pub(in crate::gpu_engine) enum FusedProjBatchVariant {
 
 #[cfg(any(feature = "cuda", test))]
 impl VisionCachePolicy {
-    /// The claim a device entry this request caches or reuses carries; `None` when the request
-    /// may not leave image state behind.
     pub(crate) fn device_claim(&self, now: std::time::Instant) -> Option<VisionRunClaim> {
         self.write_ttl_secs.map(|ttl| VisionRunClaim {
             run_id: self.run_id.clone(),
@@ -3472,8 +3212,6 @@ impl VisionCachePolicy {
         })
     }
 
-    /// Same as [`Self::device_claim`], returning `None` if this policy's run was deleted after
-    /// admission so any device entry written during the turn is dropped when the turn ends.
     pub(crate) fn fenced_device_claim(
         &self,
         fence: &qwen4_cache::RunDeletionFence,
@@ -3483,9 +3221,6 @@ impl VisionCachePolicy {
     }
 }
 
-/// Pre-allocated GPU vision slab allocator (4 KiB aligned blocks with coalescing free-list) so
-/// multimodal requests allocate and release device vision embeddings with zero live `cuMemAlloc`
-/// or `cuMemFree` stalls on the GPU worker thread.
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VisionSlabSlice {
@@ -3497,7 +3232,6 @@ pub(crate) struct VisionSlabSlice {
 #[derive(Debug)]
 pub(crate) struct VisionSlabAllocator {
     pub(in crate::gpu_engine) align: usize,
-    /// Sorted, non-overlapping free ranges `(offset, len)`.
     pub(in crate::gpu_engine) free: Vec<(usize, usize)>,
     pub(in crate::gpu_engine) allocated_bytes: usize,
 }
@@ -3545,7 +3279,6 @@ impl VisionSlabAllocator {
             .binary_search_by_key(&slice.offset, |&(off, _)| off)
             .unwrap_or_else(|i| i);
         self.free.insert(pos, (slice.offset, slice.len));
-        // Coalesce with next range.
         if pos + 1 < self.free.len() {
             let (o0, l0) = self.free[pos];
             let (o1, l1) = self.free[pos + 1];
@@ -3554,7 +3287,6 @@ impl VisionSlabAllocator {
                 self.free.remove(pos + 1);
             }
         }
-        // Coalesce with previous range.
         if pos > 0 {
             let (o0, l0) = self.free[pos - 1];
             let (o1, l1) = self.free[pos];
@@ -3566,8 +3298,6 @@ impl VisionSlabAllocator {
     }
 }
 
-/// Refcounted handle to a slice inside a pre-allocated [`VisionSlabAllocator`], returning its
-/// bytes to the slab free-list in `Drop` with zero CUDA driver calls.
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug)]
 pub(crate) struct VisionSlabAllocation {
@@ -3611,8 +3341,6 @@ impl Drop for VisionSlabAllocation {
     }
 }
 
-/// GPU vision buffer backing: either a zero-free-cost slice inside the pre-allocated vision slab
-/// or a standalone fallback `DeviceBuffer` for single images larger than the slab.
 #[cfg(feature = "cuda")]
 #[derive(Clone)]
 pub(crate) enum VisionDevBuf {
@@ -3644,8 +3372,6 @@ pub(in crate::gpu_engine) struct DeviceVisionEntry<B> {
     pub(in crate::gpu_engine) grid_thw: (usize, usize, usize),
     pub(in crate::gpu_engine) buf: B,
     pub(in crate::gpu_engine) bytes: usize,
-    /// No claim: encoded or uploaded by the current turn of a request that may not cache it,
-    /// so [`DeviceVisionCache::drop_unclaimed`] removes it when that turn ends.
     pub(in crate::gpu_engine) claims: Vec<VisionRunClaim>,
 }
 
@@ -3657,10 +3383,6 @@ impl<B> DeviceVisionEntry<B> {
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// LRU cache of image embeddings already on the device (`B` is the device buffer), keyed by
-/// tenant scope + raw-image SHA-256 + patch grid. Each entry carries the claims of the runs that
-/// cached or reused it, so run deletion and expiry release it like the host store does, while
-/// an entry written by a request that may not cache lives only until its turn ends.
 #[derive(Debug)]
 pub(crate) struct DeviceVisionCache<B> {
     pub(in crate::gpu_engine) entries: std::collections::VecDeque<DeviceVisionEntry<B>>,
@@ -3691,22 +3413,18 @@ impl<B: Clone> DeviceVisionCache<B> {
             .position(|e| e.key == *key && e.grid_thw == grid_thw && e.is_live(now))
     }
 
-    /// Whether a live entry for `key` and `grid_thw` is cached.
     pub(crate) fn contains(&self, key: &VramVisionKey, grid_thw: (usize, usize, usize), now: std::time::Instant) -> bool {
         self.position(key, grid_thw, now).is_some()
     }
 
-    /// Whether a live entry for `key` is cached under any grid.
     pub(crate) fn contains_key(&self, key: &VramVisionKey, now: std::time::Instant) -> bool {
         self.entries.iter().any(|e| e.key == *key && e.is_live(now))
     }
 
-    /// The buffer of a live entry, without touching its LRU position.
     pub(crate) fn peek(&self, key: &VramVisionKey, grid_thw: (usize, usize, usize), now: std::time::Instant) -> Option<B> {
         self.position(key, grid_thw, now).map(|i| self.entries[i].buf.clone())
     }
 
-    /// The buffer of a live entry and its embedding bytes, made most recently used.
     pub(crate) fn get(
         &mut self,
         key: &VramVisionKey,
@@ -3719,9 +3437,6 @@ impl<B: Clone> DeviceVisionCache<B> {
         Some(hit)
     }
 
-    /// Caches `buf`, deduplicating existing `(key, grid_thw)` entries, evicting expired entries
-    /// BEFORE live LRU entries, and never double-counting `self.bytes`. An entry larger than the
-    /// whole budget is not cached.
     pub(crate) fn insert(
         &mut self,
         key: VramVisionKey,
@@ -3734,8 +3449,6 @@ impl<B: Clone> DeviceVisionCache<B> {
             return;
         }
         let now = std::time::Instant::now();
-        // Deduplicate any existing entry for `(key, grid_thw)` so we never double-count `self.bytes`
-        // or leave stale duplicate entries behind.
         if let Some(pos) = self
             .entries
             .iter()
@@ -3777,7 +3490,6 @@ impl<B: Clone> DeviceVisionCache<B> {
     }
 
     pub(in crate::gpu_engine) fn evict_for_space(&mut self, incoming_bytes: usize, now: std::time::Instant) {
-        // First purge expired entries before evicting any live LRU entry.
         if self.entries.len() >= self.max_entries || self.bytes + incoming_bytes > self.max_bytes {
             let mut i = 0;
             while i < self.entries.len() {
@@ -3799,7 +3511,6 @@ impl<B: Clone> DeviceVisionCache<B> {
         }
     }
 
-    /// Adds `claim` to the cached entry, extending the same run's earlier claim lifetime.
     pub(crate) fn claim(&mut self, key: &VramVisionKey, grid_thw: (usize, usize, usize), claim: VisionRunClaim) {
         let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key && e.grid_thw == grid_thw) else {
             return;
@@ -3810,24 +3521,20 @@ impl<B: Clone> DeviceVisionCache<B> {
         }
     }
 
-    /// Removes every entry the current turn could use but may not leave behind.
     pub(crate) fn drop_unclaimed(&mut self) {
         self.retain_claimed(|_, _| true);
     }
 
-    /// Drops the claims `run_id` of `tenant_id` holds; returns how many entries that freed.
     pub(crate) fn release_run(&mut self, tenant_id: &str, run_id: &str) -> usize {
         self.retain_claimed(|key, c| {
             !(key.0.as_deref() == Some(tenant_id) && c.run_id.as_deref() == Some(run_id))
         })
     }
 
-    /// Drops lapsed claims; returns how many entries that freed.
     pub(crate) fn expire(&mut self, now: std::time::Instant) -> usize {
         self.retain_claimed(|_, c| c.expires_at > now)
     }
 
-    /// Keeps the claims `keep` accepts and removes every entry left without one.
     pub(in crate::gpu_engine) fn retain_claimed(&mut self, mut keep: impl FnMut(&VramVisionKey, &VisionRunClaim) -> bool) -> usize {
         let before = self.entries.len();
         let mut freed = 0usize;
@@ -3845,9 +3552,6 @@ impl<B: Clone> DeviceVisionCache<B> {
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// Indices of images whose embedding is in VRAM under this request's scoped key but missing
-/// from the request's L3 scope, each SHA-256 once. Covers both fresh ViT output and VRAM hits,
-/// so a later `perence-sha256:` reference always resolves. Empty when nothing may be retained.
 pub(crate) fn plan_vision_l3_write_through<V, L>(
     retain: bool,
     shas: &[[u8; 32]],
@@ -3873,7 +3577,6 @@ where
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// What `POST /v1/prewarm` `bake_l1` does with a rendered tool-prompt prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum L1BakePlan {
     Bake(qwen4_cache::ToolStateKey),
@@ -3881,9 +3584,6 @@ pub(crate) enum L1BakePlan {
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// A bake needs a PERENCE tool contract (the `(tool, release)` key), retention allowed (a ZDR
-/// prefix must not outlive its request), a [`qwen4_cache::ToolStateBank`] to register into, and
-/// a prompt that fits the context.
 pub(crate) fn plan_l1_bake(
     contract: Option<&crate::tool_routing::RequestContract>,
     has_bank: bool,
@@ -3909,7 +3609,6 @@ pub(crate) fn plan_l1_bake(
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// The parts of a banked [`qwen4_cache::FrozenToolState`] that decide an exact L1 hit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct L1StateFacts {
     pub prompt_token_len: usize,
@@ -3919,8 +3618,6 @@ pub(crate) struct L1StateFacts {
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// `true` when the banked state covers exactly `prompt_tokens` for these weights and KV dtype,
-/// so baking again would only rebuild the same state.
 pub(crate) fn is_exact_l1_hit(
     facts: &L1StateFacts,
     prompt_tokens: &[i32],
@@ -3934,8 +3631,6 @@ pub(crate) fn is_exact_l1_hit(
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// Live slot-pool telemetry, else the snapshot taken when `run_concurrent_batch` borrowed the
-/// pool (so turn traces report real page counts instead of zeros during a batch).
 pub(crate) fn concurrent_pool_view(
     live: Option<qwen4_cache::paged_slot_pool::PoolTelemetry>,
     snapshot: Option<qwen4_cache::paged_slot_pool::PoolTelemetry>,
@@ -3944,7 +3639,6 @@ pub(crate) fn concurrent_pool_view(
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// Fills the KV page / slot fields of a turn's [`crate::telemetry::CacheSnap`].
 pub(crate) fn cache_snap_with_pool(
     mut snap: crate::telemetry::CacheSnap,
     pool: Option<qwen4_cache::paged_slot_pool::PoolTelemetry>,
@@ -3957,7 +3651,6 @@ pub(crate) fn cache_snap_with_pool(
     snap
 }
 
-/// V14 kernel entry names in `qwen4_sm120.cu` and their exact parameter counts.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const V14_GDN_VERIFY_NORM_GATE_ARGS: usize = 16;
 #[cfg(any(feature = "cuda", test))]
@@ -3966,31 +3659,24 @@ pub(in crate::gpu_engine) const V14_MOE_DOWN_SHARED_GATED_REDUCE: &str = "moe_nv
 pub(in crate::gpu_engine) const V14_MOE_DOWN_SHARED_GATED_REDUCE_ARGS: usize = 13;
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const V14_PLE_MULTI_SLOT: &str = "fused_ple_engram_layer1_multi_slot_v14_sm120";
-/// `[32]` `u32` per-head arrival counters of the V14 GDN kernel (zeroed once; self-resetting).
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const V14_GDN_HEAD_DONE_BYTES: usize = 32 * 4;
 
-/// `(grid, block)` of `fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120`: 32 heads x 16 column tiles.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn v14_gdn_verify_norm_gate_launch() -> ((u32, u32, u32), (u32, u32, u32)) {
     ((32, 16, 1), (128, 1, 1))
 }
 
-/// `(grid, block)` of `moe_nvfp4_down_shared_reduce_v14_sm120`: 256 row groups x `B` tokens.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn v14_moe_down_shared_reduce_launch(b: i32) -> ((u32, u32, u32), (u32, u32, u32)) {
     ((256, b as u32, 1), (256, 1, 1))
 }
 
-/// `(grid, block)` of `fused_ple_engram_layer1_multi_slot_v14_sm120`: 4 HC streams x `C` slots.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn v14_ple_multi_slot_launch(c: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
     ((4, c as u32, 1), (256, 1, 1))
 }
 
-/// V14.1 gated MoE down: routed down-reduce + shared down + `sigmoid(shared_gate_w . x)` in one
-/// launch. It takes priority over `fused_top8_and_shared_down_*`, so the prelude runs only the
-/// router and neither the shared down GEMV nor the shared gate GEMV launches.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn select_v14_moe_down_shared_gated(
     enabled: bool,
@@ -4011,21 +3697,14 @@ pub(in crate::gpu_engine) fn select_v14_moe_down_shared_gated(
 }
 
 #[cfg(any(feature = "cuda", test))]
-/// One verify round derived from [`crate::tool_routing::plan_v14_chained_drafts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct V14Round {
-    /// Grammar + suffix tokens, verified as point-mass drafts.
     pub deterministic: Vec<i32>,
-    /// `true` when no MTP draft graph runs this round (only the MTP KV sync).
     pub skip_mtp: bool,
-    /// MTP draft steps to run (`0` when `skip_mtp`).
     pub mtp_steps: usize,
-    /// Most drafts this round verifies (`target_batch_b - 1`, within the adaptive cap).
     pub max_drafts: usize,
 }
 
-/// Resolves the scheduler restore-vs-recompute cutoff (`QWEN4_MIN_RESTORE_TOKENS` when set;
-/// `256` on unified-memory GB10; `MIN_SESSION_CHECKPOINT_TOKENS` on discrete GPUs).
 pub fn resolve_min_restore_tokens(unified_memory: bool, env_override: Option<usize>) -> usize {
     env_override.unwrap_or(if unified_memory {
         DEFAULT_GB10_MIN_RESTORE_TOKENS
@@ -4034,15 +3713,10 @@ pub fn resolve_min_restore_tokens(unified_memory: bool, env_override: Option<usi
     })
 }
 
-/// `true` when restoring a cached L2 session checkpoint of `reusable_tokens` beats recomputing
-/// the prompt fresh under the scheduler's `min_restore_tokens` policy.
 pub fn should_restore_session_prefix(reusable_tokens: usize, min_restore_tokens: usize) -> bool {
     reusable_tokens >= min_restore_tokens
 }
 
-/// Single-stream L1 hot GPU state retained across consecutive text-only multi-turn requests so
-/// Turn 2/3/4 reuse the full prompt + generated assistant reply directly in GPU VRAM (`0.00 ms`
-/// restore copy, zero re-prefill of the prior assistant turn).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveSinglePrefix {
     pub tokens: Vec<i32>,
@@ -4053,9 +3727,6 @@ pub struct LiveSinglePrefix {
     pub expires_at: Option<std::time::Instant>,
 }
 
-/// Returns `true` when a WebSocket prefix checkpoint is still allowed to write under `fence`:
-/// unscoped/shared prefixes (`run_id.is_none()`) are always admitted, whereas run-scoped prefixes
-/// must match a live, non-deleted admission generation.
 pub fn ws_checkpoint_run_admitted(
     fence: &qwen4_cache::RunDeletionFence,
     tenant_id: Option<&str>,
@@ -4068,7 +3739,6 @@ pub fn ws_checkpoint_run_admitted(
     }
 }
 
-/// Parameters for [`LiveQwen4Engine::capture_ws_prefix_checkpoint`].
 #[cfg(feature = "cuda")]
 pub(in crate::gpu_engine) struct WsPrefixCheckpointSpec<'a> {
     pub tenant_id: Option<&'a str>,
@@ -4082,8 +3752,6 @@ pub(in crate::gpu_engine) struct WsPrefixCheckpointSpec<'a> {
     pub save_draft_resident: bool,
 }
 
-/// Resolves the tenant isolation scope for [`LiveSinglePrefix`] so cross-tenant reuse is
-/// impossible even for anonymous or generic sessions.
 pub fn live_single_prefix_tenant_scope(ext: &GenerateRequestExt) -> Option<String> {
     ext.contract
         .as_ref()
@@ -4091,8 +3759,6 @@ pub fn live_single_prefix_tenant_scope(ext: &GenerateRequestExt) -> Option<Strin
         .or_else(|| ext.generic_prefix_cache_tenant.clone())
 }
 
-/// `true` when this single-stream request may read hot single-stream GPU VRAM state
-/// (text-only, release scrubbing disabled, and prefix cache reads permitted by request policy).
 pub fn can_read_live_single_prefix(
     ext: &GenerateRequestExt,
     has_images: bool,
@@ -4101,10 +3767,6 @@ pub fn can_read_live_single_prefix(
     !has_images && !scrub_vram_on_release && auto_prefix_read_allowed(ext)
 }
 
-/// Returns the retention TTL when this single-stream request is permitted to retain hot
-/// single-stream GPU VRAM state after completion. Enforces non-ZDR, non-blind-key, positive
-/// cache TTL, cache writes enabled, and `!final_turn` consistently with
-/// [`auto_prefix_pin_allowed`] and [`resolve_static_prefix_policy`].
 pub fn live_single_prefix_write_ttl(
     ext: &GenerateRequestExt,
     has_images: bool,
@@ -4117,8 +3779,6 @@ pub fn live_single_prefix_write_ttl(
     (save_allowed && ttl_secs > 0).then(|| std::time::Duration::from_secs(ttl_secs))
 }
 
-/// Returns `Some(depth)` when the live GPU single-stream state is an unexpired, strict, exact,
-/// tenant-matched prefix of `prompt` that is at least as deep as `best_snapshot_depth`.
 pub fn match_live_single_prefix(
     live: Option<&LiveSinglePrefix>,
     prompt: &[i32],
@@ -4146,11 +3806,15 @@ pub fn match_live_single_prefix(
     prompt.starts_with(&live.tokens).then_some(depth)
 }
 
-/// Exact number of rows `adv` in `verify_tokens[..verify_b]` to commit on an early speculative
-/// decode exit so GPU KV + GDN SSM + PLE conv + DFlash2 ring stay bit-exact with `full_history`.
-/// When `stopped_on_eos_draft` is true, `accepted` includes the EOS draft at index `accepted - 1`,
-/// so committing `adv = accepted` keeps `[cur_tok, d_0..d_{accepted-2}]` (every emitted token,
-/// excluding EOS). Otherwise `adv = accepted + 1` commits `[cur_tok, d_0..d_{accepted-1}]`.
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn needs_session_restore_lookup(
+    live: Option<usize>,
+    blind: bool,
+    saved_depth: impl FnOnce() -> Option<usize>,
+) -> bool {
+    blind || live.is_none_or(|depth| saved_depth().is_some_and(|saved| saved > depth))
+}
+
 pub fn spec_early_stop_commit_adv(
     accepted: usize,
     stopped_on_eos_draft: bool,
@@ -4164,12 +3828,8 @@ pub fn spec_early_stop_commit_adv(
     (adv >= 1 && adv <= verify_b).then_some(adv)
 }
 
-/// Slots of the in-RAM FP8 Engram row cache (`131_072 * 2048 B = 256 MiB`).
 pub const HOT_ENGRAM_CACHE_SLOTS: usize = 1 << 17;
 
-/// The `(prev2, prev1, tok_t)` key an Engram FP8 row is a pure function of: the last 3 tokens,
-/// left-padded with `PLE_DEFAULT_EOS_TOKEN_ID`, with `prev2` masked to EOS when either earlier
-/// token is EOS. Mirrors `ssd_engram_runtime::normalized_ngram_key` exactly.
 pub fn normalized_ngram_key_v18(history: &[i32]) -> [i32; 3] {
     let eos = qwen4_weights::ssd_engram_runtime::PLE_DEFAULT_EOS_TOKEN_ID;
     let len = history.len();
@@ -4180,10 +3840,6 @@ pub fn normalized_ngram_key_v18(history: &[i32]) -> [i32; 3] {
     [prev2, prev1, tok_t]
 }
 
-/// Unless `QWEN4_ENGRAM_RAM_CACHE` forces it, the RAM cache exists wherever warm rows are
-/// expensive (a FUSE / NFS mount, where every lookup pays a `pread` round trip) or the host keeps
-/// Engram in RAM anyway (`RetainInHostRam`, so the 256 MiB cache is affordable); GB10 on local
-/// NVMe (`TrimHostRss`) allocates nothing.
 pub fn should_alloc_hot_engram_cache(
     env_override: Option<bool>,
     on_network_fs: bool,
@@ -4192,9 +3848,6 @@ pub fn should_alloc_hot_engram_cache(
     env_override.unwrap_or(on_network_fs || policy == EngramCachePolicy::RetainInHostRam)
 }
 
-/// Hardware-aware Engram RAM row cache policy: keeps discrete GPUs unchanged and enables the
-/// bounded 256 MiB in-RAM FP8 row cache on unified-memory GB10 (`~81 GiB` free post-boot) so
-/// hot n-gram lookups stop hitting Linux page-cache stalls without bloating OS page cache.
 pub fn should_alloc_hot_engram_cache_for_hw(
     env_override: Option<bool>,
     on_network_fs: bool,
@@ -4206,11 +3859,6 @@ pub fn should_alloc_hot_engram_cache_for_hw(
     )
 }
 
-/// The path whose filesystem backs the Engram shards: the canonical target of the first
-/// (sorted) `.safetensors` file in `checkpoint_dir`, because a model view such as
-/// `/tmp/qwen4_model_view` is a `tmpfs` directory of symlinks into a FUSE volume, and probing the
-/// directory itself reports `tmpfs`. Falls back to the canonical directory, then to the path as
-/// given.
 pub fn engram_fs_probe_path(checkpoint_dir: &std::path::Path) -> std::path::PathBuf {
     let first_shard = std::fs::read_dir(checkpoint_dir).ok().and_then(|entries| {
         entries
@@ -4224,9 +3872,6 @@ pub fn engram_fs_probe_path(checkpoint_dir: &std::path::Path) -> std::path::Path
         .unwrap_or_else(|| checkpoint_dir.to_path_buf())
 }
 
-/// Direct-mapped in-RAM cache of FP8 Engram rows keyed by [`normalized_ngram_key_v18`]. A slot
-/// holds one exact key, so a hit is always the row the SSD lookup would return; a colliding key
-/// overwrites the slot.
 pub struct HotEngramFp8Cache {
     pub(in crate::gpu_engine) tags: Vec<([i32; 3], bool)>,
     pub(in crate::gpu_engine) data: Vec<u8>,
@@ -4234,7 +3879,6 @@ pub struct HotEngramFp8Cache {
 }
 
 impl HotEngramFp8Cache {
-    /// `slots` must be a power of two.
     pub fn new(slots: usize, row_bytes: usize) -> Self {
         assert!(slots.is_power_of_two(), "slots {slots} must be a power of two");
         Self {
@@ -4252,7 +3896,6 @@ impl HotEngramFp8Cache {
         self.data.len()
     }
 
-    /// splitmix64 finalizer over the three tokens.
     pub fn mix_key(key: [i32; 3]) -> usize {
         let mut z = (u64::from(key[0] as u32) | (u64::from(key[1] as u32) << 32))
             ^ u64::from(key[2] as u32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -4278,8 +3921,6 @@ impl HotEngramFp8Cache {
     }
 }
 
-/// Copies every cached row into its `row_bytes` slice of `out` (row `t` for `keys[t]`) and
-/// returns the `(t, key)` misses still to be looked up.
 pub fn fill_hits_from_hot_engram_cache(
     cache: &HotEngramFp8Cache,
     keys: &[[i32; 3]],
@@ -4295,9 +3936,6 @@ pub fn fill_hits_from_hot_engram_cache(
     misses
 }
 
-/// `true` while the committed output is inside `<think>` reasoning prose. The chat template
-/// leaves `<think>` open at the end of the prompt when reasoning is on (`think_open_at_start`),
-/// so that opener never appears in the generated text itself. A `<tool_call>` is never prose.
 pub fn is_in_think_prose(committed_text: &str, think_open_at_start: bool) -> bool {
     let after_open = match committed_text.rfind("<think>") {
         Some(at) => &committed_text[at + "<think>".len()..],
@@ -4312,20 +3950,13 @@ mod cuda_part {
     use super::*;
     use super::super::LiveQwen4Engine;
     use super::super::config_and_types::cuda_reexports::*;
-    
-    
-    
-    
+
     use super::super::boot_and_vmm::*;
-    
-    
-    
+
     use super::super::moe_and_layers::*;
-    
-    
-    
+
     use std::path::Path;
-    
+
     use std::sync::{Arc, Mutex};
     use std::time::{Instant, SystemTime};
 
@@ -4338,36 +3969,21 @@ mod cuda_part {
     use qwen4_kernels::{
         DeviceBuffer,
     };
-    
-    
-    
+
     use tracing::{debug, info, warn};
 
-    
     use crate::qwen4_tokenizer::IMAGE_PAD_ID;
     use crate::qwen4_vision::PreprocessedImage;
-    
-    
-    
 
-
-    /// L2 checkpoint key inputs for one request. Built for non-ZDR contracted requests and
-    /// non-ZDR generic multi-turn OpenAI requests whose every `<|image_pad|>` span has a raw-image
-    /// hash, so a checkpoint can never be keyed ambiguously.
     pub(in crate::gpu_engine) struct SessionPrefix<'a> {
         pub(in crate::gpu_engine) contract: std::borrow::Cow<'a, crate::tool_routing::RequestContract>,
         pub(in crate::gpu_engine) image_hashes: Vec<(usize, [u8; 32])>,
         pub(in crate::gpu_engine) mrope: Vec<[i32; 3]>,
-        /// Whether this request may save a new L2 checkpoint (`!final_turn`, positive TTL, and
-        /// write permission).
         pub(in crate::gpu_engine) save: bool,
-        /// `x-perence-cache-key`: checkpoints are sealed in / opened from the blind cache only.
         pub(in crate::gpu_engine) blind_key: Option<&'a crate::tool_routing::BlindCacheKey>,
         pub(in crate::gpu_engine) cache_turn: Option<u64>,
     }
 
-    /// L2 checkpoint key of a request: non-ZDR contracts OR non-ZDR generic multi-turn OpenAI
-    /// requests with a positive prefix cache TTL, provided every image is hashed.
     pub(in crate::gpu_engine) fn session_prefix_for<'a>(
         input: &GenerateInput,
         ext: &'a GenerateRequestExt,
@@ -4430,7 +4046,6 @@ mod cuda_part {
 
     impl LiveQwen4Engine {
 
-        /// Direct lock-free-of-`session_caches` L3 vision lookup (locks only `run_scoped.vision`).
         pub(in crate::gpu_engine) fn lookup_l3_vision(
             &self,
             tenant: Option<&str>,
@@ -4442,7 +4057,6 @@ mod cuda_part {
             )
         }
 
-        /// Direct lock-free-of-`session_caches` L3 vision write (locks only `run_scoped.vision`).
         pub(in crate::gpu_engine) fn put_l3_vision(
             &self,
             policy: &VisionCachePolicy,
@@ -4475,16 +4089,12 @@ mod cuda_part {
             )
         }
 
-        /// Allocates `bytes` from the pre-allocated GPU vision slab (zero `cuMemAlloc`/`cuMemFree`
-        /// driver stalls), falling back to a standalone `DeviceBuffer` only when the slab is full
-        /// or disabled.
         pub(in crate::gpu_engine) fn alloc_vision_dev_buf(&mut self, bytes: usize) -> Result<super::VisionDevBuf> {
             if let Some((ref slab_buf, ref slab_alloc)) = self.vision_slab {
                 let base_ptr = slab_buf.device_ptr();
                 if let Some(alloc) = super::VisionSlabAllocation::allocate(slab_alloc, base_ptr, bytes) {
                     return Ok(super::VisionDevBuf::Slab(Arc::new(alloc)));
                 }
-                // Evict expired device cache entries first and retry slab allocation once.
                 self.vision_cache.expire(Instant::now());
                 if let Some(alloc) = super::VisionSlabAllocation::allocate(slab_alloc, base_ptr, bytes) {
                     return Ok(super::VisionDevBuf::Slab(Arc::new(alloc)));
@@ -4497,8 +4107,6 @@ mod cuda_part {
             Ok(super::VisionDevBuf::Owned(Arc::new(dev)))
         }
 
-        /// Ensures the persistent ViT output scratch buffer holds at least `bytes` (2 MiB rounded
-        /// geometric growth), avoiding per-image `cuMemAlloc`/`cuMemFree` stalls.
         pub(in crate::gpu_engine) fn ensure_vit_out_scratch(&mut self, bytes: usize) -> Result<(u64, usize)> {
             let need = bytes.max(1);
             let cur = self.vit_out_scratch.as_ref().map_or(0, DeviceBuffer::bytes);
@@ -4518,14 +4126,10 @@ mod cuda_part {
             Ok((buf.device_ptr(), buf.bytes()))
         }
 
-        /// `true` when the L3 cache holds a live BF16 embedding for this raw-image SHA-256 in
-        /// the tenant's scope (anonymous requests: shared scope). Backs `perence-sha256:` refs.
         pub fn lookup_vision_cache_hash(&mut self, tenant: Option<&str>, sha256: &[u8; 32]) -> bool {
             self.lookup_l3_vision(tenant, sha256).is_some()
         }
 
-        /// Returns the cached `(grid_t, grid_h, grid_w)` for this raw-image SHA-256 in the
-        /// tenant's scope so `perence-sha256:` hash-only references can be served without bytes.
         pub fn lookup_vision_cache_grid(
             &mut self,
             tenant: Option<&str>,
@@ -4540,10 +4144,6 @@ mod cuda_part {
             })
         }
 
-        /// Purges GPU-side caches (device vision claims, automatic prefix pins, static prefixes,
-        /// unified radix prefixes, and DFlash2 ring snapshots) for runs deleted through
-        /// `DELETE /v1/cache/run/{id}` and expired entries, even while the server is otherwise
-        /// idle. Also drains queues when no consumer exists so queues never grow unbounded.
         pub fn purge_stale_device_caches(&mut self) -> Result<usize> {
             let now = Instant::now();
             self.release_stale_device_images();
@@ -4554,6 +4154,10 @@ mod cuda_part {
                 static_purged += self.static_prefix_cache.release_run(tenant_id, run_id);
                 static_purged += self.unified_radix_cache.release_run(tenant_id, run_id).len();
                 static_purged += self.draft_resident_pool.release_run(tenant_id, run_id);
+                self.recent_prefix_prompts.retain(|(t, r, _)| {
+                    !(t.as_deref().unwrap_or("__generic__") == tenant_id
+                        && r.as_deref() == Some(run_id.as_str()))
+                });
                 if self.live_single_prefix.as_ref().is_some_and(|live| {
                     live.tenant_scope.as_deref().unwrap_or("__generic__") == tenant_id
                         && live.run_id.as_deref() == Some(run_id.as_str())
@@ -4571,27 +4175,21 @@ mod cuda_part {
                         super::lock_run_scoped(&self.run_scoped.run_deletions).take_prefix_pins();
                     cb.scheduler.release_stale_auto_prefixes(&deleted, now)
                 }
-                // Without a slot pool nothing is ever pinned, so drain to keep the queue bounded.
                 None if self.concurrent_telemetry_snapshot.is_none() => {
                     let _ =
                         super::lock_run_scoped(&self.run_scoped.run_deletions).take_prefix_pins();
                     0
                 }
-                // A running batch's driver drains prefix pin deletions before each admission/tick.
                 None => 0,
             };
             let rings = self.dflash2_apply_ring_purges()?;
             Ok(static_purged + prefixes + rings)
         }
 
-        /// The plaintext L2 / L3 caches and the blind L2 cache, for the HTTP task's
-        /// `DELETE /v1/cache/run/{id}`, periodic expiry and `/debug/profile` (none waits on the
-        /// GPU queue).
         pub fn session_cache_handles(&self) -> (Arc<Mutex<EngineSessionCaches>>, SharedBlindCache) {
             (Arc::clone(&self.session_caches), Arc::clone(&self.blind_cache))
         }
 
-        /// `POST /v1/prewarm` with a default policy derived from `contract`.
         pub fn prewarm_request(
             &mut self,
             contract: Option<&crate::tool_routing::RequestContract>,
@@ -4601,10 +4199,6 @@ mod cuda_part {
             self.prewarm_request_with_policy(contract, &policy, images)
         }
 
-        /// `POST /v1/prewarm`: validates & uploads the contract's `.q4state` tool snapshot into
-        /// the VRAM bank (checking `weights_fingerprint`, `kv_dtype`, `ple_active`, `mtp_active`)
-        /// and runs the ViT on `images` whose BF16 embeddings are not cached yet in `policy`'s
-        /// tenant scope. Records every already-cached or newly-stored SHA in `stats.cached_shas`.
         pub fn prewarm_request_with_policy(
             &mut self,
             contract: Option<&crate::tool_routing::RequestContract>,
@@ -4684,10 +4278,6 @@ mod cuda_part {
             Ok(stats)
         }
 
-        /// Uploads host BF16 embeddings into the VRAM vision cache (and returns request-local
-        /// device pins so >64-image requests never lose earlier images to cache eviction).
-        /// Completely bypassed when `!policy.allow_read || !policy.admitted_by(&self.run_fence)`
-        /// (ZDR, blind-key, or deleted runs never touch shared caches).
         pub(in crate::gpu_engine) fn inject_l3_vision_embeddings(
             &mut self,
             input: &GenerateInput,
@@ -4714,7 +4304,6 @@ mod cuda_part {
                     continue;
                 }
                 if !drained_saver {
-                    // Only join in-flight async vision L3 copies when an image actually misses VRAM.
                     let _ = self.vision_saver.join_all();
                     drained_saver = true;
                 }
@@ -4747,8 +4336,6 @@ mod cuda_part {
             Ok((injected, pinned))
         }
 
-        /// Releases device image claims of runs deleted since the last turn and of lapsed
-        /// deadlines, before any lookup can reuse them.
         pub(in crate::gpu_engine) fn release_stale_device_images(&mut self) {
             let deleted = super::lock_run_scoped(&self.run_scoped.run_deletions).take_device_images();
             for (tenant_id, run_id) in &deleted {
@@ -4757,10 +4344,6 @@ mod cuda_part {
             self.vision_cache.expire(Instant::now());
         }
 
-        /// Writes every image embedding this request has in VRAM into the request's L3 scope
-        /// asynchronously via a dedicated pinned-DMA `CudaStream` + `CudaEvent` + background
-        /// worker (`vision_saver`), locking `run_scoped.vision` directly (never `session_caches`)
-        /// and removing all `backend.synchronize()` stalls from the TTFT and GPU worker critical path.
         pub(in crate::gpu_engine) fn store_new_vision_embeddings(
             &mut self,
             input: &GenerateInput,
@@ -4793,7 +4376,6 @@ mod cuda_part {
             }
             let main_stream = self.backend.raw_stream();
             if let Some((ref dma_stream, ref ready_ev)) = self.vision_dma {
-                // SAFETY: `main_stream` and `dma_stream` belong to this engine's CUDA context.
                 unsafe {
                     ready_ev.record_on_raw(main_stream)?;
                     ready_ev.wait_on_raw_stream(dma_stream.raw())?;
@@ -4878,9 +4460,7 @@ mod cuda_part {
                 }
                 return Ok(());
             }
-            // Fallback only if DMA stream creation failed at boot.
             let done_ev = self.backend.create_event()?;
-            // SAFETY: `main_stream` is the active primary compute stream.
             unsafe {
                 done_ev.record_on_raw(main_stream)?;
             }
@@ -4927,8 +4507,6 @@ mod cuda_part {
                         });
                     for (dev, sha, grid_thw, num_merged_tokens) in pending {
                         let mut host = vec![0u8; dev.bytes()];
-                        // SAFETY: `dev` owns valid device memory of `dev.bytes()` bytes and
-                        // `done_ev.synchronize()` completed before this read.
                         if unsafe { backend.copy_dtoh_raw(&mut host, dev.device_ptr()) }.is_err() {
                             continue;
                         }
@@ -4962,11 +4540,6 @@ mod cuda_part {
             Ok(())
         }
 
-        /// Encodes cache-miss images on the GPU ViT and assembles contiguous VRAM vision
-        /// embeddings + per-token `mm_slots_all` for either single-stream or chunked background
-        /// multimodal prefill. When `own_concat_buf == true`, multi-image concatenation allocates
-        /// a dedicated buffer held by `_mm_pinned_guards` so interactive preemptions can never
-        /// overwrite a parked background prefill's vision embeddings.
         pub(in crate::gpu_engine) fn prepare_prompt_vision_embeddings(
             &mut self,
             input: &GenerateInput,
@@ -5022,8 +4595,6 @@ mod cuda_part {
                     .iter()
                     .map(|&idx| &input.images[idx])
                     .collect();
-                // Dispatch live ViT vision encoding onto the `HeavyMixed` Green Context compute
-                // stream whenever concurrent decoders are active so vision never starves decode SMs.
                 let active_decode_now = self
                     .concurrent
                     .as_ref()
@@ -5037,7 +4608,6 @@ mod cuda_part {
                     .flatten();
                 let (batched_dev, encoded_merged) = if let Some(vit_stream) = vit_heavy_stream {
                     if let Some(ref rt) = self.dual_stream_green_ctx {
-                        // SAFETY: Both streams belong to `self.backend`'s primary CUDA context.
                         unsafe {
                             let _ = rt.stream_fence_event.record_on_raw(stream);
                             let _ = rt.stream_fence_event.wait_on_raw_stream(vit_stream);
@@ -5051,7 +4621,6 @@ mod cuda_part {
                         .encode_image_refs_to_device(&self.backend, &miss_refs)
                         .context("encode multimodal image batch on HeavyMixed Green Context")?;
                     if let Some(ref rt) = self.dual_stream_green_ctx {
-                        // SAFETY: Fence `stream` on `vit_stream` completion with zero host stall.
                         unsafe {
                             let _ = rt.stream_fence_event.record_on_raw(vit_stream);
                             let _ = rt.stream_fence_event.wait_on_raw_stream(stream);
@@ -5201,11 +4770,6 @@ mod cuda_part {
             Ok(())
         }
 
-        /// Zero-data-retention scrub of the single-stream state (stream-ordered `cuMemsetD8Async`):
-        /// [`Self::reset_request_state`] (counters, reuse keys, SSM bank 0, GDN / PLE conv), then
-        /// both SSM banks, every full-attention KV / scale buffer (and the MTP layer's), the
-        /// DFlash2 ring and the verify checkpoint bank. Nothing of the request survives for a
-        /// later VRAM prefix reuse.
         pub(in crate::gpu_engine) fn scrub_single_stream_state(&mut self) -> Result<()> {
             self.reset_request_state()?;
             let stream = self.backend.raw_stream();
@@ -5218,8 +4782,6 @@ mod cuda_part {
                     Ok(())
                 }
             };
-            // Zero Bank 0 and Bank 1 individually so ZDR scrub never clobbers packed Shared Expert
-            // or Hot Routed weights residing in `[payload_offset .. payload_offset + payload_bytes)`.
             self.mem_ops
                 .memset_zero_async(self.ssm_pool_ptr_for_bank(0), self.ssm_bank_bytes, stream)?;
             self.mem_ops
@@ -5248,8 +4810,6 @@ mod cuda_part {
             Ok(())
         }
 
-        /// End of a single-stream turn: [`Self::scrub_single_stream_state`] when the request is
-        /// ZDR or `QWEN4_SCRUB_VRAM_ON_RELEASE=1` (best effort; a failure is logged).
         pub(in crate::gpu_engine) fn scrub_single_stream_after_turn(&mut self, ext: &GenerateRequestExt) {
             let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
             if should_scrub_slot_vram(zdr, self.scrub_vram_on_release)
@@ -5259,12 +4819,6 @@ mod cuda_part {
             }
         }
 
-        /// Zeroes a released slot's private VRAM before its pages return to the free pool
-        /// (stream-ordered, so a later admission's copies into the same pages land after it):
-        /// SSM bank 0 + GDN conv + PLE conv, the alternate SSM bank and DFlash2 ring of a
-        /// speculative slot, and the KV / scale rows of `private_pages` in every full-attention
-        /// layer (shared read-only L1 prefix pages are never passed in), one memset per run of
-        /// consecutive pages.
         pub(in crate::gpu_engine) fn scrub_concurrent_slot(&self, pool: &ConcurrentGpuPool, slot: usize, private_pages: &[u32]) -> Result<()> {
             use qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
             let stream = self.backend.raw_stream();
@@ -5302,10 +4856,6 @@ mod cuda_part {
             Ok(())
         }
 
-        /// Prefills ONLY `prompt_tokens` (a frozen tool system prompt), copies all 10 full-attention
-        /// KV caches (+ FP8 scales when FP8 KV is active), optional MTP KV cache, contiguous 30 MiB
-        /// GDN SSM pool, contiguous GDN conv pool, and optional Layer-1 PLE conv state to host, and
-        /// saves the `.q4state` snapshot atomically to `out_path`.
         pub fn bake_tool_state(
             &mut self,
             tool_id: &str,
@@ -5332,14 +4882,6 @@ mod cuda_part {
             Ok(state)
         }
 
-        /// `POST /v1/prewarm` `bake_l1`: makes `prompt_tokens` (an exact tool-prompt prefix) an
-        /// L1 state every later request with that prefix restores from VRAM, single-stream and
-        /// concurrent alike. Returns `Ok(false)` when nothing was baked: the prefix is already
-        /// banked exactly (it is then made VRAM-resident), or [`plan_l1_bake`] skips it (no
-        /// contract, ZDR, no bank, prompt too long). Otherwise prefills the prefix text-only,
-        /// captures it stamped with the weights fingerprint, uploads it into the VRAM tool bank
-        /// and saves it through the bank. A failed save (read-only `state_dir`) is logged, never
-        /// returned: the request still succeeds.
         pub fn prewarm_bake_l1_prefix(
             &mut self,
             contract: Option<&crate::tool_routing::RequestContract>,
@@ -5378,8 +4920,6 @@ mod cuda_part {
             let state = self
                 .prefill_and_capture_tool_state(&key.tool_id, &key.release, prompt_tokens)?
                 .with_weights_fingerprint(self.weights_fingerprint);
-            // A stale payload under the same `(tool, release)` must not satisfy the upload or
-            // leak bytes inside `vram_tool_lru`.
             self.vram_tool_states.remove(&key);
             self.vram_tool_lru.remove(&key);
             let resident = self.ensure_tool_state_in_vram(&key, &state)?.is_some();
@@ -5409,8 +4949,6 @@ mod cuda_part {
             Ok(true)
         }
 
-        /// Prefills ONLY `prompt_tokens` text-only from a clean state and copies the live state
-        /// to the host as a [`FrozenToolState`] (see [`Self::bake_tool_state`]).
         pub(in crate::gpu_engine) fn prefill_and_capture_tool_state(
             &mut self,
             tool_id: &str,
@@ -5429,8 +4967,6 @@ mod cuda_part {
             }
 
             self.reset_request_state()?;
-            // The DFlash2 ring fills alongside the prefill so the baked prefix gets a ring
-            // snapshot every L1 hit restores (otherwise those hits draft with MTP only).
             self.dflash2_begin_request(None)?;
             let positions: Vec<i32> = (0..prompt_len as i32).collect();
             let mtp_active = self.mtp.is_some();
@@ -5457,10 +4993,6 @@ mod cuda_part {
 
                 if mtp_active {
                     if is_last {
-                        // Persist hidden state of the final prefix token (`L - 1`) BEFORE
-                        // `dispatch_mtp_batch` overwrites `self.scratch.hc_streams`, so restored
-                        // requests can populate MTP KV position `L - 1` cleanly with the first
-                        // user token `prompt_tokens[L]`.
                         let stream = self.backend.raw_stream();
                         let last_hc_src = self.scratch.hc_streams.device_ptr()
                             + ((b - 1) * HC_STREAM_BYTES) as u64;
@@ -5515,11 +5047,6 @@ mod cuda_part {
             Ok(state)
         }
 
-        /// Queues every live-state D2H copy after `prompt_len` tokens (10 full-attention K/V +
-        /// FP8 scales, valid MTP K/V + boundary hidden state, active 30 MiB SSM bank, GDN conv
-        /// pool, Layer-1 PLE conv, and compact BF16 QSA pooled-K) into a reusable pinned capture
-        /// buffer and synchronizes ONCE. Excess pinned buffers are retired off-thread via
-        /// `pinned_reaper`.
         pub(in crate::gpu_engine) fn capture_live_state_pinned_raw(
             &mut self,
             prompt_len: usize,
@@ -5541,8 +5068,6 @@ mod cuda_part {
                 .iter()
                 .filter(|l| matches!(l.attn, AttnGpu::Full(_)))
                 .count();
-            // Only capture MTP KV + `last_hc_streams` when MTP prefill actually populated them
-            // through `prompt_len` (prevents capturing stale previous-request MTP state).
             let mtp_valid = self.mtp_kv_valid_len >= prompt_len;
             let qsa_compact = self.pack_qsa_pooled_k_compact(prompt_len)?;
             let mtp_fa = if mtp_valid {
@@ -5621,7 +5146,6 @@ mod cuda_part {
             let buf = pinned.as_mut();
             for (dst, src) in copies {
                 if let Err(err) = self.mem_ops.memcpy_dtoh_async(&mut buf[dst], src, stream) {
-                    // Copies already queued must land before the buffer is wiped and freed.
                     let _ = self.backend.synchronize();
                     return Err(err).context("DtoH live state capture");
                 }
@@ -5630,9 +5154,6 @@ mod cuda_part {
             Ok((pinned, spans))
         }
 
-        /// Joins only in-flight background L2 saves for `run_id` that can serve a strict prefix
-        /// of `prompt_len` (plus non-blockingly reclaims any already-finished buffers), so
-        /// unrelated concurrent requests and repeated same-length generic prompts never stall.
         pub(in crate::gpu_engine) fn finish_pending_session_save_for(&mut self, run_id: Option<&str>, prompt_len: usize) {
             for buf in self.session_saver.join_for_run_id_and_len(run_id, prompt_len) {
                 super::push_pinned_buf_reaped(
@@ -5644,8 +5165,6 @@ mod cuda_part {
             }
         }
 
-        /// Captures the live GPU state after `prompt_tokens` as a [`FrozenToolState`] (one pinned
-        /// D2H batch + one sync). Used by `.q4state` baking.
         pub(in crate::gpu_engine) fn capture_live_state(
             &mut self,
             tool_id: &str,
@@ -5681,8 +5200,6 @@ mod cuda_part {
             state
         }
 
-        /// Uploads a `.q4state` payload into the 512 MiB multi-tool VRAM bank (evicting LRU tools
-        /// only AFTER allocation, upload, and sync succeed so failed uploads never leak LRU bytes).
         pub(in crate::gpu_engine) fn ensure_tool_state_in_vram(
             &mut self,
             key: &ToolStateKey,
@@ -5720,7 +5237,6 @@ mod cuda_part {
                 .expect("pinned restore buffer allocated");
             pinned.as_mut_slice()[..payload.len()].copy_from_slice(payload);
             let stream = self.backend.raw_stream();
-            // SAFETY: Pinned host slice matches `payload_dev` bytes; synchronized immediately below.
             unsafe {
                 self.backend.copy_htod_async_on_stream(
                     payload_dev.device_ptr(),
@@ -5729,7 +5245,6 @@ mod cuda_part {
                 )?;
             }
             self.backend.synchronize()?;
-            // Commit LRU accounting only after upload + sync succeeded.
             let evicted = self.vram_tool_lru.insert(key.clone(), payload.len());
             for old_key in evicted {
                 self.vram_tool_states.remove(&old_key);
@@ -5740,15 +5255,6 @@ mod cuda_part {
             Ok(Some(ptr))
         }
 
-        /// Restores a frozen `.q4state` snapshot into live GPU KV + recurrent pools.
-        ///
-        /// V7 Multi-Tool VRAM Bank:
-        /// - When cached in `self.vram_tool_states` (512 MiB LRU bank holding all active tools),
-        ///   restores purely via async GDDR7 `cuMemcpyDtoDAsync` (~0.02 ms recurrent-only when
-        ///   same KV prefix is resident, ~0.04 ms full cross-tool switch, ZERO H2D, ZERO
-        ///   `cuMemHostAlloc`, ZERO `backend.synchronize()`!).
-        /// - On first access of a tool not yet in VRAM, uploads its payload into `vram_tool_states`
-        ///   once (~1.2 ms) and restores from it immediately.
         pub fn restore_tool_state(&mut self, state: &FrozenToolState) -> Result<()> {
             self.check_snapshot_fits(state)?;
             let hdr = state.header();
@@ -5767,7 +5273,6 @@ mod cuda_part {
                     plan_tool_restore(self.vram_kv_prefix_sig.as_ref(), &incoming_sig, true)
                         == ToolRestoreMode::RecurrentOnlyDtod;
 
-                // 1. Always restore recurrent states into bank 0 (`ssm_pool_dual` bank 0 + conv + PLE).
                 self.active_ssm_bank = 0;
                 self.mem_ops.memcpy_dtod_async(
                     self.ssm_pool_ptr_for_bank(0),
@@ -5799,8 +5304,6 @@ mod cuda_part {
                     }
                 }
 
-                // 2. When switching between tools in VRAM, copy all 10 full-attn K/V + MTP K/V
-                //    purely via async GDDR7 DtoD (~20 us, zero synchronize!).
                 if !recurrent_only {
                     self.vram_kv_prefix_sig = None;
                     let fk_base = hdr.full_k_bytes.offset;
@@ -5888,8 +5391,6 @@ mod cuda_part {
                     } else {
                         0
                     };
-                // Restore persisted BF16 QSA indexer pooled_k when present so sparse QSA stays
-                // active instead of falling back to dense O(N^2) prefill.
                 let qsa_restored = if hdr.qsa_valid_len > 0 && hdr.qsa_pooled_k_bytes.len > 0 {
                     let clamped_valid = hdr.qsa_valid_len.min(hdr.prompt_token_len);
                     self.restore_qsa_pooled_k_from_dev(
@@ -5906,14 +5407,12 @@ mod cuda_part {
                 self.next_rope_pos = hdr.next_rope_pos;
                 self.vram_state_clean_key = Some(key.clone());
                 self.live_single_prefix = None;
-            self.live_single_prefix = None;
                 if let Some(ref mut bank) = self.tool_state_bank {
                     bank.mark_active_vram(key);
                 }
                 return Ok(());
             }
 
-            // Fallback for oversized snapshots exceeding the 512 MiB VRAM bank budget.
             self.vram_kv_prefix_sig = None;
             self.upload_snapshot_from_host(state)?;
             self.vram_kv_prefix_sig = Some(incoming_sig);
@@ -5925,7 +5424,6 @@ mod cuda_part {
             Ok(())
         }
 
-        /// Rejects a snapshot whose dtype or tensor sizes do not match this engine's pools.
         pub(in crate::gpu_engine) fn check_snapshot_fits(&self, state: &FrozenToolState) -> Result<()> {
             let hdr = state.header();
             if hdr.kv_dtype != self.kv_cache_dtype {
@@ -5970,16 +5468,12 @@ mod cuda_part {
             Ok(())
         }
 
-        /// Deepest L2 checkpoint for this prompt, decoded and checked against the live engine
-        /// (exact token prefix + state layout). Lookup or decode failures only log: the request
-        /// then prefills normally.
         pub(in crate::gpu_engine) fn lookup_session_state(
             &mut self,
             sp: &SessionPrefix<'_>,
             tokens: &[i32],
             compat: &SnapshotCompatCtx<'_>,
         ) -> Option<FrozenToolState> {
-            // Only wait for an in-flight save belonging to THIS conversation's tag, never unrelated bursts.
             let join_tag = sp
                 .contract
                 .run_id
@@ -5987,7 +5481,6 @@ mod cuda_part {
                 .map(|rid| session_save_tag(rid, tokens));
             self.finish_pending_session_save_for(join_tag.as_deref(), tokens.len());
             if let Some(key) = sp.blind_key {
-                // Blind mode never reads the plaintext store; any failure is a cold miss.
                 let opened = self.blind_cache.open_checkpoint(
                     key,
                     sp.contract.as_ref(),
@@ -6007,8 +5500,6 @@ mod cuda_part {
                     }
                 };
             }
-            // Look up metadata under `session_caches` lock, then execute any SSD file read +
-            // hardware CRC32C verification OUTSIDE the lock so concurrent requests never stall.
             let step = match lock_session_caches(&self.session_caches).restore_checkpoint_no_io(
                 sp.contract.as_ref(),
                 tokens,
@@ -6021,8 +5512,6 @@ mod cuda_part {
                     return None;
                 }
             };
-            // Scheduler restore-vs-recompute gate: skip copying a 30+ MiB SSM+KV checkpoint
-            // when the reusable prefix is shorter than `min_restore_tokens`.
             let matched_depth = match &step {
                 qwen4_cache::ttl_session_cache::LookupStep::Hit(h) => h.depth,
                 qwen4_cache::ttl_session_cache::LookupStep::NeedSsdRead(pending) => pending.depth,
@@ -6055,12 +5544,6 @@ mod cuda_part {
             .then_some(state)
         }
 
-        /// Depth of the deepest L2 checkpoint for this prompt (`None` when there is none), after
-        /// joining an in-flight save for the same run ID, as [`Self::lookup_session_state`] does.
-        /// Answered from the checkpoint index alone, so it reads no checkpoint file; the restore
-        /// that follows reads the winner once. Blind runs report `None`: learning the depth would
-        /// mean decrypting the whole checkpoint, and an unknown depth only costs L1 sharing, never
-        /// correctness.
         pub(in crate::gpu_engine) fn session_checkpoint_depth(&mut self, sp: &SessionPrefix<'_>, tokens: &[i32]) -> Option<usize> {
             if sp.blind_key.is_some() {
                 return None;
@@ -6079,8 +5562,6 @@ mod cuda_part {
             )
         }
 
-        /// Uploads an L2 checkpoint into the live pools. It is not a tool snapshot, so the VRAM
-        /// tool bank's "clean state" markers are cleared.
         pub(in crate::gpu_engine) fn restore_session_state(&mut self, state: &FrozenToolState) -> Result<()> {
             self.check_snapshot_fits(state)?;
             self.vram_kv_prefix_sig = None;
@@ -6092,10 +5573,6 @@ mod cuda_part {
             self.upload_snapshot_from_host(state)
         }
 
-        /// Captures the post-prefill state of `tokens` (one pinned D2H batch + one sync on the
-        /// decode thread) and hands building, encoding and storing the L2 checkpoint at depth
-        /// `tokens.len()` to the background saver, so decode resumes right away. The next
-        /// lookup, save, or engine drop joins it first. Failures only log.
         pub(in crate::gpu_engine) fn save_session_state(&mut self, sp: &SessionPrefix<'_>, tokens: &[i32]) {
             let Some(run_id) = sp.contract.run_id.as_deref() else {
                 return;
@@ -6139,7 +5616,6 @@ mod cuda_part {
                     weights_fingerprint: self.weights_fingerprint,
                 },
                 contract: sp.contract.as_ref().clone(),
-                // A turn-boundary checkpoint is shorter than the prompt: key it on its own rows.
                 image_hashes: sp
                     .image_hashes
                     .iter()
@@ -6153,6 +5629,7 @@ mod cuda_part {
                 .blind_key
                 .map(|key| (Arc::clone(&self.blind_cache), key.clone(), sp.cache_turn));
             let save_tag = session_save_tag(&run_id_owned, tokens);
+            tracing::debug!(depth = tokens.len(), save_tag = %save_tag, "enqueued L2 session checkpoint");
             let reclaimed =
                 self.session_saver
                     .spawn_tagged_with_depth(Some(save_tag), tokens.len(), move || {
@@ -6169,10 +5646,6 @@ mod cuda_part {
             }
         }
 
-        /// Captures the exact continuation state (KV + SSM + conv + PLE + QSA + DFlash2 ring) of a
-        /// tenant-scoped non-ZDR leading system+tools prefix into `static_prefix_cache` AND
-        /// `unified_radix_cache`, gated by `run_fence` + `!final_turn` and carrying per-run claims
-        /// so `DELETE /v1/cache/run/{id}` purges both entries and their DFlash2 ring snapshots.
         pub(in crate::gpu_engine) fn save_static_prefix_state(
             &mut self,
             ext: &GenerateRequestExt,
@@ -6240,7 +5713,7 @@ mod cuda_part {
                     );
                     let aligned_pages = tokens.len() / qwen4_core::DEFAULT_PAGE_SIZE;
                     if aligned_pages > 0 {
-                        let page_ids: Vec<u32> = (0..aligned_pages as u32).collect();
+                        let page_ids = vec![HOST_SNAPSHOT_NO_KV_PAGE_ID; aligned_pages];
                         let _ = self.unified_radix_cache.insert(
                             (tenant_id, run_id),
                             tokens,
@@ -6264,11 +5737,115 @@ mod cuda_part {
             );
         }
 
-        /// Captures the live single-stream continuation state at `spec.tokens.len()` into
-        /// `static_prefix_cache` (when `save_static`), `unified_radix_cache` (when `save_radix`
-        /// and `tokens.len()` is a multiple of 16 tokens), and `draft_resident_pool` (when
-        /// `session_id` is present so concurrent typing sessions never wipe each other), while
-        /// retaining `spec.run_id` deletion claims and blocking writes for deleted runs.
+        pub(in crate::gpu_engine) fn lcp_radix_split_depth(
+            &self,
+            tenant_id: Option<&str>,
+            prompt_tokens: &[i32],
+            min_exclusive: usize,
+        ) -> Option<usize> {
+            compute_lcp_radix_split_depth(
+                &self.recent_prefix_prompts,
+                tenant_id,
+                prompt_tokens,
+                min_exclusive,
+            )
+        }
+
+        pub(in crate::gpu_engine) fn record_recent_prefix_prompt(
+            &mut self,
+            tenant_id: Option<&str>,
+            run_id: Option<&str>,
+            tokens: &[i32],
+        ) {
+            record_recent_prefix_prompt_into(
+                &mut self.recent_prefix_prompts,
+                tenant_id,
+                run_id,
+                tokens,
+            );
+        }
+
+        pub(in crate::gpu_engine) fn save_radix_prefix_state(
+            &mut self,
+            ext: &GenerateRequestExt,
+            tenant_id: Option<&str>,
+            tokens: &[i32],
+            ttl_secs: u64,
+        ) {
+            if ttl_secs == 0 || ext.final_turn || tokens.is_empty() {
+                return;
+            }
+            let (run_id, run_gen) = match ext.contract.as_ref() {
+                Some(c) => (c.run_id.as_deref(), c.run_generation),
+                None => (ext.generic_run_id.as_deref(), ext.run_generation),
+            };
+            if let Some(rid) = run_id
+                && !self.run_fence.admits(tenant_id.unwrap_or(""), rid, run_gen)
+            {
+                return;
+            }
+            let (buf, spans) = match self.capture_live_state_pinned_raw(tokens.len(), false) {
+                Ok(captured) => captured,
+                Err(err) => {
+                    warn!(error = %err, "failed to capture LCP radix prefix state");
+                    return;
+                }
+            };
+            let run_claims: Vec<String> = run_id.map(|r| vec![r.to_string()]).unwrap_or_default();
+            let write = Dflash2RingWrite {
+                id: dflash2_static_prefix_ring_id(tenant_id, tokens),
+                allow_host_spill: true,
+                expires_at: Some(Instant::now() + std::time::Duration::from_secs(ttl_secs)),
+                run_claims,
+            };
+            if let Err(err) = self.dflash2_snapshot_ring(write) {
+                warn!(error = %err, "failed to snapshot DFlash2 ring for LCP radix prefix");
+            }
+            let num_full_layers = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.attn, AttnGpu::Full(_)))
+                .count();
+            let raw = RawCapturedSessionState {
+                buf,
+                spans,
+                tool_id: LCP_RADIX_TOOL_ID.to_string(),
+                release: "runtime".to_string(),
+                prompt_tokens: tokens.to_vec(),
+                next_rope_pos: self.next_rope_pos,
+                kv_dtype: self.kv_cache_dtype,
+                num_full_layers,
+                num_linear_layers: self.layers.len() - num_full_layers,
+                weights_fingerprint: self.weights_fingerprint,
+            };
+            match raw.build_state() {
+                Ok(state) => {
+                    let aligned_pages = tokens.len() / qwen4_core::DEFAULT_PAGE_SIZE;
+                    if aligned_pages > 0 {
+                        let page_ids = vec![HOST_SNAPSHOT_NO_KV_PAGE_ID; aligned_pages];
+                        let _ = self.unified_radix_cache.insert(
+                            (tenant_id, run_id),
+                            tokens,
+                            page_ids,
+                            Arc::new(state),
+                            Instant::now(),
+                            ttl_secs,
+                        );
+                        info!(depth = tokens.len(), "cached LCP radix prefix state");
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to build LCP radix prefix FrozenToolState");
+                }
+            }
+            super::push_pinned_buf_reaped(
+                &mut self.capture_pinned_pool,
+                raw.buf.into_reusable(),
+                SESSION_PINNED_POOL_MAX_IDLE,
+                &self.pinned_reaper,
+            );
+        }
+
         pub(in crate::gpu_engine) fn capture_ws_prefix_checkpoint(
             &mut self,
             spec: &super::WsPrefixCheckpointSpec<'_>,
@@ -6357,7 +5934,7 @@ mod cuda_part {
                         && spec.tokens.len().is_multiple_of(qwen4_core::DEFAULT_PAGE_SIZE)
                     {
                         let aligned_pages = spec.tokens.len() / qwen4_core::DEFAULT_PAGE_SIZE;
-                        let page_ids: Vec<u32> = (0..aligned_pages as u32).collect();
+                        let page_ids = vec![HOST_SNAPSHOT_NO_KV_PAGE_ID; aligned_pages];
                         let _ = self.unified_radix_cache.insert(
                             (spec.tenant_id, spec.run_id),
                             spec.tokens,
@@ -6382,8 +5959,6 @@ mod cuda_part {
             saved
         }
 
-        /// Flushes unexpired shared static prefixes into `--state-dir` (`ToolStateBank`) so the
-        /// next serverless cold wake reloads them in parallel with `.q4bin` streaming.
         pub fn hibernate_caches(&mut self) -> super::HibernateStats {
             let Some(ref mut bank) = self.tool_state_bank else {
                 return super::HibernateStats::default();
@@ -6403,8 +5978,6 @@ mod cuda_part {
             stats
         }
 
-        /// Uploads a snapshot from host memory through the pinned staging buffer into the live
-        /// KV / SSM bank 0 / conv / PLE / QSA pools and sets `cur_pos` / `next_rope_pos`.
         pub(in crate::gpu_engine) fn upload_snapshot_from_host(&mut self, state: &FrozenToolState) -> Result<()> {
             let hdr = state.header();
             self.backend.make_current()?;
@@ -6424,7 +5997,6 @@ mod cuda_part {
             let uploaded = upload_via_staging(&mut staging, payload, state.zeroizes_on_drop(), |staged| {
                 let copied = self.upload_snapshot_sections(hdr, staged);
                 if copied.is_err() {
-                    // Copies already queued must finish reading the staging buffer first.
                     let _ = self.backend.synchronize();
                 }
                 copied
@@ -6445,8 +6017,6 @@ mod cuda_part {
             Ok(())
         }
 
-        /// Copies every snapshot section of `pinned_slice` (the staged payload) into the live
-        /// pools and synchronizes. Returns `true` when QSA `pooled_k` was restored.
         pub(in crate::gpu_engine) fn upload_snapshot_sections(
             &mut self,
             hdr: &qwen4_cache::StateSnapshotHeader,
@@ -6460,7 +6030,6 @@ mod cuda_part {
 
             let ssm_span = hdr.ssm_bytes;
             let conv_span = hdr.conv_bytes;
-            // SAFETY: Validated sizes match device allocations; synchronized before function exit.
             self.active_ssm_bank = 0;
             unsafe {
                 self.backend.copy_htod_async_on_stream(
@@ -6477,7 +6046,6 @@ mod cuda_part {
             if let Some(ref ple) = self.ple_layer1 {
                 let ple_span = hdr.ple_conv_bytes;
                 if hdr.has_ple_conv && ple_span.len == PLE_CONV_STATE_BYTES {
-                    // SAFETY: Size matches `PLE_CONV_STATE_BYTES`; synchronized below.
                     unsafe {
                         self.backend.copy_htod_async_on_stream(
                             ple.conv_state.device_ptr(),
@@ -6499,7 +6067,6 @@ mod cuda_part {
             for layer in &self.layers {
                 if let AttnGpu::Full(fa) = &layer.attn {
                     let off = full_idx * kv_layer_bytes;
-                    // SAFETY: Validated bounds inside `pinned_slice` and `fa.{k,v}_cache`.
                     unsafe {
                         self.backend.copy_htod_async_on_stream(
                             fa.k_cache.device_ptr(),
@@ -6539,7 +6106,6 @@ mod cuda_part {
             {
                 let mk_base = hdr.mtp_k_bytes.offset;
                 let mv_base = hdr.mtp_v_bytes.offset;
-                // SAFETY: Validated bounds inside `pinned_slice` and MTP KV allocations.
                 unsafe {
                     self.backend.copy_htod_async_on_stream(
                         fa.k_cache.device_ptr(),
@@ -6582,7 +6148,6 @@ mod cuda_part {
                     }
                     if let Some(ref scratch_qsa) = self.qsa_compact_scratch {
                         let dst_ptr = scratch_qsa.device_ptr();
-                        // SAFETY: Validated bounds inside `pinned_slice` and `qsa_compact_scratch`.
                         unsafe {
                             self.backend.copy_htod_async_on_stream(
                                 dst_ptr,

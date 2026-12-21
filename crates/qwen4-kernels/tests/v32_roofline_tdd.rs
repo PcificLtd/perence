@@ -1,13 +1,3 @@
-//! Wave V9 / V32 Roofline & Cache-Efficiency TDD suite.
-//!
-//! Covers:
-//! 1. Exact mathematical bijection and 0-bank-conflict proofs for the GDN prefill and V26 W4A4
-//!    shared-memory XOR swizzles.
-//! 2. Exact numerical parity of the 16-lane half-warp `v32` NVFP4 down-projection reduction
-//!    against the V16 32-lane BF16-slot reference.
-//! 3. Frozen kernel ABI, PTX cache-hint (`cp.async.cg.shared.global.L2::cache_hint`),
-//!    and include wiring assertions.
-
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -32,7 +22,6 @@ fn v26_swz64(row: usize, col_bytes: usize) -> usize {
 
 #[test]
 fn v32_gdn_prefill_xor_swizzle_is_bijection_and_zero_bank_conflict() {
-    // 1. BF16 [64][128] and [64][64]: bijection on every row + 16-byte alignment preserved.
     for width in [64usize, 128] {
         for r in 0..64 {
             let mut seen = HashSet::with_capacity(width);
@@ -47,9 +36,6 @@ fn v32_gdn_prefill_xor_swizzle_is_bijection_and_zero_bank_conflict() {
         }
     }
 
-    // 2. MMA A/B fragment read across a warp (group_id = 0..7, tid_in_grp = 0..3):
-    //    each lane reads a uint32_t (2 BF16 = 4 bytes = 1 shared-memory bank).
-    //    All 32 lanes MUST hit 32 distinct banks (0..31) -> ZERO bank conflicts!
     for width in [64usize, 128] {
         for m_base in (0..64).step_by(16) {
             for k0 in (0..width).step_by(16) {
@@ -71,8 +57,6 @@ fn v32_gdn_prefill_xor_swizzle_is_bijection_and_zero_bank_conflict() {
         }
     }
 
-    // 3. s_S_f32 [128][32] FP32 swizzle: bijection, float2-pair preserving, and
-    //    zero conflicts on 32-lane row-strided accesses.
     for ki in 0..128 {
         let mut seen = HashSet::with_capacity(32);
         for dv in 0..32 {
@@ -84,7 +68,6 @@ fn v32_gdn_prefill_xor_swizzle_is_bijection_and_zero_bank_conflict() {
             }
         }
     }
-    // 32 lanes reading same dv across 32 consecutive ki rows hit 16 distinct bank pairs.
     for dv in 0..32usize {
         let mut banks = HashSet::new();
         for ki in 0..16usize {
@@ -97,7 +80,6 @@ fn v32_gdn_prefill_xor_swizzle_is_bijection_and_zero_bank_conflict() {
 
 #[test]
 fn v32_v26_w4a4_64b_xor_swizzle_is_bijection_and_zero_bank_conflict() {
-    // Bijection + 16-byte cp.async alignment on 64-byte rows (shrinks V26 SMEM 28.4 KiB -> 23.3 KiB).
     for r in 0..64usize {
         let mut seen = HashSet::with_capacity(64);
         for c in 0..64usize {
@@ -109,8 +91,6 @@ fn v32_v26_w4a4_64b_xor_swizzle_is_bijection_and_zero_bank_conflict() {
             }
         }
     }
-    // MMA m16n8k64 fragment reads: g = lane >> 2 (0..7), tq = lane & 3 (0..3).
-    // All 32 lanes hit 32 distinct banks (0..31) -> ZERO bank conflicts!
     for kk in 0..2usize {
         for half_off in [0usize, 16] {
             let mut banks = HashSet::with_capacity(32);
@@ -133,8 +113,6 @@ fn v32_v26_w4a4_64b_xor_swizzle_is_bijection_and_zero_bank_conflict() {
 
 #[test]
 fn v32_halfwarp_down_proj_matches_v16_reference() {
-    // Verify 16-lane half-warp reduction (2 groups of 16 weights per half-lane) matches
-    // 32-lane warp reduction (1 group per lane) across all 512 K elements.
     let e2m1 = [
         0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
     ];
@@ -153,7 +131,6 @@ fn v32_halfwarp_down_proj_matches_v16_reference() {
         *dst = ((k as f32 * 0.13).sin()) * 1.5;
     }
 
-    // V16 reference: 32 lanes, each lane owns 1 group of 16 weights (8 bytes).
     let mut ref_sum = 0.0f32;
     for lane in 0..32usize {
         let mut dot = 0.0f32;
@@ -166,7 +143,6 @@ fn v32_halfwarp_down_proj_matches_v16_reference() {
         ref_sum += dot * w_sc[lane];
     }
 
-    // V32 half-warp: 16 half-lanes, each owns 2 consecutive groups (16 bytes = uint4).
     let mut v32_lanes = [0.0f32; 16];
     for hl in 0..16usize {
         let mut d0 = 0.0f32;
@@ -181,7 +157,6 @@ fn v32_halfwarp_down_proj_matches_v16_reference() {
         }
         v32_lanes[hl] = d0 * w_sc[hl * 2] + d1 * w_sc[hl * 2 + 1];
     }
-    // 16-lane butterfly xor reduction (offsets 8, 4, 2, 1).
     let mut buf = v32_lanes;
     for off in [8usize, 4, 2, 1] {
         let prev = buf;
@@ -207,18 +182,15 @@ fn v32_cuda_sources_contain_roofline_kernels_swizzles_and_l2_hints() {
     assert!(all.contains("s_mid["));
     assert!(all.contains("pdl_wait_primary();"));
 
-    // Prefill: L1-bypass + evict_first + GDN XOR swizzles (no L2::256B overfetch on 64B K-tiles).
     assert!(all.contains("cp.async.cg.shared.global.L2::cache_hint"));
     assert!(all.contains("v9p_cp_async_cg_16_zfill_evict_first"));
     assert!(all.contains("v9p_swz_bf16"));
     assert!(all.contains("v9p_swz_f32_s"));
 
-    // V26 W4A4: 64-byte swizzled SMEM row for 4 blocks/SM occupancy while preserving V26_SMEM_ROW 80.
     assert!(all.contains("#define V26_SMEM_ROW 80"));
     assert!(all.contains("#define V26_MOE_SMEM_ROW 64"));
     assert!(all.contains("v26_swz64("));
 
-    // Surviving V30/V31 lm_head kernels use streaming L2 evict_first / normal loads.
     let lmhead = std::fs::read_to_string(dir.join("sm120/lmhead.cuh")).expect("lmhead.cuh");
     assert!(lmhead.contains("ld_cs_u4_sm120(") && lmhead.contains("ld_l2_normal_u4_sm120("));
 }
@@ -269,4 +241,109 @@ fn v34_gdn_verify_deferred_replay_uses_l2_coherent_ldcg_after_head_done() {
         kernel.contains("__ldcg(out + idx)"),
         "last CTA in gdn_verify_deferred_replay_v34_sm120 must bypass SM-local L1 with __ldcg(out + idx)"
     );
+}
+
+#[test]
+fn v32_down_waits_before_reusing_a_four_entry_tile() {
+    let source = include_str!("../kernels/sm120/moe.cuh");
+    for name in [
+        "moe_nvfp4_down_reduce_bf16slot_v32_sm120",
+        "moe_nvfp4_down_atomic_v32_sm120",
+    ] {
+        let body = source
+            .split_once(&format!("void {name}("))
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(body.contains("base += 4"));
+        assert!(
+            body.contains("if (base + 4 < end) {\n            __syncthreads();"),
+            "{name} must finish reading shared entries before rows 5 through 8 overwrite them"
+        );
+    }
+}
+
+#[test]
+fn m16_gate_pipelines_weight_tiles() {
+    let body = include_str!("../kernels/sm120/moe.cuh")
+        .split_once("void moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120(")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(body.contains("s_wg[2][64][64]"));
+    assert!(body.contains("s_wu[2][64][64]"));
+    assert!(body.contains("cp.async.wait_group 1"));
+    let (_, drained) = body.split_once("cp.async.wait_group 0").unwrap();
+    assert!(drained.find("__syncthreads()").unwrap() < drained.find("lds_b32_v26").unwrap());
+}
+
+#[test]
+fn chunk32_recurrence_fits_four_blocks_and_exchanges_adjacent_vectors() {
+    let body = include_str!("../kernels/sm120/gdn.cuh")
+        .split_once("void gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120(")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(body.contains("s_kh[V36_GDN_CK][128]"));
+    assert!(body.contains("s_qh[V36_GDN_CK][128]"));
+    assert!(body.contains("float4 s_pq[2][4][32]"));
+    for col in (0..128).step_by(8) {
+        let mut banks = [false; 8];
+        for row in 0..8 {
+            let vector = (col ^ (row << 3)) / 8;
+            assert!(!banks[vector % 8]);
+            banks[vector % 8] = true;
+        }
+    }
+}
+
+#[test]
+fn chunk32_recurrence_stages_state_inputs_directly() {
+    let body = include_str!("../kernels/sm120/gdn.cuh")
+        .split_once("void gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120(")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    let (copies, drained) = body.split_once("cp.async.wait_group 0").unwrap();
+    assert_eq!(copies.matches("cp_async_cg_16b_l2_256b_zero_sm120a(").count(), 4);
+    assert!(drained.find("__syncthreads()").unwrap() < drained.find("ldmatrix_").unwrap());
+}
+
+#[test]
+fn sparse_scores_avoid_four_way_write_conflicts() {
+    let body = include_str!("../kernels/sm120/qsa.cuh")
+        .split_once("void full_attn_flash_fp8_qsa_sparse_tok1_bf16g_quant_v36_sm120(")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(body.contains("float s_sc[4][8][36]"));
+    let mut banks = [false; 32];
+    for lane in 0..32 {
+        let bank = (2 * (lane & 3) * 36 + (lane >> 2)) % 32;
+        assert!(!banks[bank]);
+        banks[bank] = true;
+    }
+}
+
+#[test]
+fn sparse_scores_keep_the_running_maximum_local() {
+    let body = include_str!("../kernels/sm120/qsa.cuh")
+        .split_once("void full_attn_flash_fp8_qsa_sparse_tok1_bf16g_quant_v36_sm120(")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(!body.contains("s_mcur"));
+    assert!(body.contains("running_max = m_new;"));
 }

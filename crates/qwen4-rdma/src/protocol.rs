@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::Range;
 
-/// Identifier for a 1P1D disaggregated inference request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub String);
 
@@ -22,7 +21,6 @@ impl fmt::Display for RequestId {
     }
 }
 
-/// RDMA-registered remote memory window exposed by Decode during Bootstrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteMemoryRegion {
     pub addr: u64,
@@ -30,7 +28,6 @@ pub struct RemoteMemoryRegion {
     pub rkey: u32,
 }
 
-/// Negotiates delta-only KV transfer so Turn 2 reuses Decode's cached prefix pages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeltaPrefixNegotiation {
     pub page_hashes: Vec<PageHash>,
@@ -42,14 +39,24 @@ pub struct DeltaPrefixNegotiation {
 
 impl DeltaPrefixNegotiation {
     pub fn compute(page_hashes: Vec<PageHash>, decode_matched_prefix_pages: usize) -> Self {
+        Self::compute_with_ssm_checkpoint(page_hashes, decode_matched_prefix_pages, false)
+    }
+
+    pub fn compute_with_ssm_checkpoint(
+        page_hashes: Vec<PageHash>,
+        decode_matched_prefix_pages: usize,
+        decode_has_exact_ssm_checkpoint: bool,
+    ) -> Self {
         let clamped_matched = decode_matched_prefix_pages.min(page_hashes.len());
         let delta_page_count = page_hashes.len() - clamped_matched;
+        let ssm_transfer_required =
+            !(delta_page_count == 0 && !page_hashes.is_empty() && decode_has_exact_ssm_checkpoint);
         Self {
             page_hashes,
             decode_matched_prefix_pages: clamped_matched,
             delta_start_page: clamped_matched,
             delta_page_count,
-            ssm_transfer_required: true,
+            ssm_transfer_required,
         }
     }
 
@@ -58,7 +65,6 @@ impl DeltaPrefixNegotiation {
     }
 }
 
-/// Stage 1 Prefill -> Decode handshake request carrying prompt page hashes for prefix matching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapRequest {
     pub request_id: RequestId,
@@ -69,7 +75,6 @@ pub struct BootstrapRequest {
     pub prompt_page_hashes: Vec<PageHash>,
 }
 
-/// Per-layer remote destination byte addresses for pre-allocated Decode KV pages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerDestinationAddrs {
     pub model_layer_idx: usize,
@@ -77,7 +82,6 @@ pub struct LayerDestinationAddrs {
     pub remote_addrs: Vec<u64>,
 }
 
-/// Stage 1 Decode -> Prefill response carrying pre-allocated delta KV pages, SSM slot, and RDMA keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapResponse {
     pub request_id: RequestId,
@@ -96,36 +100,6 @@ pub struct BootstrapResponse {
     pub conv_state_bytes: usize,
 }
 
-/// Descriptor for one layer-wise pipelined RDMA write over one of Qwen4's 10 full-attention layers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LayerKvTransferDescriptor {
-    pub request_id: RequestId,
-    pub model_layer_idx: usize,
-    pub full_layer_slot: usize,
-    pub src_kv_page_ids: Vec<KvPageId>,
-    pub dst_kv_page_ids: Vec<KvPageId>,
-    pub src_offsets: Vec<u64>,
-    pub dst_remote_addrs: Vec<u64>,
-    pub rkey: u32,
-    pub bytes_per_page_layer: usize,
-}
-
-/// Descriptor for pushing the updated BF16 linear-attention SSM state + conv_state window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SsmTransferDescriptor {
-    pub request_id: RequestId,
-    pub src_ssm_slot_id: SsmSlotId,
-    pub dst_ssm_slot_id: SsmSlotId,
-    pub src_ssm_offset: u64,
-    pub dst_ssm_remote_addr: u64,
-    pub ssm_bytes: usize,
-    pub src_conv_offset: u64,
-    pub dst_conv_remote_addr: u64,
-    pub conv_bytes: usize,
-    pub rkey: u32,
-}
-
-/// Final completion signal from Prefill -> Decode carrying sampled token #1 and transfer accounting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferComplete {
     pub request_id: RequestId,
@@ -157,6 +131,24 @@ mod tests {
         assert_eq!(turn2.delta_page_count, 2);
         assert_eq!(turn2.delta_page_range(), 4..6);
         assert!(turn2.ssm_transfer_required);
+
+        let exact_with_ckpt = DeltaPrefixNegotiation::compute_with_ssm_checkpoint(
+            vec![10, 20, 30, 40, 50, 60],
+            6,
+            true,
+        );
+        assert_eq!(exact_with_ckpt.delta_page_count, 0);
+        assert!(!exact_with_ckpt.ssm_transfer_required);
+
+        let exact_without_ckpt = DeltaPrefixNegotiation::compute_with_ssm_checkpoint(
+            vec![10, 20, 30, 40, 50, 60],
+            6,
+            false,
+        );
+        assert!(exact_without_ckpt.ssm_transfer_required);
+
+        let empty_prompt = DeltaPrefixNegotiation::compute_with_ssm_checkpoint(Vec::new(), 0, true);
+        assert!(empty_prompt.ssm_transfer_required);
     }
 
     #[test]

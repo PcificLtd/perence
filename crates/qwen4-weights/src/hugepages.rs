@@ -1,5 +1,3 @@
-//! 2 MiB transparent huge-page backing (`MADV_HUGEPAGE`) for GB10 unified memory TLB efficiency.
-
 #[cfg(not(target_os = "linux"))]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::num::NonZeroUsize;
@@ -9,10 +7,8 @@ use std::slice;
 
 use crate::WeightsError;
 
-/// 2 MiB transparent huge-page alignment granularity on Linux arm64/x86_64.
 pub const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 
-/// Telemetry returned by `advise_hugepages` and stored on `AlignedHugeBuffer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HugePageReport {
     pub requested_bytes: usize,
@@ -22,8 +18,6 @@ pub struct HugePageReport {
     pub platform_supported: bool,
 }
 
-/// Advises the OS kernel to back `[ptr, ptr + len)` with 2 MiB transparent huge pages
-/// (`madvise(MADV_HUGEPAGE)` on Linux; clean no-op report on macOS).
 pub fn advise_hugepages(ptr: *mut u8, len: usize) -> Result<HugePageReport, WeightsError> {
     if len == 0 {
         return Ok(HugePageReport {
@@ -59,8 +53,6 @@ pub fn advise_hugepages(ptr: *mut u8, len: usize) -> Result<HugePageReport, Weig
             WeightsError::InvalidHugePageAllocation("madvise length overflow".to_string())
         })?;
 
-        // SAFETY: Caller supplies a valid mapped region `[ptr, ptr + len)`; `MADV_HUGEPAGE`
-        // only sets the kernel VMA hint and does not mutate user memory contents.
         let rc = unsafe {
             libc::madvise(
                 aligned_addr as *mut libc::c_void,
@@ -99,9 +91,6 @@ pub fn advise_hugepages(ptr: *mut u8, len: usize) -> Result<HugePageReport, Weig
     }
 }
 
-/// Heap buffer aligned to 2 MiB (`HUGE_PAGE_SIZE`) and advised with `MADV_HUGEPAGE` on Linux
-/// BEFORE any page is faulted, so the kernel backs it with genuine 2 MiB transparent huge pages
-/// rather than pre-faulting 4 KiB pages.
 #[derive(Debug)]
 pub struct AlignedHugeBuffer {
     ptr: NonNull<u8>,
@@ -114,17 +103,10 @@ pub struct AlignedHugeBuffer {
     report: HugePageReport,
 }
 
-// SAFETY: `AlignedHugeBuffer` uniquely owns its heap allocation with no interior mutability.
 unsafe impl Send for AlignedHugeBuffer {}
-// SAFETY: Shared references only expose immutable byte slices.
 unsafe impl Sync for AlignedHugeBuffer {}
 
 impl AlignedHugeBuffer {
-    /// Allocates a zero-initialized buffer of `len` logical bytes aligned to 2 MiB.
-    ///
-    /// On Linux, reserves anonymous virtual memory with `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` and
-    /// calls `madvise(MADV_HUGEPAGE)` BEFORE any page is touched so first access faults 2 MiB
-    /// transparent huge pages (which Linux guarantees zero-initialized on demand).
     pub fn new_zeroed(len: usize) -> Result<Self, WeightsError> {
         if len == 0 {
             let aligned_dangling = NonNull::without_provenance(
@@ -159,7 +141,6 @@ impl AlignedHugeBuffer {
                     "2 MiB mmap alignment slack overflows usize for {capacity} bytes"
                 ))
             })?;
-            // SAFETY: Anonymous private mapping with valid non-zero `mmap_len`; no file descriptor.
             let raw = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -182,20 +163,15 @@ impl AlignedHugeBuffer {
             let aligned_addr = (base_addr + (HUGE_PAGE_SIZE - 1)) & !(HUGE_PAGE_SIZE - 1);
             let ptr = NonNull::new(aligned_addr as *mut u8).expect("non-null aligned mmap addr");
 
-            // Advise `MADV_HUGEPAGE` BEFORE touching any page so first touch faults 2 MiB THP!
             let report = match advise_hugepages(ptr.as_ptr(), capacity) {
                 Ok(report) => report,
                 Err(err) => {
-                    // SAFETY: `mmap_base` / `mmap_len` were returned by `mmap` above.
                     unsafe {
                         let _ = libc::munmap(mmap_base.as_ptr().cast(), mmap_len);
                     }
                     return Err(err);
                 }
             };
-            // Fault one zero byte per 2 MiB huge page so Linux commits genuine `AnonHugePages`
-            // immediately after `MADV_HUGEPAGE` while preserving OS zero-initialization.
-            // SAFETY: `ptr` is valid for `capacity` bytes (a multiple of `HUGE_PAGE_SIZE`).
             unsafe {
                 for off in (0..capacity).step_by(HUGE_PAGE_SIZE) {
                     std::ptr::write_volatile(ptr.as_ptr().add(off), 0);
@@ -218,7 +194,6 @@ impl AlignedHugeBuffer {
                 WeightsError::InvalidHugePageAllocation(format!("invalid 2 MiB layout: {e}"))
             })?;
 
-            // SAFETY: `capacity > 0` and `HUGE_PAGE_SIZE` is a valid power-of-two alignment.
             let raw = unsafe { alloc_zeroed(layout) };
             let Some(ptr) = NonNull::new(raw) else {
                 return Err(WeightsError::InvalidHugePageAllocation(format!(
@@ -229,7 +204,6 @@ impl AlignedHugeBuffer {
             let report = match advise_hugepages(ptr.as_ptr(), capacity) {
                 Ok(report) => report,
                 Err(err) => {
-                    // SAFETY: `ptr` was allocated above with `layout`.
                     unsafe { dealloc(ptr.as_ptr(), layout) };
                     return Err(err);
                 }
@@ -244,7 +218,6 @@ impl AlignedHugeBuffer {
         }
     }
 
-    /// Allocates a 2 MiB-aligned buffer initialized with a copy of `data`.
     pub fn from_slice(data: &[u8]) -> Result<Self, WeightsError> {
         let mut buf = Self::new_zeroed(data.len())?;
         buf.as_mut_slice().copy_from_slice(data);
@@ -279,7 +252,6 @@ impl AlignedHugeBuffer {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: `self.ptr` points to `self.capacity >= self.len` initialized bytes owned by `self`.
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
@@ -287,7 +259,6 @@ impl AlignedHugeBuffer {
         if self.len == 0 {
             return &mut [];
         }
-        // SAFETY: `self.ptr` points to `self.capacity >= self.len` initialized bytes uniquely owned by `self`.
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 
@@ -301,7 +272,6 @@ impl Drop for AlignedHugeBuffer {
         if self.capacity > 0 {
             #[cfg(target_os = "linux")]
             {
-                // SAFETY: `self.mmap_base` and `self.mmap_len` came from `libc::mmap` in `new_zeroed`.
                 unsafe {
                     let _ = libc::munmap(self.mmap_base.as_ptr().cast(), self.mmap_len);
                 }
@@ -310,7 +280,6 @@ impl Drop for AlignedHugeBuffer {
             {
                 let layout = Layout::from_size_align(self.capacity, HUGE_PAGE_SIZE)
                     .expect("validated layout in AlignedHugeBuffer::new_zeroed");
-                // SAFETY: `self.ptr` was allocated with `layout` in `new_zeroed`.
                 unsafe { dealloc(self.ptr.as_ptr(), layout) };
             }
         }
@@ -347,7 +316,6 @@ impl Eq for AlignedHugeBuffer {}
 
 #[cfg(target_os = "linux")]
 fn host_os_page_size() -> usize {
-    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no memory safety preconditions.
     let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if sz > 0 { sz as usize } else { 4096 }
 }

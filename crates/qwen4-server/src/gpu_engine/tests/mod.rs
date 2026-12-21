@@ -66,11 +66,6 @@ mod prefix_and_caches;
 mod scheduler_and_batching;
 mod spec_and_dflash2;
 
-
-// ---------------------------------------------------------------------------------------
-// Wave 2A
-// ---------------------------------------------------------------------------------------
-
 pub(in crate::gpu_engine) fn wave2a_contract(
     tenant: Option<&str>,
     run: Option<&str>,
@@ -138,10 +133,6 @@ pub(in crate::gpu_engine) fn wave2a_tools_json() -> String {
     .to_string()
 }
 
-// ---------------------------------------------------------------------------------------
-// Wave 2A-Finish: live %globaltimer trace ring, L2 session checkpoints, fused stoch verify.
-// ---------------------------------------------------------------------------------------
-
 pub(in crate::gpu_engine) fn finish_stamp_bytes(s: &crate::telemetry::GpuRoundStamp) -> [u8; 48] {
     let mut b = [0u8; 48];
     b[0..8].copy_from_slice(&s.tvb.to_le_bytes());
@@ -154,10 +145,6 @@ pub(in crate::gpu_engine) fn finish_stamp_bytes(s: &crate::telemetry::GpuRoundSt
     b[44..48].copy_from_slice(&s.round.to_le_bytes());
     b
 }
-
-// ========================================================================================
-// Wave 2C: 16-slot iteration-level continuous batching driver (GPU-free mock backend).
-// ========================================================================================
 
 #[derive(Default)]
 pub(in crate::gpu_engine) struct Wave2cLog {
@@ -229,8 +216,6 @@ pub(in crate::gpu_engine) fn wave2c_job(
     }
 }
 
-/// Mock GPU: job `id` emits `script(id)` (tok0, tok1, ...); checks the paged-KV invariants of
-/// every row it is handed.
 pub(in crate::gpu_engine) struct Wave2cBackend {
     pub(in crate::gpu_engine) max_seq_len: usize,
     pub(in crate::gpu_engine) eos_at: HashMap<u64, usize>,
@@ -241,18 +226,11 @@ pub(in crate::gpu_engine) struct Wave2cBackend {
     pub(in crate::gpu_engine) released: Vec<usize>,
     pub(in crate::gpu_engine) fail_tick: Option<usize>,
     pub(in crate::gpu_engine) traces: Vec<(Arc<crate::telemetry::TurnTrace>, bool)>,
-    /// L1 prefix each job's prefill restores (Wave 3C CoW tests).
     pub(in crate::gpu_engine) l1_hints: HashMap<u64, L1PrefixHint>,
-    /// Per slot: KV rows mapped read-only from a pinned L1 prefix.
     pub(in crate::gpu_engine) shared_rows: HashMap<usize, usize>,
-    /// `(job, shared rows)` of every prefill.
     pub(in crate::gpu_engine) prefill_shared: Vec<(u64, usize)>,
-    /// `system` role tokens: when set, jobs get auto system-prefix hints (Track W7-E).
     pub(in crate::gpu_engine) auto_role: Option<Vec<i32>>,
-    /// `(tenant, run)` deletions the next admission must apply to automatic prefix pins.
     pub(in crate::gpu_engine) deleted_runs: Vec<(String, String)>,
-    /// When wrapped by a speculative backend (`k > 0`), `reserve_ahead` may have already
-    /// allocated lookahead pages ahead of `kv_len.div_ceil(16)` before a unified plain pass.
     pub(in crate::gpu_engine) allow_reserved_ahead: bool,
 }
 
@@ -343,7 +321,6 @@ impl ConcurrentSlotBackend for Wave2cBackend {
         for r in rows {
             assert!(seen.insert(r.slot), "slot {} twice in one tick", r.slot);
             let (job, prompt_len) = self.slot_job[&r.slot];
-            // KV rows = prompt + generated (the fed token is the last generated one).
             assert_eq!(r.kv_len, prompt_len + r.generated.len());
             if self.allow_reserved_ahead {
                 assert!(
@@ -361,7 +338,6 @@ impl ConcurrentSlotBackend for Wave2cBackend {
             tick.push((r.slot, r.token, r.kv_len, r.page_table.len()));
             out.push(self.token(job, r.generated.len()));
         }
-        // Distinct slots never share a physical page outside a pinned L1 prefix.
         let mut pages = HashSet::new();
         for r in rows {
             let shared = self.shared_rows.get(&r.slot).copied().unwrap_or(0) / 16;
@@ -426,11 +402,6 @@ pub(in crate::gpu_engine) fn wave2c_tokens(log: &Wave2cLogRef, id: u64) -> Vec<i
     log.lock().unwrap().tokens.iter().filter(|(j, ..)| *j == id).map(|t| t.1).collect()
 }
 
-// ---------------------------------------------------------------------------------------
-// Wave 3B: tenant-scoped VRAM vision cache, live L1 bake, V14 kernels, chained drafts,
-// single verify readback, bucketed concurrent graphs.
-// ---------------------------------------------------------------------------------------
-
 pub(in crate::gpu_engine) fn wave3b_emb() -> qwen4_cache::ttl_session_cache::VisionEmbedding {
     qwen4_cache::ttl_session_cache::VisionEmbedding {
         grid_thw: [1, 4, 4],
@@ -439,8 +410,6 @@ pub(in crate::gpu_engine) fn wave3b_emb() -> qwen4_cache::ttl_session_cache::Vis
     }
 }
 
-/// One simulated request through the VRAM cache + L3 write-through, mirroring
-/// `generate_stream_ext`: scoped VRAM lookup, ViT on a miss, then the write-through plan.
 pub(in crate::gpu_engine) fn wave3b_vision_trip(
     vram: &mut HashSet<VramVisionKey>,
     caches: &mut EngineSessionCaches,
@@ -473,7 +442,6 @@ pub(in crate::gpu_engine) fn wave3b_vision_trip(
     (vram_hit, writes.len())
 }
 
-/// Counts the parameters of `extern "C" __global__ ... void <name>(...)` in the cubin source.
 pub(in crate::gpu_engine) fn wave3b_cu_param_count(name: &str) -> usize {
     let src = SM120_ALL_CUDA_SRC;
     let at = src
@@ -523,10 +491,6 @@ pub(in crate::gpu_engine) fn wave4b_raw_state(tokens: &[i32]) -> RawCapturedSess
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Wave 5B: DFlash2 drafter integration + `B = 8` verify knobs.
-// ---------------------------------------------------------------------------------------
-
 pub(in crate::gpu_engine) fn wave5b_dflash2_config_json() -> serde_json::Value {
     serde_json::json!({
         "architectures": ["DFlash2DraftModel"],
@@ -557,7 +521,6 @@ pub(in crate::gpu_engine) fn wave5b_meta(name: &str) -> Option<(qwen4_core::DTyp
         .map(|(_, shape)| (qwen4_core::DType::BF16, shape))
 }
 
-/// Metadata of a ring snapshot entry for LRU tests.
 pub(in crate::gpu_engine) fn ring_entry(
     id: Dflash2RingId,
     coverage: Dflash2Coverage,
@@ -573,9 +536,6 @@ pub(in crate::gpu_engine) fn ring_entry(
     }
 }
 
-/// Host-memory stand-in for the device side of ring snapshots. Freshly allocated snapshots
-/// hold sentinel bytes, as reused VRAM would hold an earlier owner's rows, and every
-/// device-to-host read is counted.
 pub(in crate::gpu_engine) struct T3aRingDevice {
     pub(in crate::gpu_engine) ring: Vec<u8>,
     pub(in crate::gpu_engine) host_reads: usize,
@@ -641,15 +601,10 @@ pub(in crate::gpu_engine) fn wave6b_bf16_round(v: f32) -> f32 {
     f32::from_bits(v.to_bits() & 0xFFFF_0000)
 }
 
-// ---------------------------------------------------------------------------------------
-// Wave 8B: warm Engram RAM cache, V17 TC min batch, independent V14 GDN fuse, V18 kernels.
-// ---------------------------------------------------------------------------------------
-
 pub(in crate::gpu_engine) fn tc(enabled: bool, min_b: i32) -> V17TcGate {
     V17TcGate { enabled, min_b }
 }
 
-/// Reference copy of `ssd_engram_runtime::normalized_ngram_key` (private there).
 pub(in crate::gpu_engine) fn wave8b_reference_ngram_key(history: &[i32], eos: i32) -> [i32; 3] {
     let len = history.len();
     let tok_t = if len >= 1 { history[len - 1] } else { eos };
@@ -660,8 +615,6 @@ pub(in crate::gpu_engine) fn wave8b_reference_ngram_key(history: &[i32], eos: i3
     [prev2, prev1, tok_t]
 }
 
-/// Mock speculative GPU: forwards to [`Wave2cBackend`] and accepts a per-job cycle of
-/// `1..=8` tokens per spec step.
 pub(in crate::gpu_engine) struct Wave1b2aSpecBackend {
     pub(in crate::gpu_engine) inner: Wave2cBackend,
     pub(in crate::gpu_engine) accept: HashMap<u64, Vec<usize>>,
@@ -740,10 +693,6 @@ impl ConcurrentSlotBackend for Wave1b2aSpecBackend {
     }
 }
 
-// ========================================================================================
-// Wave 1B-2b: concurrent speculative round admission, SSM bank selection, ingest compaction.
-// ========================================================================================
-
 pub(in crate::gpu_engine) fn wave1b2b_row(
     slot: usize,
     kv_len: usize,
@@ -753,19 +702,11 @@ pub(in crate::gpu_engine) fn wave1b2b_row(
         slot,
         kv_len,
         reserved_kv_rows: kv_len - 1 + CONCURRENT_SPEC_K,
-        // A ring that ends at the fed token's position `kv_len - 1`, from position 0.
         coverage: Dflash2Coverage { from: 0, end: kv_len - 1 },
         sampling,
     }
 }
 
-// ========================================================================================
-// Wave 3C: V26 / V27 dispatch, adaptive K = 8 / 12, 32 GB budget, CoW L1 prefix pages and
-// interleaved chunked admission.
-// ========================================================================================
-
-/// `(name, parameter count)` of every `extern "C" __global__` kernel in a `.cuh` source, in
-/// file order (line comments stripped, parameters counted by top-level commas).
 pub(in crate::gpu_engine) fn wave3c_cuh_kernel_arg_counts(src: &str) -> Vec<(String, usize)> {
     let code: String = src
         .lines()
@@ -786,8 +727,6 @@ pub(in crate::gpu_engine) fn wave3c_cuh_kernel_arg_counts(src: &str) -> Vec<(Str
         .collect()
 }
 
-/// Kernel names `Kernels::load` passes to `get(..)` / `opt(..)`, string literals and
-/// `&str` constants resolved, plus the V25 / V26 / V27 / V28 ABI tables.
 pub(in crate::gpu_engine) fn engine_loaded_kernel_names() -> Vec<String> {
     let src = GPU_ENGINE_PROD_SRC;
     let start = src
@@ -827,9 +766,6 @@ pub(in crate::gpu_engine) fn engine_loaded_kernel_names() -> Vec<String> {
     names
 }
 
-/// Output distribution of one speculative-sampling step with draft distribution `q` over the
-/// target distribution `p` for a draft token `d` drawn from `q` (accept `d` with
-/// `min(1, p(d) / q(d))`, else sample the normalised residual `(p - q)_+`).
 pub(in crate::gpu_engine) fn wave3c_spec_step_output(p: &[f64], q: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0; p.len()];
     for (d, &qd) in q.iter().enumerate() {
@@ -849,10 +785,6 @@ pub(in crate::gpu_engine) fn wave3c_spec_step_output(p: &[f64], q: &[f64]) -> Ve
     out
 }
 
-/// CPU model of `gpu_topk_softmax_filter_reduce` under [`concurrent_topk_reduce_sampling`]
-/// for row `row`: cursor merge of `num_partials` sorted 32-entry lists, best value first and
-/// the lower id on ties, ids `< 0` skipped, then a `T = 1` softmax, written in the readback
-/// layout.
 pub(in crate::gpu_engine) fn reference_topk_reduce(rb: &mut [u8], row: usize, vals: &[f32], ids: &[i32], num_partials: usize) {
     const K: usize = 32;
     let mut cur = vec![0usize; num_partials];
@@ -921,10 +853,6 @@ pub(in crate::gpu_engine) fn e3_matcher(tokens: &[i32]) -> crate::tool_routing::
     m
 }
 
-/// Token stream of a chat prompt as the live `chatcmpl-1` repro rendered it: every turn is
-/// `<|im_start|>role\n ... <|im_end|>\n`, a historical assistant turn has no think block,
-/// and the generation cue is `<|im_start|>assistant\n<think>` (plus `\n\n</think>\n`
-/// when effort is off).
 pub(in crate::gpu_engine) fn w6e_chat(effort_off: bool, turns: &[(&str, &[i32])]) -> Vec<i32> {
     use crate::qwen4_tokenizer::{IM_END_ID, IM_START_ID};
     const NL: i32 = 198;
@@ -951,10 +879,6 @@ pub(in crate::gpu_engine) fn w6e_chat(effort_off: bool, turns: &[(&str, &[i32])]
     out
 }
 
-/// Exact probability that one speculative row emits `tok` when the drafter samples from
-/// `q`, the target is `p`, and the row's proposal is DFlash2's `q` (rows `< dirac_from`) or a
-/// Dirac point mass at the staged draft (rows `>= dirac_from`), enumerated over every
-/// DFlash2 sample (accept `min(1, p / q_row)`, else resample `norm(max(0, p - q_row))`).
 pub(in crate::gpu_engine) fn w6e_emit_prob(p: &[f64], q: &[f64], grammar_tok: i32, tok: usize) -> f64 {
     let burst = HybridBurst { tokens: vec![grammar_tok], grammar: 1 };
     let mut total = 0.0;
@@ -975,17 +899,13 @@ pub(in crate::gpu_engine) fn w6e_emit_prob(p: &[f64], q: &[f64], grammar_tok: i3
     total
 }
 
-/// Mock single-stream path that decodes 2 tokens per round and polls the yield gate at every
-/// round boundary, then concurrent slots on [`Wave2cBackend`].
 pub(in crate::gpu_engine) struct E3PreemptBackend {
     pub(in crate::gpu_engine) inner: Wave2cBackend,
     pub(in crate::gpu_engine) tokens_per_round: usize,
     pub(in crate::gpu_engine) yields: Vec<(u64, usize)>,
     pub(in crate::gpu_engine) gate_calls: usize,
     pub(in crate::gpu_engine) scrubs: Vec<(usize, Vec<u32>, bool)>,
-    /// Simulates a failed state handoff into the reserved slot.
     pub(in crate::gpu_engine) fail_handoff: bool,
-    /// Scrubs of the global single-stream copy.
     pub(in crate::gpu_engine) global_scrubs: usize,
 }
 
@@ -1087,7 +1007,6 @@ pub(in crate::gpu_engine) fn e3_backend() -> E3PreemptBackend {
     }
 }
 
-/// How the fake promotes a lone straggler onto the global single-stream buffers.
 #[derive(Clone, Copy)]
 pub(in crate::gpu_engine) enum T3aPromo {
     Finish,
@@ -1095,10 +1014,6 @@ pub(in crate::gpu_engine) enum T3aPromo {
     FailCopy,
 }
 
-/// Fake backend that tracks which request's state the global single-stream buffers hold,
-/// separately from slot scrubs. A protected copy (ZDR, or any request under the scrub-all
-/// setting) that is still there when another request writes the buffers, or at the end, is
-/// a leak.
 pub(in crate::gpu_engine) struct T3aScrubBackend {
     pub(in crate::gpu_engine) inner: Wave2cBackend,
     pub(in crate::gpu_engine) scrub_all: bool,
@@ -1108,7 +1023,6 @@ pub(in crate::gpu_engine) struct T3aScrubBackend {
     pub(in crate::gpu_engine) promo: Option<T3aPromo>,
     pub(in crate::gpu_engine) promotions: usize,
     pub(in crate::gpu_engine) preemptions: usize,
-    /// `(job, protected)` whose state the global buffers hold.
     pub(in crate::gpu_engine) global: Option<(u64, bool)>,
     pub(in crate::gpu_engine) slot_scrubs: Vec<(usize, Vec<u32>, bool)>,
     pub(in crate::gpu_engine) global_scrubs: Vec<u64>,
@@ -1167,7 +1081,6 @@ impl ConcurrentSlotBackend for T3aScrubBackend {
     ) -> anyhow::Result<SlotPrefillOutcome> {
         self.write_global(job.job_id, t3a_job_zdr(job));
         if self.fail_prefill {
-            // The copy into the slot failed part way: the slot holds some of the prompt.
             self.inner.slot_job.insert(slot, (job.job_id, job.input.prompt_tokens.len()));
             anyhow::bail!("injected prefill-copy error");
         }
@@ -1269,10 +1182,6 @@ pub(in crate::gpu_engine) fn t3a_count(scrubs: &[u64], job: u64) -> usize {
     scrubs.iter().filter(|j| **j == job).count()
 }
 
-// ---------------------------------------------------------------------------------------
-// Track G: blind two-factor encrypted L2 + run deletion
-// ---------------------------------------------------------------------------------------
-
 pub(in crate::gpu_engine) const TRACK_G_T0: u64 = 1_800_000_000;
 
 pub(in crate::gpu_engine) fn track_g_key(byte: u8) -> crate::tool_routing::BlindCacheKey {
@@ -1317,11 +1226,8 @@ pub(in crate::gpu_engine) fn track_g_prefix<'a>(
     }
 }
 
-/// Sentinel byte that fills fake transfer buffers, so any byte a wipe misses is visible.
 pub(in crate::gpu_engine) const T3A_SENTINEL: u8 = 0xc3;
 
-/// A fake transfer buffer that records, as it is freed, whether every byte was zero. It lets a
-/// test prove a wipe happened before the free without ever reading freed memory.
 pub(in crate::gpu_engine) struct T3aDropProbe {
     pub(in crate::gpu_engine) bytes: Vec<u8>,
     pub(in crate::gpu_engine) zero_at_free: Arc<Mutex<Option<bool>>>,
@@ -1345,9 +1251,6 @@ impl Drop for T3aDropProbe {
     }
 }
 
-/// A blind save job whose capture buffer is a reused pool buffer `extra` bytes larger than the
-/// capture, with the capture prefix holding real state and the tail holding sentinel bytes left
-/// by an earlier, larger capture.
 pub(in crate::gpu_engine) fn t3a_blind_job(tokens: &[i32], extra: usize, sanitize: bool) -> SessionSaveJob<SanitizingCaptureBuf<Vec<u8>>> {
     let raw = wave4b_raw_state(tokens);
     let mut buf = raw.buf;
@@ -1370,10 +1273,6 @@ pub(in crate::gpu_engine) fn t3a_blind_job(tokens: &[i32], extra: usize, sanitiz
         mrope: Vec::new(),
     }
 }
-
-// ---------------------------------------------------------------------------------------
-// Area 3: deletion fence, verified final-turn close, metadata-only checkpoint depth
-// ---------------------------------------------------------------------------------------
 
 pub(in crate::gpu_engine) fn a3_live_ticket(
     fence: &qwen4_cache::RunDeletionFence,
@@ -1400,7 +1299,6 @@ pub(in crate::gpu_engine) fn w7e_contract(zdr: bool, cache_ttl_secs: u64) -> cra
     }
 }
 
-/// A Wave 2C job with `prompt` and a non-ZDR (or ZDR) contract that allows cache writes.
 pub(in crate::gpu_engine) fn w7e_job(id: u64, prompt: Vec<i32>, max_tokens: usize, zdr: bool, log: &Wave2cLogRef) -> ConcurrentJob {
     let mut job = wave2c_job(id, prompt.len(), max_tokens, Some(crate::tool_routing::RequestPriority::Interactive), None, log);
     let positions: Vec<i32> = (0..prompt.len() as i32).collect();
@@ -1421,8 +1319,6 @@ pub(in crate::gpu_engine) fn w7e_system_prompt(user_turn: i32) -> Vec<i32> {
     p
 }
 
-/// Mock GPU serving both speculative (`spec_n` tokens per row) and plain steps, with a fake
-/// millisecond clock and an event log shared with the job poller.
 pub(in crate::gpu_engine) struct W7MixedBackend {
     pub(in crate::gpu_engine) inner: Wave2cBackend,
     pub(in crate::gpu_engine) spec_n: usize,
@@ -1515,10 +1411,6 @@ impl ConcurrentSlotBackend for W7MixedBackend {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Concurrent sampling applies history penalties before any vocabulary truncation.
-// ---------------------------------------------------------------------------------------
-
 pub(in crate::gpu_engine) fn penalty_test_row<'a>(slot: usize, generated: &'a [i32], sampling: &'a SamplingParams) -> DecodeRow<'a> {
     DecodeRow {
         slot,
@@ -1532,9 +1424,6 @@ pub(in crate::gpu_engine) fn penalty_test_row<'a>(slot: usize, generated: &'a [i
     }
 }
 
-/// Host half of one concurrent plain step with `TokenSampler::new(seed)` per row: the rows
-/// [`concurrent_full_logits_rows`] selects sample from full logits, the rest from the merged
-/// raw top-32 (one partial block holding the whole test vocabulary).
 pub(in crate::gpu_engine) fn concurrent_step_tokens(rows: &[DecodeRow<'_>], logits: &[f32], seed: u64) -> Vec<i32> {
     let full = concurrent_full_logits_rows(rows);
     let ids: Vec<i32> = (0..logits.len() as i32).collect();
@@ -1553,15 +1442,8 @@ pub(in crate::gpu_engine) fn concurrent_step_tokens(rows: &[DecodeRow<'_>], logi
         .collect()
 }
 
-// ========================================================================================
-// Prompt admission against live decode: scripted unified-memory backend with a logical
-// clock that advances `ms_per_tick` per decode step, recording every unit of GPU work.
-// ========================================================================================
-
 #[derive(Default)]
 pub(in crate::gpu_engine) struct ReviewSlotBackend {
-    /// `(job, kind, size)`: `"whole"` one-shot prefill of `size` prompt tokens, `"chunk"`
-    /// chunked prefill of `size` tokens, `"decode"` (job `0`) a decode step over `size` rows.
     pub(in crate::gpu_engine) work: Vec<(u64, &'static str, usize)>,
     pub(in crate::gpu_engine) ticks: std::rc::Rc<std::cell::Cell<usize>>,
     pub(in crate::gpu_engine) ms_per_tick: f64,
@@ -1578,8 +1460,6 @@ impl ConcurrentSlotBackend for ReviewSlotBackend {
         self.work.push((job.job_id, "single", 0));
         (job.on_done)(Ok(GenerateSummary::default()));
     }
-    /// Decodes one `"solo"` token per round and hands the live state to the reserved slot as
-    /// soon as the yield gate offers one.
     fn serve_single_preemptible(
         &mut self,
         mut job: ConcurrentJob,

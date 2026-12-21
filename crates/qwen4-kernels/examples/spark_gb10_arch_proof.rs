@@ -1,10 +1,3 @@
-//! Live NVIDIA DGX Spark GB10 (`sm_121a`) Before-vs-After Proof & Microbenchmark Harness
-//! for branch `fix/arch-kernels` (Items A-H, P1 #18, and all Extras).
-//!
-//! Loads both pre-fix BASE cubins (`f3fa55b`) and FIX cubins (`fix/arch-kernels`), runs
-//! failing-on-BASE / passing-on-FIX correctness checks, CPU numerical parity checks, and
-//! CUDA-event median latency microbenchmarks on real GB10 hardware.
-
 #[cfg(not(feature = "cuda"))]
 fn main() {
     eprintln!("spark_gb10_arch_proof requires `--features cuda` on a Blackwell Linux host.");
@@ -158,14 +151,10 @@ mod gpu {
             .unwrap_or_else(|e| panic!("get_function({name}): {e}"))
     }
 
-    // ------------------------------------------------------------------------
-    // ITEM A: Native Blackwell BF16/FP8 GEMMs (v34) vs legacy sm121 BF16 GEMV
-    // ------------------------------------------------------------------------
     fn prove_item_a(backend: &CudaBackend, base_sm121: &PtxModule, fix_sm120: &PtxModule) {
         println!("\n=== ITEM A: Native Blackwell sm_121a BF16/FP8 TC GEMMs ===");
         let stream = backend.raw_stream();
 
-        // A1: gemm_bf16_f32_tc_sm121_v34_sm120 (M=64, N=256, K=2048) vs BASE gemv_bf16_b16 (4x16)
         let (m, n, k) = (64usize, 256usize, 2048usize);
         let w_bf: Vec<u16> = (0..n * k).map(|i| bf16::from_f32(det_f32(i, 0.25)).to_bits()).collect();
         let x_f32: Vec<f32> = (0..m * k).map(|i| det_f32(i + 100_000, 0.5)).collect();
@@ -245,7 +234,6 @@ mod gpu {
         );
         assert!(err_a1 < 2e-2, "A1 parity failed: rel_l2={err_a1}");
 
-        // A2: fused_gdn_in_proj_ab_bf16_tc_v34_sm120 (M=64, Na=32, Nb=32, K=2048)
         let (na, nb) = (32usize, 32usize);
         let wa_bf: Vec<u16> = (0..na * k).map(|i| bf16::from_f32(det_f32(i + 7, 0.2)).to_bits()).collect();
         let wb_bf: Vec<u16> = (0..nb * k).map(|i| bf16::from_f32(det_f32(i + 99, 0.2)).to_bits()).collect();
@@ -301,7 +289,6 @@ mod gpu {
         println!("  A2 fused_gdn_in_proj_ab_bf16_tc_v34 (64x(32+32)x2048): FIX={us_ab:.1} us, rel_l2={err_a2:.4e}");
         assert!(err_a2 < 2e-2, "A2 parity failed: rel_l2={err_a2}");
 
-        // A3: vit_gemm_fp8_tc_v34_sm120 (M=256, N=1152, K=1152)
         let (vm, vn, vk) = (256usize, 1152usize, 1152usize);
         let vw_bf: Vec<u16> = (0..vn * vk).map(|i| bf16::from_f32(det_f32(i + 5, 0.2)).to_bits()).collect();
         let vx_bf: Vec<u16> = (0..vm * vk).map(|i| bf16::from_f32(det_f32(i + 777, 0.5)).to_bits()).collect();
@@ -342,7 +329,6 @@ mod gpu {
             }
         });
         let vy_fix: Vec<f32> = read_vec(&d_vy_f32, vm * vn);
-        // Check first 8 rows against CPU exact ref
         let mut vy_ref = vec![0.0f32; 8 * vn];
         for r in 0..8 {
             for c in 0..vn {
@@ -360,14 +346,10 @@ mod gpu {
         assert!(err_a3 < 5e-2, "A3 parity failed: rel_l2={err_a3}");
     }
 
-    // ------------------------------------------------------------------------
-    // ITEM B: V33 MoE weight-reload hoist + V34 persistent 1D TMA grouped MoE
-    // ------------------------------------------------------------------------
     fn prove_item_b(backend: &CudaBackend, base_sm120: &PtxModule, fix_sm120: &PtxModule) {
         println!("\n=== ITEM B: V33 MoE Weight-Reload Hoist & V34 Persistent 1D TMA MoE ===");
         let stream = backend.raw_stream();
 
-        // B1: V33 gate_up_swiglu hoist (hot experts with cnt=12 tokens each -> 3 chunks of 4!)
         let b_v33 = 12usize;
         let num_exp = 16usize;
         let (k_in, n_mid) = (2048usize, 512usize);
@@ -380,7 +362,6 @@ mod gpu {
         let x_f32: Vec<f32> = (0..b_v33 * k_in).map(|i| det_f32(i + 123, 0.25)).collect();
         let x_fp16: Vec<u16> = x_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
 
-        // Route all 12 tokens to experts 0..8 -> every active expert has cnt = 12 (3x 4-token chunks!)
         let num_active = [8i32];
         let active_experts: Vec<i32> = (0..8).collect();
         let group_offsets: Vec<i32> = (0..=8).map(|i| (i * b_v33) as i32).collect();
@@ -450,8 +431,6 @@ mod gpu {
         );
         assert!(err_b1 < 1e-4, "B1 V33 hoist mismatch: {err_b1}");
 
-        // B2: V34 persistent 1D TMA grouped MoE (B=64, 512 routed slots across 16 experts = 32 tok/expert)
-        // vs BASE V31 M64 (plan + gate_up + quant + down)
         let b_moe = 64usize;
         let rows8 = b_moe * 8;
         let mut topk_ids = vec![0i32; rows8];
@@ -626,7 +605,6 @@ mod gpu {
             unsafe { f_dn_v34.launch((144, 1, 1), (256, 1, 1), 0, stream, &mut dargs).unwrap(); }
         });
 
-        // Compare V31 summed slot_out vs V34 fused block_out
         let slot_bf: Vec<u16> = read_vec(&d_slot_out, rows8 * k_in);
         let mut ref_blk = vec![0.0f32; b_moe * k_in];
         for tok in 0..b_moe {
@@ -646,7 +624,6 @@ mod gpu {
             weight_bytes / (us_v34 * 1e3),
             us_v31 / us_v34
         );
-        // Also test cold-L2 64-expert MoE (113 MiB weights >> 24 MiB L2) to expose cp.async.cg 200 GB/s cap!
         let (b_big, exp_big) = (128usize, 64usize);
         let rows8_big = b_big * 8;
         let d_gu8_b = alloc_copy(backend, &vec![0x21u8; exp_big * n_mid * (k_in / 2)]);
@@ -731,14 +708,10 @@ mod gpu {
         assert!(err_b2 < 8e-2, "B2 V34 TMA MoE parity failed: rel_l2={err_b2}");
     }
 
-    // ------------------------------------------------------------------------
-    // ITEM C: HW E2M1 quantizer + stripped .L2::256B + LM-head gridDim.y > 1
-    // ------------------------------------------------------------------------
     fn prove_item_c(backend: &CudaBackend, base_sm120: &PtxModule, fix_sm120: &PtxModule) {
         println!("\n=== ITEM C: HW E2M1 Quantizer, Stripped .L2::256B & LM-Head L2 Sharing ===");
         let stream = backend.raw_stream();
 
-        // C1: nvfp4_quantize_rows_v26_sm120 BASE (SW) vs FIX (HW cvt.rn.satfinite.e2m1x2.f32)
         let (rows, k) = (256usize, 2048usize);
         let src: Vec<f32> = (0..rows * k).map(|i| det_f32(i + 42, 4.0)).collect();
         let d_src = alloc_copy(backend, &src);
@@ -782,8 +755,6 @@ mod gpu {
         );
         assert!(err_c1 < 1e-3, "C1 HW quantizer parity failed: {err_c1}");
 
-        // C2: LM-head W4A4 (V=248320, K=2048, B=64): BASE (32 splits, 32-row slab -> grid.y=2, 2x vocab read!)
-        //     vs FIX (96 splits, 64-row slab -> grid.y=1, 1x vocab read!)
         let (v, b) = (248_320usize, 64usize);
         let w_u8: Vec<u8> = (0..v * (k / 2)).map(|i| ((i * 17 + 3) & 0x77) as u8).collect();
         let w_sc = vec![encode_fp8_e4m3(0.5); v * (k / 16)];
@@ -836,14 +807,10 @@ mod gpu {
         );
     }
 
-    // ------------------------------------------------------------------------
-    // ITEM D: Wave quantisation on 48 SMs (48 vs 49 CTAs, 96 vs 128 CTAs, SMEM trim)
-    // ------------------------------------------------------------------------
     fn prove_item_d(backend: &CudaBackend, base_sm120: &PtxModule, fix_sm120: &PtxModule) {
         println!("\n=== ITEM D: Wave Quantisation on 48 SMs & SMEM Trim ===");
         let stream = backend.raw_stream();
 
-        // D1: fused_router_and_shared_gate_up_tc_b8_v18_sm120 (49 CTAs BASE -> 48 CTAs FIX)
         let (b, n_sh, k) = (8usize, 512usize, 2048usize);
         let d_wr = alloc_copy(backend, &vec![bf16::from_f32(0.05).to_bits(); 256 * k]);
         let d_wsg = alloc_copy(backend, &vec![0x12u8; n_sh * (k / 2)]);
@@ -903,7 +870,6 @@ mod gpu {
         );
         assert!(err_d1 < 1e-3, "D1 parity failed: {err_d1}");
 
-        // D2: gdn_prefill_tc_chunk16_recur_v28_sm120 (BASE (32,4,1)=128 CTAs vs FIX (32,3,1)=96 CTAs)
         let (b_gdn, n_ch) = (256usize, 16usize);
         let d_wq = alloc_copy(backend, &vec![0.05f32; n_ch * 16 * 16 * 128]);
         let d_wk = alloc_copy(backend, &vec![0.04f32; n_ch * 16 * 16 * 128]);
@@ -938,7 +904,6 @@ mod gpu {
             ];
             unsafe { f.launch((32, gy, 1), (128, 1, 1), 0, stream, &mut args).unwrap(); }
         };
-        // Check BASE rejects (32,3,1) (leaves output 0) while FIX supports (32,3,1) with exact parity to (32,4,1)
         run_g(&f_gb, 3, d_ssm_b.device_ptr(), d_out_b.device_ptr());
         backend.synchronize().unwrap();
         let base_gy3: Vec<f32> = read_vec(&d_out_b, b_gdn * 4096);
@@ -962,7 +927,6 @@ mod gpu {
         );
         assert!(err_d2 < 1e-4, "D2 GDN 96-CTA parity failed: {err_d2}");
 
-        // D3: gemv_nvfp4_fp16x_small_n_batched_sm120 (BASE 34,176 B SMEM vs FIX 17,216 B SMEM)
         let n_sn = 256usize;
         let d_wsn = alloc_copy(backend, &vec![0x23u8; n_sn * (k / 2)]);
         let d_ssn = alloc_copy(backend, &vec![encode_fp8_e4m3(0.5); n_sn * (k / 16)]);
@@ -998,9 +962,6 @@ mod gpu {
         assert!(err_d3 < 1e-4, "D3 parity failed: {err_d3}");
     }
 
-    // ------------------------------------------------------------------------
-    // ITEM E: 128-CTA Spinlock -> 4-CTA Blackwell Cluster DSMEM
-    // ------------------------------------------------------------------------
     fn prove_item_e(backend: &CudaBackend, base_sm120: &PtxModule, fix_sm120: &PtxModule) {
         println!("\n=== ITEM E: 128-CTA Spinlock -> 4-CTA Blackwell Cluster DSMEM ===");
         let stream = backend.raw_stream();
@@ -1090,9 +1051,6 @@ mod gpu {
         assert!(err_e < 2e-2 && err_out < 2e-2, "E1 4-CTA cluster DSMEM parity failed: x_low={err_e}, out={err_out}");
     }
 
-    // ------------------------------------------------------------------------
-    // ITEM F: Explicit KernelError::Unsupported & 0 Broken PTX Stubs
-    // ------------------------------------------------------------------------
     fn prove_item_f(backend: &CudaBackend) {
         println!("\n=== ITEM F: Explicit KernelError::Unsupported & Clean PTX Specs ===");
         let specs = all_kernel_specs();
@@ -1113,22 +1071,16 @@ mod gpu {
         println!("  F1 PASS: all_kernel_specs().len()=3 (0 broken stubs), CudaBackend::fused_swiglu_nvfp4_gemv -> Err(KernelError::Unsupported)");
     }
 
-    // ------------------------------------------------------------------------
-    // ITEM G: QSA Bugs #4, #5, #6 (Fail on BASE -> Pass on FIX) + V34 Verify
-    // ------------------------------------------------------------------------
     fn prove_item_g(backend: &CudaBackend, base_sm120: &PtxModule, fix_sm120: &PtxModule) {
         println!("\n=== ITEM G: QSA Bugs #4/#5/#6 (Fail BASE -> Pass FIX) + V34 Verify ===");
         let stream = backend.raw_stream();
 
-        // Bug #4: max_tokens = 13 (non-multiple of 4), 2 slots:
-        // BASE computes max_blocks = 13 >> 2 = 3, so slot 0 block 3 (pos=12) OVERWRITES slot 1 block 0!
-        // FIX computes max_blocks = (13 + 3) >> 2 = 4, keeping slot 0 [0..4) and slot 1 [4..8) disjoint!
         let max_tok = 13i32;
-        let max_blk_fix = ((max_tok + 3) >> 2) as usize; // 4
+        let max_blk_fix = ((max_tok + 3) >> 2) as usize;
         let mut idx_qk = vec![0.0f32; 2 * 640];
         for i in 512..640 {
-            idx_qk[i] = 1.0;          // row 0 (slot 1, pos 0) -> positive K
-            idx_qk[640 + i] = -1.0;   // row 1 (slot 0, pos 12) -> negative K
+            idx_qk[i] = 1.0;
+            idx_qk[640 + i] = -1.0;
         }
         let d_iqk = alloc_copy(backend, &idx_qk);
         let d_nw = alloc_copy(backend, &vec![0u16; 128]);
@@ -1165,9 +1117,7 @@ mod gpu {
         backend.synchronize().unwrap();
         let pk_b: Vec<f32> = read_vec(&d_pk_b, 2 * max_blk_fix * 128);
         let pk_f: Vec<f32> = read_vec(&d_pk_f, 2 * max_blk_fix * 128);
-        // In BASE, slot 1 starts at block 3 (stride 3), which collides with slot 0 block 3!
-        // In FIX, slot 0 block 3 is at [3*128..4*128] (negative) and slot 1 block 0 is at [4*128..5*128] (positive)!
-        let base_slot1_b0 = pk_b[3 * 128 + 64]; // non-RoPE dim 64: overwritten by slot 0 (-1.0) or colliding!
+        let base_slot1_b0 = pk_b[3 * 128 + 64];
         let fix_slot0_b3 = pk_f[3 * 128 + 64];
         let fix_slot1_b0 = pk_f[4 * 128 + 64];
         println!(
@@ -1177,9 +1127,6 @@ mod gpu {
         assert_eq!(pk_b[4 * 128 + 64], 0.0, "BASE must fail Bug #4 by using stride 3 instead of 4");
         assert!(fix_slot0_b3 < -0.5 && fix_slot1_b0 > 0.5, "FIX must keep slot 0 blk 3 and slot 1 blk 0 disjoint");
 
-        // Bug #5: qsa_indexer_score_topk_v26_sm120 with seq_len=2400 (nb=600 > 512):
-        // blocks 0..512 have score 5e9 (> BASE's 1e9 sentinel), block 513 has NaN, tail block 599 has 0.0.
-        // BASE drops tail block 599 AND selects NaN block 513! FIX preserves 599 via +Inf and rejects NaN!
         let max_blk = 600usize;
         let mut idx_q = vec![0.0f32; 4 * 128];
         for h in 0..4 {
@@ -1235,14 +1182,10 @@ mod gpu {
         assert!(fix_has_tail && !fix_has_nan, "FIX must pass Bug #5");
     }
 
-    // ------------------------------------------------------------------------
-    // ITEM H: Fused HC/QKV Chain + Native FP8 m16n8k32 GQA-8 Prefill FA
-    // ------------------------------------------------------------------------
     fn prove_item_h(backend: &CudaBackend, base_prefill: &PtxModule, fix_sm120: &PtxModule) {
         println!("\n=== ITEM H: Fused HC/QKV Chain & FP8 m16n8k32 GQA-8 Prefill FA ===");
         let stream = backend.raw_stream();
 
-        // H1: full_attn_flash_fp8_m16n8k32_gqa8_prefill_v34_sm120 vs BASE full_attn_flash_fp8_tc_prefill_d256_sm120
         let seq = 512usize;
         let q_rot: Vec<f32> = (0..seq * 16 * 256).map(|i| det_f32(i + 3, 0.15)).collect();
         let gate: Vec<f32> = (0..seq * 16 * 256).map(|i| det_f32(i + 91, 0.5)).collect();
@@ -1289,7 +1232,6 @@ mod gpu {
         );
         assert!(err_fa < 8e-2, "H1 FP8 GQA-8 prefill FA parity failed: {err_fa}");
 
-        // H2: Fused 3-way QKV W4A4 vs 3 separate GEMVs + fused_hc_inject_norm_grid1b_v34
         let b = 32usize;
         let k = 2048usize;
         let (nq, nk, nv) = (256usize, 128usize, 128usize);
@@ -1353,33 +1295,26 @@ mod gpu {
         assert!(err_qkv < 1e-2, "H2 fused QKV parity failed: {err_qkv}");
     }
 
-    // ------------------------------------------------------------------------
-    // P1 #18: fused_full_attn_decode_d256 (cross-CTA race + hardcoded 2048 window)
-    // ------------------------------------------------------------------------
     fn prove_p1_18(backend: &CudaBackend, base_sm121: &PtxModule, fix_sm121: &PtxModule) {
         println!("\n=== P1 #18: fused_full_attn_decode_d256 (Cross-CTA Race & Hardcoded 2048 Window) ===");
         let stream = backend.raw_stream();
         let start_pos = 2500usize;
         let max_pos = start_pos + 4;
-        // Put a strong matching key + value=+5.0 at pos=0 (OUTSIDE BASE's 2048 window [453..2500]!)
-        // and orthogonal keys with value=0.0 at pos=1..2499.
         let mut k_cache = vec![0u16; max_pos * 512];
         let mut v_cache = vec![0u16; max_pos * 512];
         for d in 64..256 {
-            // Non-RoPE dims 64..255 so dot product is position-independent!
             k_cache[d] = bf16::from_f32(1.0).to_bits();
             k_cache[256 + d] = bf16::from_f32(1.0).to_bits();
             v_cache[d] = bf16::from_f32(5.0).to_bits();
             v_cache[256 + d] = bf16::from_f32(5.0).to_bits();
         }
-        // Current token at pos=2500 has small k (all 0.01) and v=-1.0
         let mut q_and_gate = vec![0.0f32; 8192];
         for qh in 0..16 {
             for d in 64..256 {
-                q_and_gate[qh * 512 + d] = 1.0; // aligns strongly with pos=0 key!
+                q_and_gate[qh * 512 + d] = 1.0;
             }
             for d in 0..256 {
-                q_and_gate[qh * 512 + 256 + d] = 10.0; // sigmoid(10) ~ 1.0
+                q_and_gate[qh * 512 + 256 + d] = 10.0;
             }
         }
         let k_in = vec![0.01f32; 512];
@@ -1422,8 +1357,6 @@ mod gpu {
         let us_f = time_us(backend, || run_p18(&f_f, d_kc_f.device_ptr(), d_vc_f.device_ptr(), d_of.device_ptr()));
         let ob: Vec<f32> = read_vec(&d_ob, 4096);
         let of: Vec<f32> = read_vec(&d_of, 4096);
-        // At d=64: pos=0 has score = 192 * (1/sqrt(192*1/256) * 1/sqrt(256)) = sqrt(192) ~ 13.856 -> exp(13.856) ~ 1.04e6 >> 2500!
-        // So true full-context output is ~ +5.0! BASE truncates pos=0, getting ~ 0.0!
         let base_val = ob[64];
         let fix_val = of[64];
         println!(
@@ -1431,21 +1364,15 @@ mod gpu {
         );
         assert!(base_val < -0.5, "BASE must fail by truncating pos=0 (got {base_val})");
         assert!((fix_val - 2.08).abs() < 0.2, "FIX must attend to pos=0 (got {fix_val})");
-        // Verify all 8 GQA heads in group 0 agree identically (proves zero cross-CTA race!)
         for qh in 1..8 {
             assert!((of[qh * 256 + 64] - fix_val).abs() < 1e-4, "GQA head {qh} diverged");
         }
     }
 
-    // ------------------------------------------------------------------------
-    // EXTRAS: GDN replay, DFlash2 odd block_size, FP8/W4A4 DFlash2, Penalties,
-    //         Cluster DSMEM Sampler, EOS 248044 fallback
-    // ------------------------------------------------------------------------
     fn prove_extras(backend: &CudaBackend, base_sm120: &PtxModule, fix_sm120: &PtxModule) {
         println!("\n=== EXTRAS: DFlash2, GDN Replay, Penalties, Cluster Sampler, EOS Fallback ===");
         let stream = backend.raw_stream();
 
-        // Extra 1: DFlash2 odd block_size=5 (BASE FAILS returning 0 -> FIX PASSES!)
         let (slots, blk, prefix) = (1usize, 5usize, 16usize);
         let ring_stride = 2048 * 2 * 128;
         let qkv_blk: Vec<u16> = (0..slots * blk * 2560).map(|i| bf16::from_f32(det_f32(i + 3, 0.3)).to_bits()).collect();
@@ -1488,7 +1415,6 @@ mod gpu {
         assert_eq!(b_max, 0.0, "BASE must fail odd block_size=5");
         assert!(f_tok4.abs() > 0.1, "FIX must compute odd token 4");
 
-        // Extra 2: DFlash2 1x QK^T sliding attn (v34) vs V31 (even block_size=8, prefix=512, 8 slots)
         let (sl8, blk8, pref8) = (8usize, 8usize, 512usize);
         let d_qkv8 = alloc_copy(backend, &vec![bf16::from_f32(0.2).to_bits(); sl8 * blk8 * 2560]);
         let d_kr8 = alloc_copy(backend, &vec![bf16::from_f32(0.2).to_bits(); sl8 * ring_stride]);
@@ -1523,11 +1449,10 @@ mod gpu {
         );
         assert!(err_df1x < 2e-2, "Extra2 1x QK^T parity failed: {err_df1x}");
 
-        // Extra 4: EOS 248044 fallback in gpu_mtp_stochastic_verify_v13_sm120 (BASE emits -1 -> FIX emits 248044!)
         let d_draft = alloc_copy(backend, &[42i32; 4]);
         let d_tids = alloc_copy(backend, &vec![-1i32; 5 * 32]);
         let d_tprobs = alloc_zero(backend, 5 * 32 * 4);
-        let d_tlens = alloc_copy(backend, &[0i32; 5]); // all masked out!
+        let d_tlens = alloc_copy(backend, &[0i32; 5]);
         let d_acc_b = alloc_copy(backend, &[-99i32; 5]);
         let d_nacc_b = alloc_zero(backend, 4);
         let d_acc_f = alloc_copy(backend, &[-99i32; 5]);
@@ -1559,7 +1484,6 @@ mod gpu {
         assert_eq!(ab[0], -1, "BASE should emit invalid -1");
         assert_eq!(af[0], 248_044, "FIX must emit EOS 248044");
 
-        // Extra 5: DFlash2 FP8 m16n8k32 + fused gate+up+SwiGLU + NVFP4 multi-slot
         let (df_b, df_k, df_n) = (64usize, 2048usize, 2048usize);
         let d_dfw = alloc_copy(backend, &vec![encode_fp8_e4m3(0.25); 2 * df_n * df_k]);
         let d_dfws = alloc_copy(backend, &vec![0.5f32; 2 * df_n]);
@@ -1592,13 +1516,11 @@ mod gpu {
         });
         println!("  Extra5 DFlash2 FP8 m16n8k32 (64x2048x2048): gemm={us_df_gemm:.1} us, fused_gate_up_swiglu={us_df_glu:.1} us");
 
-        // Extra 5b (Opus P1-1 GPU proof): DFlash2 NVFP4 multi-slot strided gate+up (B=4, out_ld=2*inter)
-        // + dflash2_swiglu_bf16_v15_sm120 matches exact CPU SwiGLU across ALL 4 rows!
         let (nv_b, nv_k, nv_n) = (4usize, 64usize, 64usize);
         let nv_x_f: Vec<f32> = (0..nv_b * nv_k).map(|i| det_f32(i + 31, 0.5)).collect();
         let nv_x_bf: Vec<u16> = nv_x_f.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
-        let nv_wg = vec![0x12u8; nv_n * (nv_k / 2)]; // +0.5, +1.0 nibbles
-        let nv_wu = vec![0x23u8; nv_n * (nv_k / 2)]; // +1.0, +1.5 nibbles
+        let nv_wg = vec![0x12u8; nv_n * (nv_k / 2)];
+        let nv_wu = vec![0x23u8; nv_n * (nv_k / 2)];
         let nv_sc = vec![encode_fp8_e4m3(0.5); nv_n * (nv_k / 16)];
         let d_nv_x = alloc_copy(backend, &nv_x_bf);
         let d_nv_wg = alloc_copy(backend, &nv_wg);
@@ -1654,7 +1576,6 @@ mod gpu {
         println!("  Extra5b DFlash2 NVFP4 strided gate+up+SwiGLU (B=4, out_ld=2*inter): PASS rel_l2={err_nv_sw:.4e}");
         assert!(err_nv_sw < 2e-2, "Extra5b NVFP4 strided gate+up SwiGLU failed: {err_nv_sw}");
 
-        // Extra 6: GDN replay 32B full-sector (BASE 16B vs FIX 32B across 30 layers x 4 steps)
         let layers = 30usize;
         let state_elems = 32 * 128 * 128;
         let d_ssm_in = alloc_copy(backend, &vec![bf16::from_f32(0.1).to_bits(); layers * state_elems]);

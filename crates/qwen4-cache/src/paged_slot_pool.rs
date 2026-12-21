@@ -1,34 +1,14 @@
-//! 64-slot continuous-batching pool of paged KV pages and SSM state slots.
-//!
-//! Each active request ("slot") owns a page table of physical KV page ids plus one SSM state
-//! slot. Pages are handed out from a shared free list and growth is all-or-nothing, so a
-//! failed step never leaves a half-extended page table.
-//!
-//! Full pages of a pinned shared prefix (one system prompt served to many slots) are the one
-//! exception to "no aliasing": they are refcounted and mapped read-only into every slot that
-//! starts from that prefix. A page returns to the free list only when its refcount reaches 0.
-//! Private pages (the copied partial tail page and everything grown later) always have
-//! refcount 1 and are never mapped into another slot.
-
 use std::collections::HashMap;
 
 use qwen4_core::{FULL_HEAD_DIM, KvCacheDType, NUM_FULL_ATTENTION_LAYERS, NUM_KV_HEADS};
 use thiserror::Error;
 
-/// Hard cap on concurrently decoding requests.
 pub const MAX_CONCURRENT_SLOTS: usize = 64;
-/// SSM slot count sized for RTX 5090 (32 GiB VRAM) deployments.
 pub const RTX5090_DEFAULT_CONCURRENT_SLOTS: usize = 16;
-/// Active-slot count the autoscaler aims for: the top of the `SpecMode::Light` band.
 pub const DEFAULT_AUTOSCALE_TARGET: usize = 8;
-/// Tokens per KV page, matching `qwen4_core::DEFAULT_PAGE_SIZE` (16).
 pub const KV_PAGE_TOKENS: usize = 16;
-/// Layers holding KV per page: the 10 full-attention layers (MTP is never paged into the slot pool).
 pub const KV_PAGE_LAYERS: usize = NUM_FULL_ATTENTION_LAYERS;
 
-/// Bytes of one KV page (K + V, plus per-head F32 scales for FP8) across all `KV_PAGE_LAYERS` layers.
-/// - FP8: 10 * 16 * 2 * (2 * 256 + 2 * 4) = 166,400 bytes (matches GPU paged layout exactly).
-/// - BF16: 10 * 16 * 2 * (2 * 256 * 2) = 327,680 bytes (320 KiB).
 pub fn kv_page_bytes(dtype: KvCacheDType) -> usize {
     let per_vec_bytes = match dtype {
         KvCacheDType::FP8E4M3 => NUM_KV_HEADS * FULL_HEAD_DIM + NUM_KV_HEADS * 4,
@@ -65,21 +45,17 @@ pub enum SlotPoolError {
     PrefixNotPinned(u64),
 }
 
-/// A read-only prefix page list kept alive by one extra refcount per page while pinned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedPrefixPin {
     pub key: u64,
-    /// `tokens.div_ceil(KV_PAGE_TOKENS)` pages; the last one may be partially filled.
     pub pages: Vec<u32>,
     pub tokens: usize,
 }
 
-/// One-page copy the GPU caller must perform before the slot appends past `prefix_tokens`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryCopyPlan {
     pub src_page: u32,
     pub dst_page: u32,
-    /// Leading token rows of `src_page` to copy (`prefix_tokens % KV_PAGE_TOKENS`).
     pub copy_tokens: usize,
 }
 
@@ -95,15 +71,10 @@ pub enum SlotPriority {
     Background,
 }
 
-/// Speculative decoding mode chosen from batch occupancy: speculation spends spare compute,
-/// which shrinks as more slots share each forward pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecMode {
-    /// Grammar jump-forward + MTP + suffix drafting, up to 8 draft tokens.
     Full,
-    /// Grammar jump-forward + single-token MTP.
     Light,
-    /// Grammar jump-forward only (zero-cost), MTP off.
     GrammarOnly,
 }
 
@@ -157,7 +128,6 @@ pub struct PagedSlotPool {
     kv_dtype: KvCacheDType,
     kv_pages_total: usize,
     free_pages: Vec<u32>,
-    /// Owners per physical page: slot page tables plus prefix pins. 0 means free.
     page_refcounts: Vec<u32>,
     prefix_pins: HashMap<u64, SharedPrefixPin>,
     ssm_slots_total: usize,
@@ -179,7 +149,6 @@ impl PagedSlotPool {
         let to_ids = |n: usize| -> Result<Vec<u32>, SlotPoolError> {
             let n = u32::try_from(n)
                 .map_err(|_| SlotPoolError::InvalidConfig(format!("{n} ids overflow u32")))?;
-            // Reversed so `pop` hands out the lowest id first.
             Ok((0..n).rev().collect())
         };
         Ok(Self {
@@ -194,7 +163,6 @@ impl PagedSlotPool {
         })
     }
 
-    /// Activates a free slot holding `seq_len` tokens; allocates nothing on failure.
     pub fn admit(
         &mut self,
         priority: SlotPriority,
@@ -222,7 +190,6 @@ impl PagedSlotPool {
         Ok(idx)
     }
 
-    /// Extends a slot to `new_seq_len` tokens, adding pages all-or-nothing.
     pub fn grow(&mut self, slot: usize, new_seq_len: usize) -> Result<(), SlotPoolError> {
         let state = self
             .slots
@@ -247,7 +214,6 @@ impl PagedSlotPool {
         Ok(())
     }
 
-    /// Frees a slot's KV pages and SSM slot.
     pub fn release(&mut self, slot: usize) -> Result<(), SlotPoolError> {
         let state = self
             .slots
@@ -259,7 +225,6 @@ impl PagedSlotPool {
         Ok(())
     }
 
-    /// Pins `pages` (already owned by some slot) as the shared prefix `key`.
     pub fn pin_shared_prefix(
         &mut self,
         key: u64,
@@ -282,7 +247,6 @@ impl PagedSlotPool {
         Ok(())
     }
 
-    /// Drops the pin's refcount; pages no slot still maps go straight back to the free list.
     pub fn unpin_shared_prefix(&mut self, key: u64) -> Result<(), SlotPoolError> {
         let pin = self
             .prefix_pins
@@ -296,9 +260,6 @@ impl PagedSlotPool {
         self.prefix_pins.get(&key)
     }
 
-    /// Activates a slot whose first `prefix_tokens / KV_PAGE_TOKENS` pages alias `prefix_pages`
-    /// read-only. A partial tail gets one fresh private page plus a copy plan. Allocates
-    /// nothing on failure.
     pub fn acquire_with_shared_prefix(
         &mut self,
         priority: SlotPriority,
@@ -346,7 +307,6 @@ impl PagedSlotPool {
         self.page_refcounts.get(page as usize).copied().unwrap_or(0)
     }
 
-    /// Physical pages saved by sharing: slot page-table entries minus distinct pages they map.
     pub fn shared_pages_saved(&self) -> usize {
         let mut mapped = vec![false; self.kv_pages_total];
         let mut entries = 0;
@@ -395,7 +355,7 @@ impl PagedSlotPool {
             });
         }
         let mut pages = self.free_pages.split_off(available - count);
-        pages.reverse(); // the free list is a stack, so this yields ascending ids
+        pages.reverse();
         self.retain(&pages);
         Ok(pages)
     }
@@ -406,7 +366,6 @@ impl PagedSlotPool {
         }
     }
 
-    /// Drops one reference per page and frees every page whose refcount reaches 0.
     fn release_pages(&mut self, pages: &[u32]) {
         for &page in pages {
             let rc = &mut self.page_refcounts[page as usize];
@@ -445,7 +404,6 @@ mod tests {
         assert_eq!(DEFAULT_AUTOSCALE_TARGET, 8);
         assert_eq!(KV_PAGE_TOKENS, 16);
         assert_eq!(KV_PAGE_LAYERS, 10);
-        // 10 layers * 16 tokens * (K + V) * (2 KV heads * 256 head dim + 2 F32 scales).
         assert_eq!(kv_page_bytes(KvCacheDType::FP8E4M3), 166_400);
         assert_eq!(kv_page_bytes(KvCacheDType::BF16), 327_680);
     }
@@ -473,7 +431,7 @@ mod tests {
         let a = pool.admit(SlotPriority::Interactive, 33).unwrap();
         let s = pool.slot(a).unwrap();
         assert_eq!(s.seq_len, 33);
-        assert_eq!(s.page_table.len(), 3); // ceil(33 / 16)
+        assert_eq!(s.page_table.len(), 3);
         assert_eq!(s.priority, SlotPriority::Interactive);
 
         pool.grow(a, 48).unwrap();
@@ -496,7 +454,6 @@ mod tests {
         assert_eq!(t.kv_bytes_used, 5 * 166_400);
         assert_eq!(pool.spec_mode(), SpecMode::Full);
 
-        // Physical page ids never alias between slots.
         let pa = &pool.slot(a).unwrap().page_table;
         let pb = &pool.slot(b).unwrap().page_table;
         assert!(pb.iter().all(|p| !pa.contains(p)));
@@ -532,7 +489,6 @@ mod tests {
                 available: 2
             }
         );
-        // A failed admit leaks neither a slot nor an SSM slot.
         assert_eq!(pool.telemetry().active_slots, 1);
         assert_eq!(pool.telemetry().ssm_slots_used, 1);
     }
@@ -662,10 +618,9 @@ mod tests {
 
     const L1_KEY: u64 = 0x0b17_5afe;
     const L1_TOKENS: usize = 2_500;
-    const L1_FULL_PAGES: usize = L1_TOKENS / KV_PAGE_TOKENS; // 156
-    const L1_PAGES: usize = L1_FULL_PAGES + 1; // 157, last page holds 4 tokens
+    const L1_FULL_PAGES: usize = L1_TOKENS / KV_PAGE_TOKENS;
+    const L1_PAGES: usize = L1_FULL_PAGES + 1;
 
-    /// Creator slot prefilled with the L1 prompt, its pages pinned under `L1_KEY`.
     fn pool_with_pinned_l1(kv_pages: usize) -> (PagedSlotPool, usize, Vec<u32>) {
         let mut pool = PagedSlotPool::new(KvCacheDType::FP8E4M3, kv_pages, 64).unwrap();
         let creator = pool.admit(SlotPriority::Interactive, L1_TOKENS).unwrap();
@@ -686,7 +641,6 @@ mod tests {
             })
             .collect();
         assert_eq!(pool.active_slots(), 32);
-        // 156 shared full pages + one private tail page per slot (creator's own included).
         assert_eq!(pool.telemetry().kv_pages_used, L1_FULL_PAGES + 32);
         assert_eq!(
             pool.shared_pages_saved(),
@@ -709,7 +663,6 @@ mod tests {
         tails.sort_unstable();
         tails.dedup();
         assert_eq!(tails.len(), 32, "partial tail pages are private per slot");
-        // creator + pin + 31 sharers.
         assert!(
             prefix[..L1_FULL_PAGES]
                 .iter()
@@ -744,7 +697,6 @@ mod tests {
         assert_eq!(pool.page_refcount(dst), 1);
         assert_eq!(pool.telemetry().kv_pages_used, used_before + 1);
 
-        // A page-aligned prefix needs no copy and allocates zero pages.
         let aligned = L1_FULL_PAGES * KV_PAGE_TOKENS;
         pool.pin_shared_prefix(L1_KEY + 1, &prefix[..L1_FULL_PAGES], aligned)
             .unwrap();
@@ -776,7 +728,6 @@ mod tests {
         }
         assert_eq!(pool.active_slots(), 1);
         assert!(prefix.iter().all(|&p| pool.page_refcount(p) >= 1));
-        // Pinned 157 pages + the last slot's private tail.
         assert_eq!(pool.telemetry().kv_pages_used, L1_PAGES + 1);
         assert_eq!(pool.shared_pages_saved(), 0);
 
@@ -830,7 +781,7 @@ mod tests {
         pool.grow(b, L1_TOKENS + 40).unwrap();
         let pa = pool.slot(a).unwrap().page_table[L1_FULL_PAGES..].to_vec();
         let pb = pool.slot(b).unwrap().page_table[L1_FULL_PAGES..].to_vec();
-        assert_eq!(pa.len(), 3); // tail copy + 2 grown pages
+        assert_eq!(pa.len(), 3);
         assert!(pa.iter().chain(&pb).all(|&p| pool.page_refcount(p) == 1));
         assert!(pa.iter().all(|p| !pb.contains(p) && !prefix.contains(p)));
 
@@ -853,12 +804,12 @@ mod tests {
             })
         );
         let mut bad = prefix.clone();
-        bad[3] = 999; // never allocated
+        bad[3] = 999;
         assert_eq!(
             pool.acquire_with_shared_prefix(SlotPriority::Interactive, &bad, L1_TOKENS),
             Err(SlotPoolError::InvalidPage(999))
         );
-        bad[3] = 5_000; // out of range
+        bad[3] = 5_000;
         assert_eq!(
             pool.pin_shared_prefix(7, &bad, L1_TOKENS),
             Err(SlotPoolError::InvalidPage(5_000))

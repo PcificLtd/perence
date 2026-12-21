@@ -9,9 +9,6 @@ use super::prefix_and_caches::*;
 #[cfg(feature = "cuda")]
 use super::spec_and_grammar::*;
 
-
-/// L2 persisting-window size actually pinned: the requested size on success, `0.0` on failure
-/// (so `/debug/profile` never claims a pin the driver refused).
 pub fn l2_pin_mb_after_attempt<E>(attempt: &Result<(), E>, bytes: usize) -> f64 {
     if attempt.is_ok() {
         bytes as f64 / (1024.0 * 1024.0)
@@ -20,14 +17,6 @@ pub fn l2_pin_mb_after_attempt<E>(attempt: &Result<(), E>, bytes: usize) -> f64 
     }
 }
 
-/// Dynamic L2 persisting window selection (Item B):
-/// - `C <= 1` (single-stream): on discrete Blackwell GPUs (`pin_ssm_in_l2 == true`, 96-128 MiB L2),
-///   pin `ssm_pool_dual` with `miss_prop = Normal`. On GB10 (24 MiB total L2, `pin_ssm_in_l2 == false`),
-///   stay `Unpin` so all 24 MiB serve prefill GEMMs and decode weights (never unused `hc_streams`,
-///   never `EvictFirst`).
-/// - `C >= 4` with active shared prefix KV pages: pin up to 16 MiB of shared prefix KV with
-///   `miss_prop = Normal`.
-/// - `2 <= C < 4` (or no shared prefix KV): `Unpin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DynamicL2PinPlan {
     PinSsm { bytes: usize },
@@ -52,8 +41,6 @@ pub fn plan_dynamic_l2_pin(
             && !has_shared_prefix_kv)
     {
         if profile.pin_ssm_in_l2 {
-            // Discrete Blackwell (RTX 5090 96 MiB L2 / 60 MiB persisting, RTX PRO 6000 128 MiB L2):
-            // full 30-60 MiB SSM fits with >= 36 MiB L2 remaining for GEMMs/weights.
             let bytes = ssm_pool_bytes.min(profile.max_persisting_l2_bytes);
             if bytes > 0 {
                 DynamicL2PinPlan::PinSsm { bytes }
@@ -61,14 +48,9 @@ pub fn plan_dynamic_l2_pin(
                 DynamicL2PinPlan::Unpin
             }
         } else {
-            // GB10 (24 MiB total L2): locking 18 MiB (75% of L2) to a 30 MiB SSM pool starves
-            // prefill GEMMs and C=1 decode. Keep full 24 MiB L2 unpinned at C<=1 (never pin
-            // unused hc_streams, never use EvictFirst).
             DynamicL2PinPlan::Unpin
         }
     } else if active_slots >= 4 && has_shared_prefix_kv && shared_prefix_kv_bytes > 0 {
-        // GB10 C>=4: cap at 16 MiB. Discrete wide-L2 Blackwell (>= 64 MiB L2): pin contiguous
-        // shared prefix KV up to the hardware persisting ceiling (e.g., 48-60 MiB on RTX 5090).
         let cap = if !profile.unified_memory && profile.l2_cache_bytes >= 64 * 1024 * 1024 {
             profile.max_persisting_l2_bytes
         } else {
@@ -85,10 +67,6 @@ pub fn plan_dynamic_l2_pin(
     }
 }
 
-/// Concurrent L2 persistence planner that guards against Layer-0-only `PinSharedPrefixKv`
-/// starvation: `kv_layers[0..10]` are 20 separate allocations, so pinning 16-60 MiB at
-/// `kv_layers[0].k_pages` locks L2 to Layer 0 K alone and starves Layers 1..39. Disable
-/// `PinSharedPrefixKv` until all 10 full-attention layers share one contiguous KV arena.
 pub fn plan_concurrent_l2_pin_safe(
     profile: &HardwareProfile,
     active_slots: usize,
@@ -110,12 +88,67 @@ pub fn plan_concurrent_l2_pin_safe(
     }
 }
 
-/// Single-stream L2 persistence planner conditioned on forward batch size `batch_b`:
-/// - Prefill (`batch_b >= 64`): unpins SSM (`0 MiB`) so 40K prefill gets the FULL `96 MiB` L2
-///   (fitting the `40.5 MiB` GDN workspace + `32 MiB` MoE `block_out` inside L2).
-/// - Decode / verify (`batch_b < 64`): pins ONLY Bank 0 (`bank0_ssm_bytes`, `30 MiB` on RTX 5090)
-///   when `profile.pin_ssm_in_l2` is enabled, freeing `66 MiB` of L2 for the `36 MiB` shortlist
-///   weights, `10 MiB` DFlash2 ring KV, and active KV tail.
+pub fn common_prefix_page_count(tables: &[&[u32]]) -> usize {
+    let Some(first) = tables.first() else {
+        return 0;
+    };
+    let mut len = first.len();
+    for table in &tables[1..] {
+        len = len.min(table.len());
+        let mut matched = 0;
+        while matched < len && table[matched] == first[matched] {
+            matched += 1;
+        }
+        len = matched;
+        if len == 0 {
+            return 0;
+        }
+    }
+    len
+}
+
+pub fn plan_concurrent_l2_pin_for_arena(
+    profile: &HardwareProfile,
+    active_slots: usize,
+    ssm_pool_bytes: usize,
+    shared_prefix_pages: usize,
+    shared_prefix_plane_bytes: usize,
+    kv_arena_contiguous: bool,
+    plane_stride_bytes: usize,
+) -> DynamicL2PinPlan {
+    let has_prefix = shared_prefix_pages > 0 && shared_prefix_plane_bytes > 0;
+    if active_slots < 4
+        || !has_prefix
+        || profile.unified_memory
+        || profile.l2_cache_bytes < 64 * 1024 * 1024
+        || profile.max_persisting_l2_bytes == 0
+    {
+        return plan_concurrent_l2_pin_safe(
+            profile,
+            active_slots,
+            ssm_pool_bytes,
+            has_prefix,
+            shared_prefix_plane_bytes,
+        );
+    }
+    let cap = profile.max_persisting_l2_bytes;
+    if kv_arena_contiguous && plane_stride_bytes > 0 {
+        let num_planes = qwen4_core::NUM_FULL_ATTENTION_LAYERS * 2;
+        let full_span = (num_planes - 1)
+            .saturating_mul(plane_stride_bytes)
+            .saturating_add(shared_prefix_plane_bytes);
+        if full_span <= cap {
+            return DynamicL2PinPlan::PinSharedPrefixKv { bytes: full_span };
+        }
+    }
+    let bounded = shared_prefix_plane_bytes.min(cap / 3);
+    if bounded > 0 {
+        DynamicL2PinPlan::PinSharedPrefixKv { bytes: bounded }
+    } else {
+        DynamicL2PinPlan::Unpin
+    }
+}
+
 pub fn plan_single_stream_l2_pin_for_batch(
     profile: &HardwareProfile,
     batch_b: usize,
@@ -132,21 +165,14 @@ pub fn plan_single_stream_l2_pin_for_batch(
     }
 }
 
-/// Dynamic Green Context SM partition mode for simultaneous dual-stream prefill + decode
-/// on discrete wide-SM Blackwell GPUs (RTX 5090 `170` SMs & RTX PRO 6000 `188` SMs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DualStreamSmMode {
-    /// Solo workload (`170/0` or `188/0` SMs): full GPU assigned to whichever lane is active.
     FullGpu,
-    /// Light mixed (`1..=4` active decode slots): `40/130` (5090) or `56/132` (188-SM PRO 6000).
     LightMixed,
-    /// Heavy mixed (`>= 5` active decode slots or `>= 4K` prefill on PRO 6000): `72/98` (5090) or `80/108` (PRO 6000).
     HeavyMixed,
-    /// Mega prefill mixed (`>= 32K` long-context prefill on 188-SM PRO 6000): `96/92` SMs with `4096` chunk.
     MegaPrefillMixed,
 }
 
-/// Pure dispatch decision returned by [`plan_dual_stream_green_ctx_dispatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DualStreamDispatchPlan {
     pub mode: DualStreamSmMode,
@@ -158,21 +184,38 @@ pub struct DualStreamDispatchPlan {
     pub decode_l2_persist: bool,
 }
 
-/// Minimum prefill chunk size required to stay in the Tensor Core Compute+BW regime on RTX 5090.
 pub const DUAL_STREAM_COMPUTE_BW_MIN_TOKENS: usize = 512;
 
-/// Minimum remaining prefill tokens required to engage simultaneous Dual-Stream Green Context SM
-/// partitioning (`40/130` or `72/98` SMs) on RTX 5090. On 188-SM RTX PRO 6000, this lowers to
-/// `1024` tokens so `< 3K` tail chunks stay asynchronous instead of causing `70-86 ms` stalls.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn prefill_limit_for_decode_graph(
+    planned: usize,
+    remaining: usize,
+    active_decode: usize,
+    b_cliff: usize,
+    mut cached_buckets: impl Iterator<Item = usize>,
+) -> usize {
+    const COLD_CHUNK: usize = 384;
+    if active_decode > 1
+        && remaining >= 1024 + COLD_CHUNK
+        && let Some(bucket) = super::concurrent_decode_graph_bucket(
+            active_decode,
+            b_cliff,
+            qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS,
+        )
+        && !cached_buckets.any(|b| b == bucket)
+    {
+        return planned.min(COLD_CHUNK);
+    }
+    planned
+}
+
 pub const DUAL_STREAM_ACTIVATION_MIN_REMAINING: usize = 3072;
 
-/// Minimum remaining prefill tokens to engage Dual-Stream Green Context on 188-SM RTX PRO 6000.
-pub const PRO6000_DUAL_STREAM_ACTIVATION_MIN_REMAINING: usize = 1024;
+pub(crate) const RTX5090_LONG_DECODE_SMS: u32 = 80;
 
-/// Decides whether to run simultaneous dual-stream Green Context overlap with L2 cache isolation
-/// (`persisting L2` on decode vs `CU_ACCESS_PROPERTY_STREAMING` evict-first on prefill) and
-/// Compute+BW chunk sizing. On 48-SM GB10 UMA it returns `32/16` for short prompts and `40/8`
-/// for long prompts; decode is bandwidth-bound and 8 SMs already saturate LPDDR5X.
+pub const PRO6000_DUAL_STREAM_ACTIVATION_MIN_REMAINING: usize = 1024;
+pub const PRO6000_MIN_DECODE_SMS: u32 = 60;
+
 pub fn plan_dual_stream_green_ctx_dispatch(
     sm_count: usize,
     unified_memory: bool,
@@ -180,12 +223,27 @@ pub fn plan_dual_stream_green_ctx_dispatch(
     prefill_remaining: usize,
     max_chunk: usize,
 ) -> DualStreamDispatchPlan {
+    plan_green_ctx_chunk(
+        sm_count, unified_memory, active_decode, prefill_remaining, prefill_remaining, max_chunk,
+    )
+}
+
+pub(crate) fn plan_green_ctx_chunk(
+    sm_count: usize,
+    unified_memory: bool,
+    active_decode: usize,
+    prompt_len: usize,
+    prefill_remaining: usize,
+    max_chunk: usize,
+) -> DualStreamDispatchPlan {
+    let rtx5090 = sm_count == 170 && !unified_memory;
+    let long_5090 = rtx5090 && prompt_len > 4096;
     let total_sms = sm_count as u32;
     let is_pro6000 = !unified_memory && sm_count >= 180;
     let is_gb10 = unified_memory && sm_count == 48;
     let activation_min = if is_pro6000 {
         PRO6000_DUAL_STREAM_ACTIVATION_MIN_REMAINING
-    } else if is_gb10 {
+    } else if is_gb10 || (rtx5090 && prompt_len >= DUAL_STREAM_ACTIVATION_MIN_REMAINING) {
         1024
     } else {
         DUAL_STREAM_ACTIVATION_MIN_REMAINING
@@ -203,27 +261,20 @@ pub fn plan_dual_stream_green_ctx_dispatch(
     }
 
     let (mode, prefill_sms, min_dual, max_dual) = if is_gb10 {
-        // 48-SM GB10: 32/16 for one to four short streams and 4-8K prompts, 40/8 for long
-        // prompts where decode bandwidth is already saturated by 8 SMs.
         if prefill_remaining >= 8192 {
             (DualStreamSmMode::HeavyMixed, 40, 1024, 2048)
         } else {
-            // Decode runs on its own 16-SM partition, so a 2,048-token prefill chunk no longer
-            // stalls it. Halving the number of chunks cuts a 4K prompt to two dispatches.
             (DualStreamSmMode::LightMixed, 32, 512, 2048)
         }
     } else if is_pro6000 {
-        // Full 8-SM Green Context ladder (`16/172` .. `128/60`) on 188-SM RTX PRO 6000:
-        // live 4-point silicon sweep proved 60..64 decode SMs already saturate the measured
-        // 1,459 GB/s ECC GDDR7 bus, freeing up to 128 SMs for compute-bound prefill!
         let rung_prefill: (DualStreamSmMode, u32, usize, usize) = match active_decode {
             1..=4 => {
                 if prefill_remaining >= 32_768 {
-                    (DualStreamSmMode::MegaPrefillMixed, 168, 1024, 4096)
+                    (DualStreamSmMode::MegaPrefillMixed, 128, 1024, 4096)
                 } else if prefill_remaining >= 4096 {
-                    (DualStreamSmMode::HeavyMixed, 168, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 4096)
+                    (DualStreamSmMode::HeavyMixed, 112, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 4096)
                 } else if prefill_remaining >= 2048 {
-                    (DualStreamSmMode::LightMixed, 152, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 2800)
+                    (DualStreamSmMode::LightMixed, 96, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 2800)
                 } else {
                     let pf = if active_decode <= 2 { 96 } else { 80 };
                     (DualStreamSmMode::LightMixed, pf, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 1536)
@@ -258,10 +309,14 @@ pub fn plan_dual_stream_green_ctx_dispatch(
         };
         (
             rung_prefill.0,
-            rung_prefill.1.min(total_sms.saturating_sub(20)),
+            rung_prefill
+                .1
+                .min(total_sms.saturating_sub(PRO6000_MIN_DECODE_SMS)),
             rung_prefill.2,
             rung_prefill.3,
         )
+    } else if long_5090 && active_decode <= 4 {
+        (DualStreamSmMode::MegaPrefillMixed, total_sms - RTX5090_LONG_DECODE_SMS, 1024, 2048)
     } else if active_decode <= 4 {
         (
             DualStreamSmMode::LightMixed,
@@ -289,7 +344,21 @@ pub fn plan_dual_stream_green_ctx_dispatch(
         };
     }
     let decode_sms = total_sms.saturating_sub(prefill_sms);
-    let chunk = prefill_remaining.min(max_chunk).min(max_dual);
+    let cap = max_chunk.min(max_dual);
+    let chunk = if rtx5090 {
+        let handoff = if mode == DualStreamSmMode::MegaPrefillMixed { 64 } else { 256 };
+        let chunk = prefill_remaining.saturating_sub(handoff).min(cap);
+        let next = prefill_remaining - chunk;
+        if long_5090 && (handoff + 1..activation_min).contains(&next)
+            && prefill_remaining >= activation_min + DUAL_STREAM_COMPUTE_BW_MIN_TOKENS
+        {
+            prefill_remaining - activation_min
+        } else {
+            chunk
+        }
+    } else {
+        prefill_remaining.min(cap)
+    };
     DualStreamDispatchPlan {
         mode,
         use_dual_stream: true,
@@ -301,13 +370,26 @@ pub fn plan_dual_stream_green_ctx_dispatch(
     }
 }
 
-/// Estimates the VRAM footprint of the dedicated second decode activation scratch lane
-/// (`ScratchGpu(max_b)` + 32 MiB cuBLASLt workspace + ~16 MiB MoE expert-major scratch) so it is
-/// verified to fit comfortably inside the ~1.69 GiB freed by `ElasticVmmKvPool` on RTX 5090.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn mixed_slot_window(
+    slots: impl Iterator<Item = usize>,
+    stride: usize,
+    cap: usize,
+) -> (usize, usize) {
+    let mask = slots.fold(0u64, |mask, slot| mask | (1u64 << slot));
+    if mask == 0 || cap == 0 {
+        return (0, 0);
+    }
+    let adjacent = mask & (mask >> 1);
+    if adjacent != 0 {
+        (adjacent.trailing_zeros() as usize * stride, cap.min(2 * stride))
+    } else {
+        (mask.trailing_zeros() as usize * stride, cap.min(stride))
+    }
+}
+
 pub fn dual_stream_decode_scratch_budget_bytes(max_b: usize) -> usize {
     let b = max_b.max(32);
-    // Core activation + HC + QKV + MoE buffers per row (~185 KiB/row) + fixed 32 MiB cuBLASLt
-    // workspace + 16 MiB expert-major scratch + 18 MiB logits/GDN workspaces.
     let per_row_bytes = (3 * 8192 + 8192 + 4 * 4096 + 4096 + 8 * 512 + 8 * 1024) * 4;
     b.saturating_mul(per_row_bytes)
         .saturating_add(32 * 1024 * 1024)
@@ -315,14 +397,11 @@ pub fn dual_stream_decode_scratch_budget_bytes(max_b: usize) -> usize {
         .saturating_add(18 * 1024 * 1024)
 }
 
-/// Ground-truth live engine telemetry published by the GPU worker thread into lock-free atomics
-/// for zero-contention 5 Hz SHM streaming to `perence-probe` and PerenceUI.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveEngineShmSnapshot {
     pub decode_sms: u32,
     pub prefill_sms: u32,
     pub l2_pinned_bytes: u64,
-    /// `0` = Unpinned, `1` = SSM State Persisting, `2` = Shared Prefix KV Persisting.
     pub l2_owner_code: u32,
     pub active_batch: u32,
     pub prefill_tokens_in_flight: u32,
@@ -332,8 +411,6 @@ pub struct LiveEngineShmSnapshot {
     pub prefill_step_ms: f32,
     pub decode_tok_per_s: f32,
     pub prefill_tok_per_s: f32,
-    /// `0` = idle, `1` = solo decode, `2` = concurrent decode, `3` = dual-stream green ctx split,
-    /// `4` = solo prefill wide-L2.
     pub active_kernel_code: u32,
 }
 
@@ -354,7 +431,6 @@ pub(in crate::gpu_engine) struct LiveEngineShmAtomics {
     pub(in crate::gpu_engine) active_kernel_code: std::sync::atomic::AtomicU32,
 }
 
-/// Publishes a live engine telemetry snapshot using relaxed/release atomics (zero locks, zero allocs).
 pub fn publish_live_engine_shm_snapshot(snap: LiveEngineShmSnapshot) {
     use std::sync::atomic::Ordering;
     LIVE_ENGINE_SHM.decode_sms.store(snap.decode_sms, Ordering::Relaxed);
@@ -385,7 +461,6 @@ pub fn publish_live_engine_shm_snapshot(snap: LiveEngineShmSnapshot) {
     LIVE_ENGINE_SHM.populated.store(true, Ordering::Release);
 }
 
-/// Reads the latest ground-truth live engine telemetry snapshot if the engine has published one.
 pub fn read_live_engine_shm_snapshot() -> Option<LiveEngineShmSnapshot> {
     use std::sync::atomic::Ordering;
     if !LIVE_ENGINE_SHM.populated.load(Ordering::Acquire) {
@@ -414,11 +489,8 @@ pub fn read_live_engine_shm_snapshot() -> Option<LiveEngineShmSnapshot> {
     })
 }
 
-/// Minimum discrete VRAM (`80 GiB`) to auto-enable GPU-VRAM-resident PLE / Engram n-gram tables.
 pub const PLE_VRAM_MIN_TOTAL_VRAM_BYTES: usize = 80 * 1024 * 1024 * 1024;
-/// Minimum free VRAM headroom (`16 GiB`) kept beyond the ~20.5 GiB PLE table in `Auto` mode.
 pub const PLE_VRAM_MIN_FREE_HEADROOM_BYTES: usize = 16 * 1024 * 1024 * 1024;
-/// Minimum free VRAM headroom (`4 GiB`) required even under `QWEN4_PLE_VRAM=1` (`ForceOn`).
 pub const PLE_VRAM_FORCE_MIN_FREE_HEADROOM_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,9 +518,6 @@ impl PleVramMode {
     }
 }
 
-/// Returns `true` when the ~20.5 GiB FP8 PLE/Engram n-gram table should reside directly in GPU
-/// VRAM (eliminating CPU gather + PCIe copies and dropping host RAM from ~21 GiB to ~1-2 GiB).
-/// Never duplicates the table on unified-memory SoCs (GB10 already reads host page tables via ATS).
 pub fn should_use_vram_resident_ple(
     mode: PleVramMode,
     total_vram_bytes: usize,
@@ -472,12 +541,13 @@ pub fn should_use_vram_resident_ple(
     }
 }
 
-/// Physical contiguous 128 MiB L2 residency arena packing mode (`QWEN4_L2_ARENA_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum L2ArenaPackMode {
     SsmOnly,
     SsmPlusSharedExpert,
     SsmPlusHotRouted,
+    SharedExpertOnly,
+    Unpinned,
 }
 
 impl L2ArenaPackMode {
@@ -490,8 +560,16 @@ impl L2ArenaPackMode {
             "ssm-hot-routed" | "ssm_hot_routed" | "ssm-plus-hot-routed" => {
                 Some(Self::SsmPlusHotRouted)
             }
+            "shared" | "shared_full" | "shared-full" | "shared-experts" | "shared_experts" => {
+                Some(Self::SharedExpertOnly)
+            }
+            "unpinned" | "off" | "none" => Some(Self::Unpinned),
             _ => None,
         }
+    }
+
+    pub fn packs_shared_experts(self) -> bool {
+        matches!(self, Self::SsmPlusSharedExpert | Self::SharedExpertOnly)
     }
 
     pub fn from_env() -> Self {
@@ -502,7 +580,6 @@ impl L2ArenaPackMode {
     }
 }
 
-/// Byte layout of the single contiguous VRAM allocation backing `[Bank 0 SSM | L2 Payload | Bank 1 SSM]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContiguousL2ArenaLayout {
     pub mode: L2ArenaPackMode,
@@ -514,9 +591,6 @@ pub struct ContiguousL2ArenaLayout {
     pub total_arena_bytes: usize,
 }
 
-/// Plans the physical contiguous VRAM allocation for the persisting L2 residency arena, always
-/// enforcing `>= 32 MiB` unpinned L2 GEMM headroom on wide-L2 GPUs and clamping to live
-/// `max_persisting_l2_bytes`.
 pub fn plan_contiguous_l2_arena_layout(
     mode: L2ArenaPackMode,
     ssm_bank_bytes: usize,
@@ -546,10 +620,6 @@ pub fn plan_contiguous_l2_arena_layout(
             }
         }
         L2ArenaPackMode::SsmPlusSharedExpert => {
-            // Keep BOTH ping-pong SSM banks (`60 MiB`) permanently inside the persisting L2 window
-            // (`[Bank 0 SSM | Bank 1 SSM | Hot Payload]`) whenever `effective_cap >= 2 * bank0`,
-            // packing the remaining persisting budget (e.g., `20 MiB` on 80 MiB PRO 6000) with hot
-            // router / shared-gate / shared-expert weights.
             let two_banks = bank0_aligned.saturating_mul(2);
             if effective_cap >= two_banks {
                 let rem = effective_cap.saturating_sub(two_banks);
@@ -611,6 +681,40 @@ pub fn plan_contiguous_l2_arena_layout(
                 }
             }
         }
+        L2ArenaPackMode::SharedExpertOnly => {
+            let payload_bytes = (shared_expert_bytes.min(effective_cap)) & !255;
+            if payload_bytes == 0 {
+                ContiguousL2ArenaLayout {
+                    mode,
+                    bank0_offset: 0,
+                    payload_offset: 0,
+                    payload_bytes: 0,
+                    bank1_offset: bank0_aligned,
+                    total_pinned_bytes: 0,
+                    total_arena_bytes: bank0_aligned.saturating_mul(2),
+                }
+            } else {
+                let bank0_offset = align_up_256(payload_bytes);
+                ContiguousL2ArenaLayout {
+                    mode,
+                    bank0_offset,
+                    payload_offset: 0,
+                    payload_bytes,
+                    bank1_offset: bank0_offset + bank0_aligned,
+                    total_pinned_bytes: payload_bytes,
+                    total_arena_bytes: bank0_offset + bank0_aligned.saturating_mul(2),
+                }
+            }
+        }
+        L2ArenaPackMode::Unpinned => ContiguousL2ArenaLayout {
+            mode,
+            bank0_offset: 0,
+            payload_offset: 0,
+            payload_bytes: 0,
+            bank1_offset: bank0_aligned,
+            total_pinned_bytes: 0,
+            total_arena_bytes: bank0_aligned.saturating_mul(2),
+        },
     }
 }
 
@@ -629,7 +733,6 @@ pub struct SharedExpertPackPlan {
     pub used_bytes: usize,
 }
 
-/// Greedily packs 256-byte-aligned `(src_ptr, bytes)` slices into `[arena_base + payload_offset, +payload_bytes)`.
 pub fn plan_shared_expert_pack(
     arena_base: u64,
     payload_offset: usize,
@@ -659,7 +762,6 @@ pub fn plan_shared_expert_pack(
     }
 }
 
-/// One device-to-device copy op emitted by [`HotRoutedArenaManager`] on a sustained hot-set shift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotRoutedCopyOp {
     pub layer_idx: usize,
@@ -669,8 +771,6 @@ pub struct HotRoutedCopyOp {
     pub bytes: usize,
 }
 
-/// Rolling router-hit tracker with hysteresis managing the contiguous Hot Routed Expert L2 staging
-/// arena and per-layer `[256]` expert pointer redirection tables.
 #[derive(Debug, Clone)]
 pub struct HotRoutedArenaManager {
     pub(in crate::gpu_engine) num_layers: usize,
@@ -688,7 +788,6 @@ pub struct HotRoutedArenaManager {
     pub(in crate::gpu_engine) last_repack_step: Option<u64>,
 }
 
-/// Configuration for [`HotRoutedArenaManager`].
 #[derive(Debug, Clone, Copy)]
 pub struct HotRoutedArenaConfig {
     pub num_layers: usize,
@@ -811,10 +910,6 @@ impl HotRoutedArenaManager {
     }
 }
 
-/// Persisting L2 window change when a step starts: `Some(false)` resets the SSM window
-/// (a concurrent step while it is set: `ssm_pool_dual` is 60 MiB of the RTX 5090's 96 MiB L2
-/// that the concurrent path never reads, leaving it 36 MiB), `Some(true)` re-pins it (a
-/// single-stream step after a release, when boot pinned it), `None` leaves it as is.
 pub fn l2_persist_transition(active: bool, pinned_at_boot: bool, concurrent: bool) -> Option<bool> {
     match (concurrent, active) {
         (true, true) => Some(false),
@@ -828,26 +923,19 @@ mod cuda_part {
     use super::*;
     use super::super::LiveQwen4Engine;
     use super::super::config_and_types::cuda_reexports::*;
-    
-    
+
     use super::super::spec_and_grammar::cuda_reexports::*;
-    
+
     use super::super::boot_and_vmm::*;
-    
-    
-    
+
     use super::super::moe_and_layers::*;
     use std::collections::{HashMap, HashSet};
-    
-    
-    
-    
+
     use std::sync::Arc;
     use std::time::Instant;
 
     use anyhow::{Result, anyhow};
-    
-    
+
     use qwen4_kernels::backend::{
         CudaEvent,
         PinnedHostBuffer, PinnedMappedBuffer,
@@ -856,30 +944,15 @@ mod cuda_part {
         DeviceBuffer,
         L2PersistenceWindow,
     };
-    
-    
-    
+
     use tracing::warn;
 
     use crate::qwen4_sampler::TokenSampler;
-    
-    
-    
-    
-    
-
-
-    /// Runtime state for `L2ArenaPackMode::SsmPlusHotRouted` (per-layer `[256]` device pointer
-    /// tables + rolling hit tracker for hysteresis-gated `cuMemcpyDtoDAsync` arena repacks).
-    pub(in crate::gpu_engine) struct HotRoutedArenaRuntime {
-        pub(in crate::gpu_engine) manager: HotRoutedArenaManager,
-        pub(in crate::gpu_engine) layer_ptr_tables: Vec<DeviceBuffer>,
-        pub(in crate::gpu_engine) expert_stride_bytes: usize,
-    }
 
     pub(in crate::gpu_engine) struct InFlightDualPrefill {
         pub(in crate::gpu_engine) mode: super::DualStreamSmMode,
         pub(in crate::gpu_engine) target_prefill_sms: u32,
+        decode_l2_bytes: usize,
         pub(in crate::gpu_engine) prefill_sms: u32,
         pub(in crate::gpu_engine) decode_sms: u32,
         pub(in crate::gpu_engine) chunk_start: usize,
@@ -890,6 +963,7 @@ mod cuda_part {
     }
 
     pub(in crate::gpu_engine) struct GreenCtxDecodeGraphCache {
+        l2_window: (u64, usize),
         pub(in crate::gpu_engine) decode_graphs: HashMap<(usize, usize), ConcurrentDecodeGraph>,
         pub(in crate::gpu_engine) decode_graph_lru: std::collections::VecDeque<(usize, usize)>,
         pub(in crate::gpu_engine) graph_failures: GraphCaptureFailureTracker<(usize, usize)>,
@@ -899,6 +973,7 @@ mod cuda_part {
     impl GreenCtxDecodeGraphCache {
         pub(in crate::gpu_engine) fn new() -> Self {
             Self {
+                l2_window: (0, 0),
                 decode_graphs: HashMap::new(),
                 decode_graph_lru: std::collections::VecDeque::new(),
                 graph_failures: GraphCaptureFailureTracker::new(2),
@@ -914,7 +989,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) light_decode_graphs: GreenCtxDecodeGraphCache,
         pub(in crate::gpu_engine) heavy_decode_graphs: GreenCtxDecodeGraphCache,
         pub(in crate::gpu_engine) mega_decode_graphs: GreenCtxDecodeGraphCache,
-        /// Full 8-SM ladder (`16/172` .. `128/60`) pre-allocated once at boot on 188-SM PRO 6000.
         pub(in crate::gpu_engine) ladder: Vec<(
             u32,
             qwen4_kernels::backend::CudaGreenContextPair,
@@ -930,8 +1004,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) decode_engram_fp8_pinned: Option<PinnedHostBuffer>,
         pub(in crate::gpu_engine) prefill_done_event: CudaEvent,
         pub(in crate::gpu_engine) stream_fence_event: CudaEvent,
-        pub(in crate::gpu_engine) decode_l2_pinned_ptr: u64,
-        pub(in crate::gpu_engine) decode_l2_pinned_bytes: usize,
         pub(in crate::gpu_engine) in_flight: Option<InFlightDualPrefill>,
     }
 
@@ -998,42 +1070,23 @@ mod cuda_part {
 
     impl LiveQwen4Engine {
 
-        /// Recent turn summaries, oldest first, for `GET /debug/traces/recent` (ZDR turns are
-        /// never recorded).
         pub fn recent_traces_json(&self) -> serde_json::Value {
             self.trace_ring.recent_json()
         }
 
-        /// Lock-free ECU telemetry reader for `AppState` so `GET /debug/ecu` never touches `job_tx`.
         pub fn ecu_telemetry_reader(&self) -> crate::adaptive_ecu::EcuTelemetryReader {
             self.ecu_supervisor
                 .telemetry_reader(std::sync::Arc::clone(&self.ecu_telemetry))
         }
 
-        /// Publishes the active workload regime to the slow ECU power/clock supervisor (~2 ns).
         pub fn set_workload_regime(&self, regime: crate::adaptive_ecu::WorkloadRegime) {
             self.ecu_supervisor.set_workload_regime(regime);
         }
 
-        /// Active hardware-parametric power policy (`Full`, `Auto`, or `Eco`).
         pub fn power_policy(&self) -> crate::adaptive_ecu::PowerPolicy {
             self.ecu_supervisor.power_policy()
         }
 
-        /// Lock-free ECU scheduler transition, L2 window, V25 split, and pressure telemetry for
-        /// `GET /debug/ecu` (zero GPU sync).
-        pub fn ecu_telemetry_json(&self) -> serde_json::Value {
-            serde_json::to_value(self.ecu_telemetry.snapshot(&self.ecu_supervisor))
-                .unwrap_or_else(|_| serde_json::json!({}))
-        }
-
-        /// Latest NVML hardware sample (`None` without `libnvidia-ml.so.1`).
-        pub fn latest_hw_sample(&self) -> Option<crate::telemetry::HwSample> {
-            self.nvml.latest()
-        }
-
-        /// Returns `true` when an async Compute+BW prefill chunk is actively executing on a
-        /// Prefill Green Context stream (`40` or `72` SMs on RTX 5090).
         pub(in crate::gpu_engine) fn dual_stream_prefill_in_flight(&self) -> bool {
             self.dual_stream_green_ctx
                 .as_ref()
@@ -1041,6 +1094,10 @@ mod cuda_part {
         }
 
         pub(in crate::gpu_engine) fn current_l2_pin_shm(&self) -> (u64, u32) {
+            if let Some(in_flight) = self.dual_stream_green_ctx.as_ref().and_then(|rt| rt.in_flight.as_ref()) {
+                let bytes = in_flight.decode_l2_bytes as u64;
+                return (bytes, u32::from(bytes > 0));
+            }
             match self.active_l2_pin {
                 super::DynamicL2PinPlan::PinSsm { bytes } => (bytes as u64, 1),
                 super::DynamicL2PinPlan::PinSharedPrefixKv { bytes } => (bytes as u64, 2),
@@ -1125,9 +1182,6 @@ mod cuda_part {
             self.sync_live_shm_l2_and_publish();
         }
 
-        /// Enqueues a non-blocking Compute+BW prefill chunk onto the Prefill Green Context stream
-        /// (`40` SMs for `LightMixed` `C<=4` or `72` SMs for `HeavyMixed` `C>=5`) so active decode
-        /// slots can execute simultaneously on the Decode Green Context stream (`130` or `98` SMs).
         pub(in crate::gpu_engine) fn try_launch_dual_stream_bg_prefill_cuda(
             &mut self,
             slot: usize,
@@ -1142,10 +1196,11 @@ mod cuda_part {
             }
             let prompt_len = input.prompt_tokens.len();
             let remaining_est = prompt_len.saturating_sub(expected_cursor);
-            let plan = super::plan_dual_stream_green_ctx_dispatch(
+            let plan = super::plan_green_ctx_chunk(
                 self.hardware_profile.sm_count,
                 self.hardware_profile.unified_memory,
                 active_decode,
+                prompt_len,
                 remaining_est,
                 self.max_prefill_chunk,
             );
@@ -1156,13 +1211,11 @@ mod cuda_part {
                 || (is_pro6000
                     && remaining_est < super::PRO6000_DUAL_STREAM_ACTIVATION_MIN_REMAINING)
             {
-                // Keep tiny final tail / `< 512` BW-bound prompts on single-stream for zero-copy handoff.
                 return None;
             }
 
             let res: Result<Option<usize>> = (|| {
                 self.backend.make_current()?;
-                // Initialize cursor on chunk 0 using existing `chunk_limit == 0` path on primary stream.
                 if expected_cursor == 0 || self.bg_prefill.as_ref().is_none_or(|c| c.slot != slot) {
                     let _ = self.step_bg_prefill_chunk(
                         slot,
@@ -1178,33 +1231,45 @@ mod cuda_part {
                     .as_ref()
                     .ok_or_else(|| anyhow!("missing background prefill cursor after init"))?;
                 let remaining = cur_ref.prompt_len.saturating_sub(cur_ref.start);
-                let plan = super::plan_dual_stream_green_ctx_dispatch(
+                let plan = super::plan_green_ctx_chunk(
                     self.hardware_profile.sm_count,
                     self.hardware_profile.unified_memory,
                     active_decode,
+                    cur_ref.prompt_len,
                     remaining,
                     self.max_prefill_chunk,
                 );
                 if !plan.use_dual_stream {
                     return Ok(None);
                 }
-                // On 188-SM PRO 6000, cap non-final chunk so `< 3K` tails split off all but a
-                // tiny ~256-token final tail onto the Green Context compute stream instead of
-                // serializing into 70-86 ms primary-stream stalls!
                 let non_final_cap = if is_pro6000 && remaining > super::DUAL_STREAM_COMPUTE_BW_MIN_TOKENS + 256 {
                     cur_ref.prompt_len.saturating_sub(256)
                 } else {
                     cur_ref.prompt_len
                 };
-                let end = (cur_ref.start + plan.prefill_chunk_tokens)
+                let mut limit = plan.prefill_chunk_tokens;
+                if self.hardware_profile.sm_count >= qwen4_core::RTX5090_SM_COUNT
+                    && !self.hardware_profile.unified_memory
+                    && self.use_cuda_graphs && self.concurrent_graphs_env
+                    && let Some(rt) = self.dual_stream_green_ctx.as_mut()
+                {
+                    let cache = rt.graph_cache_mut_for_target(plan.prefill_sms, plan.mode);
+                    limit = super::prefill_limit_for_decode_graph(
+                        limit,
+                        remaining,
+                        active_decode,
+                        self.wave3c.w4a4_prefill_min_b.saturating_sub(1),
+                        cache.decode_graphs.keys().map(|&(bucket, _)| bucket),
+                    );
+                }
+                let end = (cur_ref.start + limit)
                     .min(non_final_cap)
                     .min(cur_ref.checkpoint_split.unwrap_or(usize::MAX))
                     .min(cur_ref.static_prefix_split.unwrap_or(usize::MAX));
                 let b = end.saturating_sub(cur_ref.start);
-                // Only run async when strictly non-final, >= 512 Compute+BW tokens, and not hitting
-                // a checkpoint/prefix save boundary.
                 if end >= cur_ref.prompt_len
-                    || b < super::DUAL_STREAM_COMPUTE_BW_MIN_TOKENS
+                    || (b < super::DUAL_STREAM_COMPUTE_BW_MIN_TOKENS
+                        && (limit == plan.prefill_chunk_tokens || b < limit))
                     || cur_ref.checkpoint_split == Some(end)
                     || cur_ref.static_prefix_split == Some(end)
                 {
@@ -1218,15 +1283,18 @@ mod cuda_part {
                 let chunk_mm_slots_owned: Option<Vec<i32>> =
                     has_mm_slots.then(|| cur_ref.mm_slots_all[cur_start..end].to_vec());
 
+                if self.hardware_profile.sm_count >= qwen4_core::RTX5090_SM_COUNT
+                    && !self.hardware_profile.unified_memory
+                    && !self.l2_persist_active
+                {
+                    self.restore_single_stream_l2_persist();
+                }
                 let (compute_stream, prefill_sms, decode_sms) = {
                     let rt = self
                         .dual_stream_green_ctx
                         .as_ref()
                         .ok_or_else(|| anyhow!("dual_stream_green_ctx missing"))?;
                     let pair = rt.pair_for_target(plan.prefill_sms, plan.mode);
-                    // GPU-side dependency: ensure any prior primary-stream init (reset/restore)
-                    // finishes before `compute_stream` starts, with ZERO host CPU stall!
-                    // SAFETY: Both streams belong to `self.backend`'s primary CUDA context.
                     unsafe {
                         rt.stream_fence_event
                             .record_on_raw(self.backend.primary_raw_stream())?;
@@ -1236,13 +1304,41 @@ mod cuda_part {
                     (pair.compute_stream_raw(), pair.compute_sms(), pair.decode_sms())
                 };
 
+                struct CublasStreamGuard {
+                    cublas_handle: *mut std::ffi::c_void,
+                    set_stream_fn: Option<
+                        unsafe extern "C" fn(
+                            *mut std::ffi::c_void,
+                            *mut std::ffi::c_void,
+                        ) -> std::ffi::c_int,
+                    >,
+                    restore_stream: *mut std::ffi::c_void,
+                }
+                impl Drop for CublasStreamGuard {
+                    fn drop(&mut self) {
+                        if let Some(set_stream_fn) = self.set_stream_fn {
+                            unsafe {
+                                let _ = set_stream_fn(self.cublas_handle, self.restore_stream);
+                            }
+                        }
+                    }
+                }
+
                 let t_launch = Instant::now();
                 let _stream_guard =
                     StreamOverrideGuard::new(Arc::clone(&self.backend), compute_stream);
+                let _cublas_guard = CublasStreamGuard {
+                    cublas_handle: self
+                        .cublas
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), CublasTensorCore::raw_handle),
+                    set_stream_fn: self.cublas.as_ref().map(|c| c.set_stream_fn),
+                    restore_stream: self.backend.primary_raw_stream(),
+                };
                 if let Some(ref cublas) = self.cublas {
                     cublas.set_stream(compute_stream)?;
                 }
-                let dispatch_res = self.dispatch_40_layers(&ForwardStep {
+                self.dispatch_40_layers(&ForwardStep {
                     tokens: &input.prompt_tokens[cur_start..end],
                     pos_t: &input.pos_t[cur_start..end],
                     pos_h: &input.pos_h[cur_start..end],
@@ -1254,22 +1350,16 @@ mod cuda_part {
                     start_pos: cur_start as i32,
                     lm_head_mode: LmHeadMode::Skip,
                     record_ckpts: false,
-                });
-                if let Err(err) = dispatch_res {
-                    if let Some(ref cublas) = self.cublas {
-                        let _ = cublas.set_stream(self.backend.primary_raw_stream());
-                    }
-                    return Err(err);
-                }
+                })?;
 
                 if let Some(rt) = self.dual_stream_green_ctx.as_mut() {
-                    // SAFETY: `compute_stream` is a live Green Context stream owned by `rt`.
                     unsafe {
                         rt.prefill_done_event.record_on_raw(compute_stream)?;
                     }
                     rt.in_flight = Some(InFlightDualPrefill {
                         mode: plan.mode,
                         target_prefill_sms: plan.prefill_sms,
+                        decode_l2_bytes: 0,
                         prefill_sms,
                         decode_sms,
                         chunk_start: cur_start,
@@ -1280,6 +1370,7 @@ mod cuda_part {
                     });
                     qwen4_kernels::global_kernel_coverage().set_dual_stream_active(true);
                 }
+                drop(_cublas_guard);
                 drop(_stream_guard);
                 self.sync_live_shm_l2_and_publish();
                 Ok(Some(b))
@@ -1292,9 +1383,6 @@ mod cuda_part {
             }
         }
 
-        /// Polls (`cuEventQuery`) or blocks (`force_wait`) on the in-flight Prefill Green Context
-        /// chunk. When complete, runs deferred `dflash2_ingest_forward`, advances `bg_prefill.start`,
-        /// records ground-truth prefill throughput in live SHM, and restores primary stream state.
         pub(in crate::gpu_engine) fn poll_dual_stream_bg_prefill_cuda(&mut self, force_wait: bool) -> Result<Option<usize>> {
             let ready = {
                 let Some(rt) = self.dual_stream_green_ctx.as_ref() else {
@@ -1321,11 +1409,8 @@ mod cuda_part {
                 .ok_or_else(|| anyhow!("dual-stream in_flight disappeared"))?;
             qwen4_kernels::global_kernel_coverage().set_dual_stream_active(false);
 
-            // Restore cuBLAS primary stream and optionally ingest DFlash2 ring on primary stream
-            // after GPU-side event dependency (`cuStreamWaitEvent`).
             let primary_stream = self.backend.primary_raw_stream();
             if let Some(rt) = self.dual_stream_green_ctx.as_ref() {
-                // SAFETY: `primary_stream` is `self.backend`'s retained primary stream.
                 unsafe {
                     rt.prefill_done_event.wait_on_raw_stream(primary_stream)?;
                 }
@@ -1363,11 +1448,6 @@ mod cuda_part {
             Ok(Some(in_flight.chunk_end))
         }
 
-        /// Executes `decode_concurrent_step` on the dedicated Decode Green Context stream
-        /// (`130` or `98` SMs) using the isolated second decode scratch lane (`decode_scratch`,
-        /// `decode_cublas`, `decode_cublaslt_workspace`, `decode_expert_major_scratch`,
-        /// `decode_ctrl_mapped`, `decode_engram_fp8_pinned`) and `60.0 MiB` persisting L2 window,
-        /// running simultaneously while the Prefill Green Context executes on the other `40`/`72` SMs.
         pub(in crate::gpu_engine) fn decode_concurrent_step_on_green_ctx(
             &mut self,
             pool: &mut ConcurrentGpuPool,
@@ -1386,57 +1466,48 @@ mod cuda_part {
                     (f.mode, f.target_prefill_sms)
                 });
             let decode_stream = rt.pair_for_target(target_prefill_sms, mode).decode_stream_raw();
-            let slot_state_ptr = pool.slot_state.device_ptr();
-            let pin_bytes = pool
-                .slot_state
-                .bytes()
-                .min(self.hardware_profile.max_persisting_l2_bytes);
-            if pin_bytes > 0 && rt.decode_l2_pinned_ptr != slot_state_ptr {
-                // Set stream-only persisting L2 window ONCE per pool address on ALL decode Green
-                // Context streams (including all 8 ladder rungs) without calling `cuCtxSetLimit`.
-                let applied_light = self
-                    .backend
-                    .set_raw_stream_l2_persist_only(
-                        rt.light_mixed.decode_stream_raw(),
-                        slot_state_ptr,
-                        pin_bytes,
-                    )
-                    .unwrap_or(0);
-                let _ = self.backend.set_raw_stream_l2_persist_only(
-                    rt.heavy_mixed.decode_stream_raw(),
-                    slot_state_ptr,
-                    pin_bytes,
+            let cap = self.hardware_profile.max_persisting_l2_bytes;
+            let (base, bytes) = if self.hardware_profile.sm_count >= qwen4_core::RTX5090_SM_COUNT
+                && !self.hardware_profile.unified_memory
+            {
+                let state = &*pool;
+                let live_slots = |bank| rows.iter().map(|r| r.slot).filter(move |&slot| state.slot_ssm_bank(slot) == bank);
+                let primary = super::mixed_slot_window(live_slots(0), CONCURRENT_SLOT_STATE_BYTES, cap);
+                let alternate = super::mixed_slot_window(
+                    live_slots(1), CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES, cap,
                 );
-                if let Some(ref mega) = rt.mega_prefill_mixed {
-                    let _ = self.backend.set_raw_stream_l2_persist_only(
-                        mega.decode_stream_raw(),
-                        slot_state_ptr,
-                        pin_bytes,
-                    );
+                if alternate.1 > primary.1 && let Some(spec) = pool.spec.as_ref() {
+                    (spec.slot_state_alt.device_ptr() + alternate.0 as u64, alternate.1)
+                } else {
+                    (pool.slot_state.device_ptr() + primary.0 as u64, primary.1)
                 }
-                for (_, pair, _) in &rt.ladder {
-                    let _ = self.backend.set_raw_stream_l2_persist_only(
-                        pair.decode_stream_raw(),
-                        slot_state_ptr,
-                        pin_bytes,
-                    );
+            } else {
+                (pool.slot_state.device_ptr(), pool.slot_state.bytes().min(cap))
+            };
+            let cache = rt.graph_cache_mut_for_target(target_prefill_sms, mode);
+            if bytes > 0 && cache.l2_window != (base, bytes) {
+                match self.backend.set_raw_stream_l2_persist_only(decode_stream, base, bytes) {
+                    Ok(applied) => cache.l2_window = (base, applied),
+                    Err(err) => warn!(error = %err, "failed to set mixed decode L2 window"),
                 }
-                rt.decode_l2_pinned_ptr = slot_state_ptr;
-                rt.decode_l2_pinned_bytes = applied_light;
             }
-            // Save primary-stream L2 pin tracking so Green Context decode's isolated L2 window
-            // never inflates primary-stream release counts after dual-stream exits.
             let saved_l2_active = self.l2_persist_active;
             let saved_l2_pin = self.active_l2_pin;
-            if rt.decode_l2_pinned_bytes > 0 {
-                self.l2_persist_active = true;
-                self.active_l2_pin = super::DynamicL2PinPlan::PinSsm {
-                    bytes: rt.decode_l2_pinned_bytes,
-                };
+            let applied = if self.hardware_profile.sm_count == 170 && !saved_l2_active {
+                0
+            } else {
+                cache.l2_window.1
+            };
+            if let Some(in_flight) = &mut rt.in_flight {
+                in_flight.decode_l2_bytes = applied;
             }
+            self.l2_persist_active = applied > 0;
+            self.active_l2_pin = if applied > 0 {
+                super::DynamicL2PinPlan::PinSsm { bytes: applied }
+            } else {
+                super::DynamicL2PinPlan::Unpin
+            };
 
-            // Swap every mutable scratch / cuBLAS / H2D staging resource AND per-tier Green Context
-            // decode CUDA Graph cache onto the isolated decode lane.
             std::mem::swap(&mut self.scratch, &mut rt.decode_scratch);
             std::mem::swap(&mut self.cublas, &mut rt.decode_cublas);
             if let (Some(lt), Some(alt_ws)) = (
@@ -1473,7 +1544,6 @@ mod cuda_part {
                 self.decode_concurrent_step(pool, rows, samplers, slot_grammars, true)
             })();
 
-            // Unconditionally restore every swapped field before returning.
             self.l2_persist_active = saved_l2_active;
             self.active_l2_pin = saved_l2_pin;
             {
@@ -1506,39 +1576,14 @@ mod cuda_part {
             res
         }
 
-        /// Evaluates rolling router hits for `SsmPlusHotRouted` and executes `cuMemcpyDtoDAsync`
-        /// into the contiguous L2 staging arena only on a sustained domain shift.
-        pub fn maybe_repack_hot_routed_arena(&mut self, layer_hits: &[&[u16]]) -> Result<usize> {
-            let Some(ref mut rt) = self.hot_routed_arena else {
-                return Ok(0);
-            };
-            let Some(ops) = rt.manager.record_step(layer_hits) else {
-                return Ok(0);
-            };
-            let stream = self.backend.raw_stream();
-            for op in &ops {
-                if let Some(layer) = self.layers.get(op.layer_idx) {
-                    let src_ptr =
-                        layer.moe.gate_u8.ptr + (op.expert_id as usize * rt.expert_stride_bytes) as u64;
-                    self.mem_ops
-                        .memcpy_dtod_async(op.dst_ptr, src_ptr, op.bytes, stream)?;
-                    if let Some(tbl) = rt.layer_ptr_tables.get(op.layer_idx) {
-                        let dst_entry = tbl.device_ptr() + (op.expert_id as usize * 8) as u64;
-                        self.mem_ops
-                            .memcpy_htod_async(dst_entry, &op.dst_ptr.to_le_bytes(), stream)?;
-                    }
-                }
-            }
-            Ok(ops.len())
-        }
-
-        /// Applies the post-DFlash2-graph-capture boot L2 persisting policy (`PinSsm` with
-        /// `miss_prop = Normal` — 18 MiB SSM on GB10, full 60 MiB dual-bank SSM on discrete).
         pub(in crate::gpu_engine) fn apply_boot_l2_pin(&mut self) {
-            let pin_bytes = if self.l2_arena_layout.payload_bytes > 0 {
-                self.l2_arena_layout.total_pinned_bytes
-            } else {
-                self.ssm_bank_bytes * 2
+            let pin_bytes = match self.l2_arena_layout.mode {
+                L2ArenaPackMode::Unpinned => 0,
+                L2ArenaPackMode::SharedExpertOnly => self.l2_arena_layout.payload_bytes,
+                _ if self.l2_arena_layout.payload_bytes > 0 => {
+                    self.l2_arena_layout.total_pinned_bytes
+                }
+                _ => self.ssm_bank_bytes * 2,
             };
             let plan = super::plan_single_stream_l2_pin_for_batch(
                 &self.hardware_profile,
@@ -1570,33 +1615,52 @@ mod cuda_part {
             }
         }
 
-        /// Dynamically switches the persisting L2 window during concurrent batches:
-        /// - `C >= 4` with shared prefix KV pages: pins up to 16 MiB of shared prefix KV with
-        ///   `miss_prop = Normal` (2.91x faster KV reads on GB10).
-        /// - Otherwise: releases any single-stream L2 window so concurrent batches get the full L2.
         pub(in crate::gpu_engine) fn update_concurrent_l2_pin(
             &mut self,
             pool: &ConcurrentGpuPool,
             active_slots: usize,
-            shared_first_page: Option<u32>,
+            shared_prefix: Option<(u32, usize)>,
         ) {
             let page_stride =
                 qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS * qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
-            let (win_base, remaining_kv_bytes) = pool.kv_layers.first().map_or((0, 0), |l| {
-                let off = shared_first_page.map_or(0, |p| (p as usize).saturating_mul(page_stride));
-                let clamped_off = off.min(l.k_pages.bytes());
-                (
-                    l.k_pages.device_ptr() + clamped_off as u64,
-                    l.k_pages.bytes().saturating_sub(clamped_off),
-                )
+            let (win_base, shared_plane_bytes) = pool.kv_layers.first().map_or((0, 0), |l| {
+                let (first_page, page_count) = shared_prefix.unwrap_or((0, 0));
+                let off = (first_page as usize).saturating_mul(page_stride).min(l.k_pages.bytes());
+                let max_rem = l.k_pages.bytes().saturating_sub(off);
+                let prefix_bytes = page_count.saturating_mul(page_stride).min(max_rem);
+                (l.k_pages.device_ptr() + off as u64, prefix_bytes)
             });
-            let desired = super::plan_concurrent_l2_pin_safe(
-                &self.hardware_profile,
-                active_slots,
-                self.ssm_pool_dual.bytes(),
-                shared_first_page.is_some(),
-                remaining_kv_bytes,
-            );
+            let shared_prefix_pages = shared_prefix.map_or(0, |(_, n)| n);
+            let desired = match self.l2_arena_layout.mode {
+                L2ArenaPackMode::Unpinned => super::DynamicL2PinPlan::Unpin,
+                L2ArenaPackMode::SharedExpertOnly => {
+                    if self.l2_arena_layout.payload_bytes > 0 {
+                        super::DynamicL2PinPlan::PinSsm {
+                            bytes: self.l2_arena_layout.payload_bytes,
+                        }
+                    } else {
+                        super::DynamicL2PinPlan::Unpin
+                    }
+                }
+                _ if shared_prefix_pages > 0 && shared_plane_bytes > 0 => {
+                    super::plan_concurrent_l2_pin_for_arena(
+                        &self.hardware_profile,
+                        active_slots,
+                        self.ssm_pool_dual.bytes(),
+                        shared_prefix_pages,
+                        shared_plane_bytes,
+                        pool.kv_arena_contiguous,
+                        pool.kv_arena_plane_stride_bytes,
+                    )
+                }
+                _ => super::plan_concurrent_l2_pin_safe(
+                    &self.hardware_profile,
+                    active_slots,
+                    self.ssm_pool_dual.bytes(),
+                    false,
+                    0,
+                ),
+            };
             if desired == self.active_l2_pin {
                 return;
             }
@@ -1635,9 +1699,6 @@ mod cuda_part {
             }
         }
 
-        /// Drops the persisting L2 window on a single-stream -> concurrent transition.
-        /// Only clears `l2_persist_active` when `reset_stream_l2_persist_window` succeeds so a
-        /// failed reset never leaves the hardware pinned while software believes it is unpinned.
         pub(in crate::gpu_engine) fn release_single_stream_l2_persist(&mut self) {
             let any_pinned = self.ssm_l2_pinned_at_boot || self.l2_persist_active;
             if l2_persist_transition(self.l2_persist_active, any_pinned, true) == Some(false) {
@@ -1655,15 +1716,14 @@ mod cuda_part {
             }
         }
 
-        /// Restores the single-stream L2 policy when work returns from concurrent batching:
-        /// - On GB10 (`DynamicL2PinPlan::Unpin`), immediately releases any lingering `C >= 4`
-        ///   shared-prefix KV window so full 24 MiB L2 serves `C = 1` prefill and decode.
-        /// - On discrete Blackwell GPUs (`PinSsm`), re-pins `ssm_pool_dual` with `miss_prop = Normal`.
         pub(in crate::gpu_engine) fn restore_single_stream_l2_persist(&mut self) {
-            let pin_bytes = if self.l2_arena_layout.payload_bytes > 0 {
-                self.l2_arena_layout.total_pinned_bytes
-            } else {
-                self.ssm_bank_bytes * 2
+            let pin_bytes = match self.l2_arena_layout.mode {
+                L2ArenaPackMode::Unpinned => 0,
+                L2ArenaPackMode::SharedExpertOnly => self.l2_arena_layout.payload_bytes,
+                _ if self.l2_arena_layout.payload_bytes > 0 => {
+                    self.l2_arena_layout.total_pinned_bytes
+                }
+                _ => self.ssm_bank_bytes * 2,
             };
             let desired = super::plan_single_stream_l2_pin_for_batch(
                 &self.hardware_profile,

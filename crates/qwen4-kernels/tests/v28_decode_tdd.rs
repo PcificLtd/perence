@@ -1,28 +1,9 @@
-//! Wave 4A (Blackwell sm_120a / sm_121a) TDD for `kernels/qwen4_sm120_v28_decode.cuh`:
-//!   - source ABI checks (names, parameter counts, launch bounds, PDL hooks, reuse of the
-//!     `v9p_mma_m16n8k16_bf16` / `v9p_mma_m16n8k16_f16` PTX wrappers, no duplicate symbols against
-//!     the including translation unit, register-only local arrays, SMEM budgets, grid formulas),
-//!   - exact CPU models of the four kernels checked against independent references:
-//!       * the BF16-activation NVFP4 Tensor Core GEMM against an FP64 matmul on the unrounded FP32
-//!         activations, with SwiGLU spikes of +-120,000 (which overflow FP16) and M up to 2,048
-//!         (past the old M <= 1,024 cap of `nvfp4_gemm_per_tok_scale_prefill_v13_sm120`),
-//!       * the 16-row MoE tile plan for balanced, skewed and sparse routings (exact coverage of every
-//!         routed row, tile_len in 1..=16, no gaps, no overlaps, grid bound),
-//!       * gate_up + SwiGLU + down + the deterministic 8-slot reduce against an FP64 reference.
-//!
-//! The MoE models are dimension-generic so the FP64 reference stays fast in debug builds; the
-//! kernel's fixed Qwen4 sizes (hidden 2,048, intermediate 512) are pinned by the source checks.
-
 mod common;
 
 use std::collections::HashSet;
 
 use half::{bf16, f16};
 use qwen4_kernels::{decode_fp8_e4m3, decode_nvfp4_e2m1, encode_fp8_e4m3, encode_nvfp4_e2m1};
-
-// ============================================================================
-// Shared helpers
-// ============================================================================
 
 struct Lcg(u64);
 
@@ -39,7 +20,6 @@ impl Lcg {
         (self.0 >> 32) as u32
     }
 
-    /// Uniform in [-scale, scale).
     fn sym(&mut self, scale: f32) -> f32 {
         let u = (self.next_u32() >> 8) as f32 / (1u32 << 24) as f32;
         (u * 2.0 - 1.0) * scale
@@ -77,14 +57,11 @@ fn rel_l2(actual: &[f32], expected: &[f64]) -> f64 {
     (num / den.max(1e-300)).sqrt()
 }
 
-/// Row-major NVFP4 matrix `[rows, cols]` in the engine layout: packed `[rows, cols / 2]`
-/// (element 2j in bits 3..0, element 2j + 1 in bits 7..4) and UE4M3 scales `[rows, cols / 16]`.
 struct Nvfp4Mat {
     rows: usize,
     cols: usize,
     packed: Vec<u8>,
     scales: Vec<u8>,
-    /// e2m1 * ue4m3 per element (no tensor scale), decoded from `packed` / `scales`.
     deq: Vec<f32>,
 }
 
@@ -137,10 +114,6 @@ impl Nvfp4Mat {
     }
 }
 
-// ============================================================================
-// Source ABI checks
-// ============================================================================
-
 fn all_sm120_source() -> String {
     common::load_all_sm120_sources()
 }
@@ -158,7 +131,6 @@ fn expected_v28_decode_kernels(src: &str) -> Vec<KernelSig> {
         .collect()
 }
 
-/// Removes `//` line comments and `/* */` block comments.
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -253,7 +225,6 @@ const EXPECTED_KERNELS: [(&str, usize, &str); 1] = [
 const BF16_MMA: &str = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
 const F16_MMA: &str = "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32";
 
-/// Body of the `__device__` function `name` in `src` (comments stripped).
 fn device_fn_body(src: &str, name: &str) -> String {
     let clean = strip_comments(src);
     let pos = clean
@@ -270,13 +241,11 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     let clean = strip_comments(&src);
     let kernels = expected_v28_decode_kernels(&src);
 
-    // --- Exact kernel set, argument counts and launch bounds.
     for (sig, &(name, params, lb)) in kernels.iter().zip(EXPECTED_KERNELS.iter()) {
         assert_eq!(sig.params, params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
     }
 
-    // --- PDL: wait first (after the shared declarations), trigger last, exactly once each.
     for sig in &kernels {
         let inner = sig.body[1..sig.body.len() - 1].trim();
         let first_code = inner
@@ -300,14 +269,11 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         );
     }
 
-    // --- Tensor Core paths: the BF16 / FP16 m16n8k16 PTX lives in the V9 wrappers.
     assert!(device_fn_body(&src, "v9p_mma_m16n8k16_bf16").contains(BF16_MMA));
     assert!(device_fn_body(&src, "v9p_mma_m16n8k16_f16").contains(F16_MMA));
 
     let gemm = &kernels[0];
     assert!(!gemm.body.contains("asm"), "no inline PTX of its own");
-    // 2 M-tiles x 2 N-tiles per BK = 16 step, BF16 operands only (no FP16 activation path,
-    // no per-token power-of-two rescale, no M cap).
     assert_eq!(gemm.body.matches("v9p_mma_m16n8k16_bf16(").count(), 2);
     assert!(!gemm.body.contains("v9p_mma_m16n8k16_f16("));
     assert!(!gemm.body.contains("__half"));
@@ -327,7 +293,6 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         "N tail rows clamp to a valid row"
     );
 
-    // --- No duplicate __global__ symbols across the translation unit.
     let mut seen_kernels = HashSet::new();
     for k in parse_kernels(&clean) {
         assert!(
@@ -354,8 +319,6 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     }
     assert!(gemm.body.contains("v9p_mma_m16n8k16_bf16("));
 
-    // --- Zero-stack rule: per-thread arrays are fixed-size register tiles indexed only by fully
-    // unrolled loops.
     let allowed = [
         "acc[2][2][4]",
         "xr[4]",
@@ -399,7 +362,6 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         );
     }
 
-    // --- Static SMEM budgets (<= 48 KiB per CTA, 4 CTAs per SM at __launch_bounds__(128, 4)).
     let gemm_smem = 2 * 32 * 72 * 2 + 2 * 64 * 48 + 2 * 64 * 4;
     let plan_smem = 8 * 4;
     let gate_up_smem = 2 * 16 * 72 * 2 + 2 * (2 * 64 * 48) + 2 * (2 * 64 * 4) + 2 * 16 * 4;
@@ -413,10 +375,8 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         assert!(4 * s <= 99 * 1024, "4 CTAs per SM");
     }
     for s in [
-        "Static SMEM: 15,872 B",
         "#define V28_X_LD 72",
         "#define V28_W_LD 48",
-        "Grid: ((N + 63) / 64, (M + 31) / 32, 1), Block: (128, 1, 1)",
     ] {
         assert!(src.contains(s), "missing `{s}`");
     }
@@ -430,7 +390,6 @@ fn banks_distinct(words: &[usize]) -> bool {
 #[test]
 fn v28_smem_padding_keeps_fragment_loads_bank_conflict_free() {
     let lanes = || (0..32usize).map(|l| (l >> 2, l & 3));
-    // A fragments: 32-bit loads [g (+8)][k_off + 2t (+8)], 16-bit stride 72 = 36 words.
     for k_off in [0usize, 16, 32, 48] {
         for extra in [0usize, 8] {
             let words: Vec<usize> = lanes()
@@ -439,30 +398,18 @@ fn v28_smem_padding_keeps_fragment_loads_bank_conflict_free() {
             assert!(banks_distinct(&words), "A k_off {k_off} +{extra}");
         }
     }
-    // Stride 64 halves (32 words) would put all 8 rows in the same bank group.
     let words: Vec<usize> = lanes().map(|(g, t)| g * 32 + t).collect();
     assert!(!banks_distinct(&words));
-    // B fragments: byte loads [8 nt + g][8 kb + t (+4)], 48-byte rows. The 4 quad lanes read
-    // the same word (broadcast); the 8 rows hit 8 distinct banks.
     for kb in 0..4usize {
         let rows: Vec<usize> = (0..8usize).map(|g| (g * 48 + 8 * kb) / 4).collect();
         assert!(banks_distinct(&rows), "B kb {kb}");
     }
 }
 
-// ============================================================================
-// V28-1: BF16-activation NVFP4 Tensor Core GEMM (shared_down_proj)
-// ============================================================================
-
 const GEMM_BM: usize = 32;
 const GEMM_BN: usize = 64;
 const GEMM_BK: usize = 64;
 
-/// Exact model of `nvfp4_gemm_bf16_tc_v28_sm120`. CTA (bx, by) covers rows 32 by .. +31 and
-/// columns 64 bx .. +63; warp w owns columns 16 w .. +15 (2 n8 tiles) over 2 m16 tiles (the
-/// second skipped when the CTA has <= 16 valid rows). X is rounded to BF16 on the SMEM store,
-/// the e2m1 * ue4m3 weight is exact in BF16, every m16n8k16 step adds a 16-product FP32 partial,
-/// and the FP32 accumulator is multiplied by `tensor_scale` once.
 fn gemm_bf16_tc_model(w: &Nvfp4Mat, ts: f32, x: &[f32], m: usize) -> Vec<f32> {
     let (n, k) = (w.rows, w.cols);
     assert_eq!(k % GEMM_BK, 0);
@@ -521,7 +468,6 @@ fn gemm_f64_reference(w: &Nvfp4Mat, ts: f32, x: &[f32], m: usize) -> Vec<f64> {
     y
 }
 
-/// SwiGLU-like activations with +-120,000 spikes in ~1 of 64 elements (and a full spike row).
 fn spiky_activations(m: usize, k: usize, seed: u64) -> Vec<f32> {
     let mut rng = Lcg::new(seed);
     let mut x: Vec<f32> = (0..m * k).map(|_| rng.sym(4.0)).collect();
@@ -540,11 +486,9 @@ fn spiky_activations(m: usize, k: usize, seed: u64) -> Vec<f32> {
 
 #[test]
 fn v28_shared_down_bf16_tc_handles_swiglu_spikes_above_65504_and_m2048() {
-    // FP16 cannot carry these activations at all; BF16 keeps them within 2^-9 relative.
     assert!(f16::from_f32(120_000.0).to_f32().is_infinite());
     assert!(f16::from_f32(-100_000.0).to_f32().is_infinite());
     assert!(((bf16_round(120_000.0) - 120_000.0) / 120_000.0).abs() < 1.0 / 256.0);
-    // e2m1 * ue4m3 products have <= 6 significant bits: exact in BF16 (8-bit significand).
     for nib in 0..16u8 {
         for sc in 0..0x7Eu8 {
             let p = decode_nvfp4_e2m1(nib) * decode_fp8_e4m3(sc);
@@ -555,8 +499,6 @@ fn v28_shared_down_bf16_tc_handles_swiglu_spikes_above_65504_and_m2048() {
     let k = 512;
     let ts = 0.03125f32 * 1.37;
     let w_full = Nvfp4Mat::random(2048, k, 0x005E_EDD0, 1.0);
-    // Large-M cases use the first 256 output rows (4 column blocks) to keep the FP64 reference
-    // fast; they exercise grid.y up to 64 CTA rows, past the old M <= 1024 cap.
     let w_narrow = Nvfp4Mat {
         rows: 256,
         cols: k,
@@ -581,20 +523,16 @@ fn v28_shared_down_bf16_tc_handles_swiglu_spikes_above_65504_and_m2048() {
         );
         let err = rel_l2(&model, &reference);
         assert!(err < 1e-2, "M = {m}: rel_l2 {err}");
-        // The BF16 path is far tighter than the 1e-2 budget (2^-9 rounding of X only).
         assert!(err < 4e-3, "M = {m}: rel_l2 {err}");
         let grid = (w.rows.div_ceil(GEMM_BN), m.div_ceil(GEMM_BM));
         assert_eq!(grid, (w.rows / 64, m.div_ceil(32)));
     }
-    // Launch geometry quoted in the header: M = 256 -> 256 CTAs, M = 2048 -> 2048 CTAs at N = 2048.
     assert_eq!(2048usize.div_ceil(64) * 256usize.div_ceil(32), 256);
     assert_eq!(2048usize.div_ceil(64) * 2048usize.div_ceil(32), 2048);
 }
 
 #[test]
 fn v28_shared_down_bf16_tc_masks_n_tails_and_small_m() {
-    // N = 80 (N % 64 != 0): the second column block has 16 real columns; the clamped rows must
-    // never be stored. K = 64 is a single k-tile.
     let w = Nvfp4Mat::random(80, 64, 77, 2.0);
     for m in [1usize, 16, 33] {
         let x = spiky_activations(m, 64, 78 + m as u64);
@@ -607,15 +545,10 @@ fn v28_shared_down_bf16_tc_masks_n_tails_and_small_m() {
     }
 }
 
-// ============================================================================
-// V28-2: 16-row MoE tile plan
-// ============================================================================
-
 const NUM_EXPERTS: usize = 256;
 const TOPK: usize = 8;
 const MOE_BM: usize = 16;
 
-/// Distinct top-8 experts per token. `hot` > 0 draws from experts 0..hot with probability 3/4.
 fn route(b: usize, seed: u64, pool: usize, hot: usize) -> Vec<i32> {
     let mut rng = Lcg::new(seed);
     let mut ids = Vec::with_capacity(b * TOPK);
@@ -639,7 +572,6 @@ fn route(b: usize, seed: u64, pool: usize, hot: usize) -> Vec<i32> {
 struct Grouping {
     counts: Vec<i32>,
     offsets: Vec<i32>,
-    /// tok * 8 + slot, grouped by expert, ascending within an expert.
     sorted_tok_slot: Vec<i32>,
 }
 
@@ -665,8 +597,6 @@ fn group_experts(topk_ids: &[i32]) -> Grouping {
     }
 }
 
-/// Upper bound on the plan's tile count: sum_e ceil(c_e / 16) <= (8B + 15 A + 15) / 16 with
-/// A = active experts <= min(256, 8B). The MoE GEMMs launch gridDim.y = max_tiles.
 fn max_tiles(b: usize) -> usize {
     (8 * b + 15 * NUM_EXPERTS.min(8 * b)).div_ceil(16)
 }
@@ -678,9 +608,6 @@ struct TilePlan {
     num_tiles: i32,
 }
 
-/// Exact model of `moe_plan_tiles_m16_v28_sm120`: thread e computes its 16-row tile count, a
-/// block-wide exclusive scan gives its first tile, and it writes its tiles in order. Entries past
-/// num_tiles stay untouched (-1 here).
 fn plan_tiles_m16(counts: &[i32], offsets: &[i32], capacity: usize) -> TilePlan {
     let mut plan = TilePlan {
         tile_expert: vec![-1; capacity],
@@ -721,8 +648,6 @@ fn v28_moe_plan_tiles_m16_covers_balanced_skewed_and_sparse_routing() {
             let nt = plan.num_tiles as usize;
             assert!(nt <= cap, "{label} B = {b}: {nt} tiles > grid bound {cap}");
 
-            // Every routed row [0, 8B) of sorted_tok_slot is covered exactly once, by a tile of
-            // the expert that owns it.
             let mut covered = vec![0u8; b * TOPK];
             let mut prev_end = 0i32;
             for t in 0..nt {
@@ -748,22 +673,18 @@ fn v28_moe_plan_tiles_m16_covers_balanced_skewed_and_sparse_routing() {
             assert_eq!(prev_end as usize, b * TOPK, "{label} B = {b}: total routes");
             assert!(covered.iter().all(|&c| c == 1), "{label} B = {b}: coverage");
             assert!(plan.tile_expert[nt..].iter().all(|&e| e == -1));
-            // Only the last tile of an expert may be partial.
             for t in 1..nt {
                 if plan.tile_expert[t] == plan.tile_expert[t - 1] {
                     assert_eq!(plan.tile_len[t - 1], MOE_BM as i32);
                 }
             }
 
-            // 16-row tiles never pad more MMA rows than V9's 32-row tiles.
             let pad16: i32 = (0..nt).map(|t| MOE_BM as i32 - plan.tile_len[t]).sum();
             let pad32: i32 = g.counts.iter().map(|&c| (c + 31) / 32 * 32 - c).sum();
             assert!(pad16 <= pad32, "{label} B = {b}");
         }
     }
 
-    // C = 32 verify (B = 256, mean 8 routes / expert): V9 computes 32 rows per active expert,
-    // the 16-row plan halves the padded MMA work for the balanced routing.
     let g = group_experts(&route(256, 10 + 256, NUM_EXPERTS, 0));
     let plan = plan_tiles_m16(&g.counts, &g.offsets, max_tiles(256));
     let rows16 = plan.num_tiles as usize * 16;
@@ -778,16 +699,12 @@ fn v28_moe_plan_tiles_m16_covers_balanced_skewed_and_sparse_routing() {
     );
 }
 
-// ============================================================================
-// V28-3/4: W4A16 routed MoE gate_up + SwiGLU, down, deterministic 8-slot reduce
-// ============================================================================
-
 const MOE_BN: usize = 64;
 
 struct Expert {
-    gate: Nvfp4Mat, // [inter, hidden]
-    up: Nvfp4Mat,   // [inter, hidden]
-    down: Nvfp4Mat, // [hidden, inter]
+    gate: Nvfp4Mat,
+    up: Nvfp4Mat,
+    down: Nvfp4Mat,
     gts: f32,
     uts: f32,
     dts: f32,
@@ -797,7 +714,7 @@ struct MoeCase {
     b: usize,
     hidden: usize,
     inter: usize,
-    x_f16: Vec<f32>, // [B, hidden], FP16-representable
+    x_f16: Vec<f32>,
     topk_w: Vec<f32>,
     experts: Vec<Option<Expert>>,
     group: Grouping,
@@ -846,7 +763,6 @@ fn moe_case(b: usize, hidden: usize, inter: usize, seed: u64) -> MoeCase {
     }
 }
 
-/// k16 FP32 partials (one m16n8k16 step each) accumulated in FP32.
 fn mma_dot(a: &[f32], w: &[f32]) -> f32 {
     a.chunks_exact(16)
         .zip(w.chunks_exact(16))
@@ -855,16 +771,12 @@ fn mma_dot(a: &[f32], w: &[f32]) -> f32 {
         })
 }
 
-/// Exact model of `moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120` over gridDim = (inter / 64,
-/// max_tiles): CTA (bx, t) handles rows tile_start[t] .. + tile_len[t] of sorted_tok_slot and
-/// columns 64 bx .. +63. FP16 X, e2m1 * ue4m3 weights (exact in FP16), FP32 MMA accumulation,
-/// FP32 SwiGLU, BF16 store. Returns mid_out [B * 8, inter] and the per-row write count.
 fn gate_up_model(c: &MoeCase, plan: &TilePlan, grid_y: usize) -> (Vec<f32>, Vec<u32>) {
     let mut mid = vec![0.0f32; c.b * TOPK * c.inter];
     let mut writes = vec![0u32; c.b * TOPK * c.inter];
     for t in 0..grid_y {
         if t >= plan.num_tiles as usize {
-            continue; // `if (t >= num_tiles[0]) return;`
+            continue;
         }
         let ex = c.experts[plan.tile_expert[t] as usize].as_ref().unwrap();
         for bx in 0..c.inter / MOE_BN {
@@ -884,9 +796,6 @@ fn gate_up_model(c: &MoeCase, plan: &TilePlan, grid_y: usize) -> (Vec<f32>, Vec<
     (mid, writes)
 }
 
-/// Exact model of `moe_nvfp4_down_w4a16_v28_sm120` over gridDim = (hidden / 64, max_tiles):
-/// BF16 mid, e2m1 * ue4m3 weights (exact in BF16), FP32 MMA accumulation, multiplied by
-/// topk_weights[ts] * down_ts[e], BF16 store to slot_out [B * 8, hidden].
 fn down_model(c: &MoeCase, plan: &TilePlan, grid_y: usize, mid: &[f32]) -> (Vec<f32>, Vec<u32>) {
     let mut slot_out = vec![0.0f32; c.b * TOPK * c.hidden];
     let mut writes = vec![0u32; c.b * TOPK * c.hidden];
@@ -907,7 +816,6 @@ fn down_model(c: &MoeCase, plan: &TilePlan, grid_y: usize, mid: &[f32]) -> (Vec<
     (slot_out, writes)
 }
 
-/// Exact model of `moe_reduce_8slots_shared_sm120`: shared term first, then slots 0..7 in order.
 fn reduce_model(c: &MoeCase, slot_out: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; c.b * c.hidden];
     for b in 0..c.b {
@@ -923,7 +831,6 @@ fn reduce_model(c: &MoeCase, slot_out: &[f32]) -> Vec<f32> {
     out
 }
 
-/// FP64 reference of the routed MoE + gated shared expert, with no intermediate rounding.
 fn moe_f64_reference(c: &MoeCase, topk_ids: &[i32]) -> Vec<f64> {
     let mut out = vec![0.0f64; c.b * c.hidden];
     for b in 0..c.b {
@@ -965,8 +872,6 @@ fn moe_f64_reference(c: &MoeCase, topk_ids: &[i32]) -> Vec<f64> {
 
 #[test]
 fn v28_w4a16_moe_gate_up_and_down_match_exact_fp32_reference() {
-    // Reduced (hidden, inter) = (256, 128) keeps 2 gate_up and 4 down column blocks per tile and
-    // multiple BK = 64 k-tiles; the real sizes are pinned by the source checks.
     let (hidden, inter) = (256usize, 128usize);
     for (b, seed) in [(64usize, 41u64), (120, 42), (256, 43)] {
         let c = moe_case(b, hidden, inter, seed);
@@ -992,7 +897,6 @@ fn v28_w4a16_moe_gate_up_and_down_match_exact_fp32_reference() {
         let err = rel_l2(&out, &reference);
         assert!(err < 1e-2, "B = {b}: rel_l2 {err}");
 
-        // The routed contribution alone (shared term removed) also stays within budget.
         let routed: Vec<f32> = out
             .iter()
             .enumerate()

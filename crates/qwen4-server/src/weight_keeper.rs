@@ -1,12 +1,3 @@
-//! Architecture F: VMM POSIX FD Weight-Keeper Daemon & Client (`SCM_RIGHTS` over Unix socket).
-//!
-//! Keeps the 22 GB `.q4bin` model weights resident in a 2 MiB VMM `DEVICE` allocation
-//! (`CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, 248.1 GB/s GPU read on GB10) across server
-//! restarts. When a new `qwen4_live_server` boots with `QWEN4_WEIGHT_KEEPER_SOCK` set, it
-//! receives the exported POSIX file descriptor over a local Unix domain socket in <1 ms and
-//! maps the weights directly into its GPU VA space via `cuMemImportFromShareableHandle` — cutting
-//! warm restart time by 12x+ (`3.12 s -> <0.25 s`) with zero NVMe I/O.
-
 use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -14,13 +5,10 @@ use std::os::unix::net::UnixStream;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-/// Default Unix domain socket path for the local VMM weight-keeper daemon.
 pub const DEFAULT_WEIGHT_KEEPER_SOCK: &str = "/tmp/perence-weight-keeper.sock";
 
-/// Environment variable naming the Unix domain socket of a running `qwen4_weight_keeper` daemon.
 pub const WEIGHT_KEEPER_SOCK_ENV: &str = "QWEN4_WEIGHT_KEEPER_SOCK";
 
-/// Wire manifest describing an exported VMM `.q4bin` weight buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightKeeperManifest {
     pub cache_path: String,
@@ -30,8 +18,6 @@ pub struct WeightKeeperManifest {
     pub tensor_count: usize,
 }
 
-/// Sends `payload` together with a single POSIX file descriptor `fd` over `stream` using
-/// `sendmsg(2)` + `SCM_RIGHTS`.
 pub fn send_fd_with_payload(stream: &UnixStream, fd: i32, payload: &[u8]) -> anyhow::Result<()> {
     if payload.is_empty() {
         bail!("SCM_RIGHTS send requires at least 1 payload byte");
@@ -41,18 +27,15 @@ pub fn send_fd_with_payload(stream: &UnixStream, fd: i32, payload: &[u8]) -> any
     }
     let len_prefix = (payload.len() as u32).to_le_bytes();
     let iov = [IoSlice::new(&len_prefix)];
-    // SAFETY: `CMSG_SPACE` computes the aligned control buffer size for one `c_int` FD.
     let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
     let mut cmsg_buf = vec![0u8; cmsg_space];
 
-    // SAFETY: Zeroed `msghdr` is valid before setting iov/control fields.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = iov.as_ptr() as *mut libc::iovec;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_buf.as_mut_ptr().cast();
     msg.msg_controllen = cmsg_space as _;
 
-    // SAFETY: `cmsg_buf` has exact `CMSG_SPACE(sizeof(c_int))` bytes and `msg` points to it.
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
         if cmsg.is_null() {
@@ -69,7 +52,6 @@ pub fn send_fd_with_payload(stream: &UnixStream, fd: i32, payload: &[u8]) -> any
         );
     }
 
-    // SAFETY: `stream.as_raw_fd()` is a valid connected Unix socket and `msg` references live memory.
     let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
     if sent < 0 {
         return Err(std::io::Error::last_os_error()).context("sendmsg(SCM_RIGHTS) failed");
@@ -86,23 +68,18 @@ pub fn send_fd_with_payload(stream: &UnixStream, fd: i32, payload: &[u8]) -> any
     Ok(())
 }
 
-/// Receives a single POSIX file descriptor and its accompanying payload sent by
-/// [`send_fd_with_payload`]. Caller owns the returned FD and must close it when finished.
 pub fn recv_fd_with_payload(stream: &UnixStream) -> anyhow::Result<(i32, Vec<u8>)> {
     let mut len_prefix = [0u8; 4];
     let mut iov = [IoSliceMut::new(&mut len_prefix)];
-    // SAFETY: `CMSG_SPACE` computes aligned control buffer size for one `c_int` FD.
     let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
     let mut cmsg_buf = vec![0u8; cmsg_space];
 
-    // SAFETY: Zeroed `msghdr` is valid before setting iov/control fields.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = iov.as_mut_ptr().cast();
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_buf.as_mut_ptr().cast();
     msg.msg_controllen = cmsg_space as _;
 
-    // SAFETY: `stream.as_raw_fd()` is a valid connected Unix socket and `msg` references live memory.
     let recvd = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
     if recvd < 0 {
         return Err(std::io::Error::last_os_error()).context("recvmsg(SCM_RIGHTS) failed");
@@ -115,7 +92,6 @@ pub fn recv_fd_with_payload(stream: &UnixStream) -> anyhow::Result<(i32, Vec<u8>
     }
 
     let mut received_fd: Option<i32> = None;
-    // SAFETY: Iterates control messages returned by the kernel in `cmsg_buf`.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
@@ -135,7 +111,6 @@ pub fn recv_fd_with_payload(stream: &UnixStream) -> anyhow::Result<(i32, Vec<u8>
     let fd = received_fd.ok_or_else(|| anyhow::anyhow!("missing SCM_RIGHTS file descriptor"))?;
     let payload_len = u32::from_le_bytes(len_prefix) as usize;
     if payload_len > 64 * 1024 * 1024 {
-        // SAFETY: Close leaked FD on malformed framing.
         unsafe {
             let _ = libc::close(fd);
         }
@@ -144,7 +119,6 @@ pub fn recv_fd_with_payload(stream: &UnixStream) -> anyhow::Result<(i32, Vec<u8>
     let mut payload = vec![0u8; payload_len];
     let mut sock = stream;
     if let Err(err) = sock.read_exact(&mut payload) {
-        // SAFETY: Close FD if payload read fails.
         unsafe {
             let _ = libc::close(fd);
         }
@@ -153,7 +127,6 @@ pub fn recv_fd_with_payload(stream: &UnixStream) -> anyhow::Result<(i32, Vec<u8>
     Ok((fd, payload))
 }
 
-/// Checks whether a weight-keeper manifest matches the `.q4bin` image header a server wants to boot.
 pub fn manifest_matches_header(
     manifest: &WeightKeeperManifest,
     expected_checksum: u64,
@@ -165,7 +138,6 @@ pub fn manifest_matches_header(
         && manifest.tensor_count == expected_tensor_count
 }
 
-/// Resolves the weight-keeper socket path from `QWEN4_WEIGHT_KEEPER_SOCK` when set and non-empty.
 pub fn weight_keeper_sock_from_env() -> Option<std::path::PathBuf> {
     std::env::var(WEIGHT_KEEPER_SOCK_ENV)
         .ok()
@@ -193,9 +165,6 @@ pub mod cuda_keeper {
         WeightKeeperManifest, manifest_matches_header, recv_fd_with_payload, send_fd_with_payload,
     };
 
-    /// Runs the persistent VMM POSIX FD weight-keeper daemon: loads `cache_path` (`.q4bin`) once
-    /// into a 2 MiB `VmmDeviceBuffer` (`posix_exportable = true`), exports its POSIX FD, and
-    /// hands it to every connecting `qwen4_live_server` over `sock_path` via `SCM_RIGHTS`.
     pub fn run_weight_keeper_daemon(cache_path: &Path, sock_path: &Path) -> anyhow::Result<()> {
         let t0 = Instant::now();
         let backend = CudaBackend::new(0).context("init CudaBackend in weight keeper")?;
@@ -220,6 +189,8 @@ pub mod cuda_keeper {
             .resolve_for_path(cache_path);
         let dev_ptr = vmm_buf.device_ptr();
         let dma_stream = backend.create_nonblocking_stream()?;
+        let mut slot_events: std::collections::HashMap<usize, qwen4_kernels::backend::CudaEvent> =
+            std::collections::HashMap::new();
         let stats = stream_flat_payload_pipelined(
             cache_path,
             &header,
@@ -230,18 +201,37 @@ pub mod cuda_keeper {
                     .map_err(|e| qwen4_weights::WeightsError::InvalidFlatImage(e.to_string()))
             },
             |off, slice| {
-                // SAFETY: `dev_ptr + off` is within `vmm_buf` and `slice` is pinned host memory.
+                let slot_key = slice.as_ptr() as usize;
+                let event = match slot_events.entry(slot_key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        let ev = entry.into_mut();
+                        ev.synchronize().map_err(|e| {
+                            qwen4_weights::WeightsError::InvalidFlatImage(e.to_string())
+                        })?;
+                        ev
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let ev = backend.create_event().map_err(|e| {
+                            qwen4_weights::WeightsError::InvalidFlatImage(e.to_string())
+                        })?;
+                        entry.insert(ev)
+                    }
+                };
                 unsafe {
                     backend
                         .copy_htod_async_on_stream(dev_ptr + off as u64, slice, dma_stream.raw())
                         .map_err(|e| qwen4_weights::WeightsError::InvalidFlatImage(e.to_string()))?;
+                    event
+                        .record_on_raw(dma_stream.raw())
+                        .map_err(|e| qwen4_weights::WeightsError::InvalidFlatImage(e.to_string()))?;
                 }
-                dma_stream
-                    .synchronize()
-                    .map_err(|e| qwen4_weights::WeightsError::InvalidFlatImage(e.to_string()))
+                Ok(())
             },
         )
         .context("stream .q4bin into VMM weight-keeper buffer")?;
+        dma_stream
+            .synchronize()
+            .context("finalize overlapped .q4bin HtoD DMA stream")?;
 
         let exported_fd = vmm_buf
             .export_posix_fd()
@@ -281,16 +271,12 @@ pub mod cuda_keeper {
                 }
             }
         }
-        // SAFETY: Close exported FD if accept loop ever terminates.
         unsafe {
             let _ = libc::close(exported_fd);
         }
         Ok(())
     }
 
-    /// Attempts to import the `.q4bin` GPU weights from a running `qwen4_weight_keeper` daemon in
-    /// <1 ms. Returns `Ok(None)` cleanly if the socket is unavailable or holds a different `.q4bin`
-    /// image so the caller seamlessly falls back to cold NVMe loading.
     pub fn try_import_from_weight_keeper(
         backend: &CudaBackend,
         sock_path: &Path,
@@ -307,7 +293,6 @@ pub mod cuda_keeper {
         let manifest: WeightKeeperManifest = match serde_json::from_slice(&payload) {
             Ok(m) => m,
             Err(err) => {
-                // SAFETY: Always close received FD on parse failure.
                 unsafe {
                     let _ = libc::close(fd);
                 }
@@ -320,7 +305,6 @@ pub mod cuda_keeper {
             expected_header.data_len as usize,
             expected_header.tensors.len(),
         ) {
-            // SAFETY: Close mismatched FD before falling back to NVMe load.
             unsafe {
                 let _ = libc::close(fd);
             }
@@ -335,7 +319,6 @@ pub mod cuda_keeper {
             manifest.logical_bytes,
             manifest.mapped_bytes,
         );
-        // SAFETY: CUDA retains its own reference to the underlying VMM allocation after import.
         unsafe {
             let _ = libc::close(fd);
         }
@@ -401,8 +384,6 @@ mod tests {
         assert_eq!(rx_manifest, manifest);
         assert!(rx_fd >= 0);
 
-        // Read through the transferred POSIX FD to prove kernel FD handoff worked.
-        // SAFETY: `rx_fd` is a valid owned file descriptor received via `SCM_RIGHTS`.
         let mut rx_file = unsafe {
             use std::os::fd::FromRawFd;
             std::fs::File::from_raw_fd(rx_fd)

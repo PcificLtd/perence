@@ -48,7 +48,6 @@ use super::qsa::*;
 use super::qsa::cuda_reexports::*;
 use super::moe_and_layers::*;
 
-
 pub(in crate::gpu_engine) struct RecurrentCheckpointBank {
     pub(in crate::gpu_engine) conv_ckpts: DeviceBuffer,
     pub(in crate::gpu_engine) replay_kv_pool: DeviceBuffer,
@@ -126,9 +125,6 @@ impl RecurrentCheckpointBank {
             + (lin_idx * REPLAY_BANK_SLOTS * REPLAY_GB_STEP_BYTES) as u64
     }
 
-    /// Saves only Layer-1 PLE `conv_state` (288 KiB async DtoD, ~0.16 us) prior to a V9
-    /// ping-pong verify step; GDN SSM stays untouched in `ssm_live` and conv states are
-    /// checkpointed in-kernel per token.
     pub(in crate::gpu_engine) fn save_ple_pre(
         &self,
         mem: &CudaMemOps,
@@ -146,13 +142,6 @@ impl RecurrentCheckpointBank {
         Ok(())
     }
 
-    /// V9 partial-accept ReplaySSM + conv checkpoint restore + PLE splice:
-    /// 1. Launches `gdn_replay_all30_sm120(ssm_live, ssm_alt, replay_kv_pool, replay_gb_pool, 7, adv)`
-    ///    to reconstruct the exact post-`(adv - 1)` state across all 30 linear layers in ~14 us!
-    /// 2. Restores `conv_ckpts` slot `accepted` (`2.8 MiB` async DtoD).
-    /// 3. Splices Layer-1 PLE `conv_state` asynchronously on-GPU.
-    ///
-    /// Caller flips `active_ssm_bank ^= 1` so `ssm_alt` becomes the new active bank!
     pub(in crate::gpu_engine) fn replay_and_restore_slot(
         &self,
         mem: &CudaMemOps,
@@ -174,7 +163,6 @@ impl RecurrentCheckpointBank {
         let mut p_gb = self.replay_gb_pool.device_ptr();
         let mut max_steps = REPLAY_BANK_SLOTS as i32;
         let mut adv_arg = adv as i32;
-        // SAFETY: Kernel arguments match `gdn_replay_all30_sm120` (6 args) in `qwen4_sm120.cu`.
         unsafe {
             let mut args: [*mut c_void; 6] = [
                 (&mut p_in as *mut u64).cast(),
@@ -209,8 +197,6 @@ impl RecurrentCheckpointBank {
             let mut p_live = ple_gpu.conv_state.device_ptr();
             let mut vb_arg = verify_b as i32;
             let mut adv_ple = adv as i32;
-            // SAFETY: Kernel arguments match `splice_ple_conv_state_after_reject_gpu` (5 args);
-            // kernel buffers all 9 taps in registers before storing, so `live == post` is safe.
             unsafe {
                 let mut args: [*mut c_void; 5] = [
                     (&mut p_pre as *mut u64).cast(),
@@ -233,9 +219,6 @@ impl RecurrentCheckpointBank {
         Ok(())
     }
 
-    /// Non-`sm_120a` fallback (e.g. GB10 `sm_121` or stock BF16): saves pre-verify states into
-    /// `ssm_alt_pool` + `conv_ckpts[0]` so rejection can restore + replay eagerly without
-    /// allocating 210 MiB `ssm_ckpts`.
     pub(in crate::gpu_engine) fn commit_tree_alt7_slot(
         &self,
         mem: &CudaMemOps,
@@ -268,7 +251,6 @@ impl RecurrentCheckpointBank {
         let mut p_gb = self.replay_gb_pool.device_ptr();
         let mut max_steps = REPLAY_BANK_SLOTS as i32;
         let mut adv_arg = 2i32;
-        // SAFETY: Arguments match `gdn_replay_all30_sm120` (6 args).
         unsafe {
             let mut args: [*mut c_void; 6] = [
                 (&mut p_in as *mut u64).cast(),
@@ -320,7 +302,6 @@ impl RecurrentCheckpointBank {
         self.save_ple_pre(mem, stream, ple)
     }
 
-    /// Restores pre-verify states on the non-`sm_120a` fallback path.
     pub(in crate::gpu_engine) fn restore_fallback_pre(
         &self,
         mem: &CudaMemOps,
@@ -592,8 +573,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         Ok(())
     };
 
-    // 1. Pack all 333 `model.visual.*` tensors FIRST (alongside `embed_tokens`) so ordered
-    //    pipelined streaming makes Vision + Layer 0 VRAM-ready first!
     let mut pos_embed_off: Option<(usize, usize)> = None;
     if opts.include_vision {
         let vit_specs = vit_tensor_specs();
@@ -631,14 +610,12 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         }
     }
 
-    // 2. Token embedding table.
     reserve_raw(
         &mut layout,
         &mut tasks,
         "model.language_model.embed_tokens.weight",
     )?;
 
-    // 3. Layers 0..39 in strict execution order (with Layer-1 PLE placed right at Layer 1).
     for l in 0..NUM_LAYERS {
         if l == 1 && opts.include_ple {
             let pfx = "model.language_model.layers.1.ple";
@@ -679,6 +656,21 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         )?;
 
         if (l + 1).is_multiple_of(FULL_ATTENTION_INTERVAL) {
+            let indexer = qsa_indexer_tensor_names(l);
+            if indexer.iter().all(|(name, _)| idx.contains(name)) {
+                for (i, (name, bytes)) in indexer.iter().enumerate() {
+                    let meta = idx.tensor_meta(name).context("missing indexer tensor")?;
+                    let shape: &[usize] = if i == 0 {
+                        &[QSA_INDEX_QK_DIM, HIDDEN_SIZE]
+                    } else {
+                        &[QSA_HEAD_DIM]
+                    };
+                    if meta.dtype != qwen4_core::DType::BF16 || meta.shape != shape || meta.byte_len != *bytes {
+                        bail!("unexpected BF16 indexer layout for `{name}`");
+                    }
+                    reserve_raw(&mut layout, &mut tasks, name)?;
+                }
+            }
             reserve_dense(
                 &mut layout,
                 &mut tasks,
@@ -845,7 +837,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         }
     }
 
-    // 4. Final HC mixer + lm_head (optionally quantized to NVFP4 to cut per-token traffic by 223 MB).
     reserve_hc(
         &mut layout,
         &mut tasks,
@@ -866,7 +857,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         opts.nvfp4_lm_head,
     )?;
 
-    // 5. Shipped MTP speculative head (packed last after Layer 39 + lm_head).
     if opts.include_mtp {
         reserve_raw(&mut layout, &mut tasks, "mtp.pre_fc_norm_embedding.weight")?;
         reserve_raw(&mut layout, &mut tasks, "mtp.pre_fc_norm_hidden.weight")?;
@@ -1088,7 +1078,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                             len,
                         } => {
                             let src = idx.tensor_bytes(src_name).expect("raw tensor bytes");
-                            // SAFETY: Layout guarantees disjoint `[dst_off, dst_off + len)`.
                             let dst = unsafe {
                                 std::slice::from_raw_parts_mut(
                                     (base_addr + *dst_off) as *mut u8,
@@ -1107,7 +1096,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                             let raw = idx.tensor_bytes(src_name).expect("fp8 src bytes");
                             let n = *n;
                             let k = *k;
-                            // SAFETY: Disjoint reserved slices in `backing`.
                             let dst_w = unsafe {
                                 std::slice::from_raw_parts_mut(
                                     (base_addr + *w_off) as *mut u8,
@@ -1151,7 +1139,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                             let raw = idx.tensor_bytes(src_name).expect("nvfp4 src bytes");
                             let n = *n;
                             let k = *k;
-                            // SAFETY: Disjoint reserved slices in `backing`.
                             let dst_w = unsafe {
                                 std::slice::from_raw_parts_mut(
                                     (base_addr + *w_off) as *mut u8,
@@ -1193,7 +1180,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                             sc_off,
                             ts_off,
                         } => {
-                            // SAFETY: Disjoint reserved slices in `backing`.
                             let dst_u8 = unsafe {
                                 std::slice::from_raw_parts_mut(
                                     (base_addr + *u8_off) as *mut u8,
@@ -1252,7 +1238,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                                 let g_raw = &raw_all[e * exp_bytes..e * exp_bytes + half_bytes];
                                 let u_raw =
                                     &raw_all[e * exp_bytes + half_bytes..(e + 1) * exp_bytes];
-                                // SAFETY: Disjoint expert slices in `backing`.
                                 let g_u8 = unsafe {
                                     std::slice::from_raw_parts_mut(
                                         (base_addr + *g_u8_off + e * u8_per_e) as *mut u8,
@@ -1313,7 +1298,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                             let sc_per_e = 2048 * 32;
                             for e in *e_start..*e_end {
                                 let d_raw = &raw_all[e * exp_bytes..(e + 1) * exp_bytes];
-                                // SAFETY: Disjoint expert slices in `backing`.
                                 let d_u8 = unsafe {
                                     std::slice::from_raw_parts_mut(
                                         (base_addr + *u8_off + e * u8_per_e) as *mut u8,
@@ -1407,7 +1391,6 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
             let part = &src_all[start..end];
             let err_ref = &first_err;
             scope.spawn(move || {
-                // SAFETY: Disjoint `[start, end)` region inside `dev_buf`.
                 if let Err(err) = unsafe { backend.copy_htod_disjoint(dev_ptr, start, part) } {
                     let mut guard = err_ref.lock().expect("lock upload error");
                     if guard.is_none() {
@@ -1434,8 +1417,6 @@ pub(in crate::gpu_engine) struct RawTensorEntry {
     pub(in crate::gpu_engine) data_offsets: [u64; 2],
 }
 
-/// Loads the 30 small `linear_attn.conv1d.weight` tensors (`[8192, 4]` BF16 = 1.97 MB total)
-/// directly from `checkpoint_dir` in ~5 ms when an existing `.q4bin` omits them.
 pub(in crate::gpu_engine) fn load_conv1d_weights_fallback(
     checkpoint_dir: &Path,
     backend: &CudaBackend,
@@ -1588,9 +1569,6 @@ pub(in crate::gpu_engine) fn alloc_full_attn_kv(
     Ok((k_cache, v_cache, k_scales, v_scales))
 }
 
-/// Device-resident ATS descriptor tables for zero-copy GPU-direct Engram gather on GB10.
-/// `d_ngrams` uses zero-copy `HOST_NUMA` VMM on GB10 so n-gram triples are written directly by
-/// CPU with zero `memcpy_htod_async` copy-engine overhead.
 pub(in crate::gpu_engine) struct EngramAtsGpuDesc {
     pub(in crate::gpu_engine) d_shard_ptrs: DeviceBuffer,
     pub(in crate::gpu_engine) d_layer_mults: DeviceBuffer,
@@ -1639,10 +1617,6 @@ impl EngramAtsGpuDesc {
         })
     }
 
-    /// Uploads all FP8 Engram/PLE shards directly into discrete GPU VRAM (for `>= 80 GiB`
-    /// GPUs such as RTX PRO 6000) using parallel `O_DIRECT` file reads + a `256 MiB` pinned
-    /// host ring (`8 x 32 MiB`) and async CUDA DMA — NEVER faulting 19+ GiB into process RSS
-    /// via `mmap`, cutting Boot HWM from `~19.7 GiB` to `~1.5 GiB` and upload time by `~4x`.
     pub(in crate::gpu_engine) fn new_vram_resident(
         backend: &CudaBackend,
         rt: &SsdEngramRuntime,
@@ -1671,8 +1645,8 @@ impl EngramAtsGpuDesc {
             len: usize,
             dst_ptr: u64,
         }
-        const CHUNK_BYTES: usize = 32 * 1024 * 1024;
-        const RING_SLOTS: usize = 8;
+        const CHUNK_BYTES: usize = 64 * 1024 * 1024;
+        const RING_SLOTS: usize = 16;
         const ALIGN_BYTES: usize = 4096;
 
         let mut chunks = Vec::new();
@@ -1693,7 +1667,6 @@ impl EngramAtsGpuDesc {
             running_off += shard_len;
         }
 
-        // Allocate a bounded 256 MiB pinned host ring (8 x 32 MiB + 8 KiB O_DIRECT slack).
         let slot_alloc_bytes = CHUNK_BYTES + 2 * ALIGN_BYTES;
         let ring_count = RING_SLOTS.min(chunks.len().max(1));
         let (free_tx, free_rx) = std::sync::mpsc::channel::<PinnedHostBuffer>();
@@ -1711,9 +1684,16 @@ impl EngramAtsGpuDesc {
         ));
         let free_rx = std::sync::Arc::new(std::sync::Mutex::new(free_rx));
         let total_chunks = work_queue.lock().map_or(0, |q| q.len());
-        let num_readers = ring_count.clamp(1, 8);
+        let num_readers = ring_count.clamp(1, 16);
 
-        let stream = backend.raw_stream();
+        let dma_streams = [
+            backend
+                .create_nonblocking_stream()
+                .context("create PLE DMA stream 0")?,
+            backend
+                .create_nonblocking_stream()
+                .context("create PLE DMA stream 1")?,
+        ];
         let upload_res: Result<()> = std::thread::scope(|scope| {
             for _ in 0..num_readers {
                 let work_q = std::sync::Arc::clone(&work_queue);
@@ -1744,13 +1724,25 @@ impl EngramAtsGpuDesc {
                                 #[cfg(target_os = "linux")]
                                 let opened_file = {
                                     use std::os::unix::fs::OpenOptionsExt;
+                                    use std::os::unix::io::AsRawFd;
                                     match std::fs::OpenOptions::new()
                                         .read(true)
                                         .custom_flags(libc::O_DIRECT)
                                         .open(&chunk.path)
                                     {
                                         Ok(f) => (f, true),
-                                        Err(_) => (File::open(&chunk.path)?, false),
+                                        Err(_) => {
+                                            let f = File::open(&chunk.path)?;
+                                            unsafe {
+                                                libc::posix_fadvise(
+                                                    f.as_raw_fd(),
+                                                    0,
+                                                    0,
+                                                    libc::POSIX_FADV_WILLNEED,
+                                                );
+                                            }
+                                            (f, false)
+                                        }
                                     }
                                 };
                                 #[cfg(not(target_os = "linux"))]
@@ -1780,7 +1772,6 @@ impl EngramAtsGpuDesc {
                                     return Ok((head, chunk.len));
                                 }
                             }
-                            // Fallback: exact pread + drop page cache so host RSS stays flat.
                             let dst = &mut buf.as_mut_slice()[..chunk.len];
                             let mut got = 0usize;
                             while got < chunk.len {
@@ -1793,7 +1784,6 @@ impl EngramAtsGpuDesc {
                             #[cfg(target_os = "linux")]
                             {
                                 use std::os::unix::io::AsRawFd;
-                                // SAFETY: Advisory page-cache drop for the range just read.
                                 unsafe {
                                     libc::posix_fadvise(
                                         file.as_raw_fd(),
@@ -1825,28 +1815,29 @@ impl EngramAtsGpuDesc {
                 std::collections::VecDeque::with_capacity(ring_count);
             let mut completed = 0usize;
             let mut first_err: Option<anyhow::Error> = None;
+            let mut stream_idx = 0usize;
             while completed < total_chunks {
                 match ready_rx.recv() {
                     Ok(Ok((buf, head, len, dst_ptr))) => {
                         if first_err.is_none() {
-                            // SAFETY: `buf` stays alive inside `in_flight` until `ev.synchronize()`.
+                            let dma_stream = &dma_streams[stream_idx & 1];
+                            stream_idx += 1;
                             if let Err(err) = unsafe {
                                 backend.copy_htod_async_on_stream(
                                     dst_ptr,
                                     &buf.as_slice()[head..head + len],
-                                    stream,
+                                    dma_stream.raw(),
                                 )
                             } {
                                 first_err = Some(err.into());
                             } else if let Ok(ev) = backend.create_event() {
-                                // SAFETY: `stream` is live on `backend`'s context.
-                                if let Err(err) = unsafe { ev.record_on_raw(stream) } {
+                                if let Err(err) = ev.record_on(dma_stream) {
                                     first_err = Some(err.into());
                                 } else {
                                     in_flight.push_back((buf, ev));
                                 }
                             } else {
-                                let _ = backend.synchronize();
+                                let _ = dma_stream.synchronize();
                                 let _ = free_tx.send(buf);
                             }
                         }
@@ -1874,7 +1865,9 @@ impl EngramAtsGpuDesc {
             if let Some(err) = first_err {
                 return Err(err);
             }
-            backend.synchronize()?;
+            for dma_stream in &dma_streams {
+                dma_stream.synchronize()?;
+            }
             Ok(())
         });
         upload_res.context("parallel O_DIRECT pinned-ring VRAM PLE upload")?;
@@ -1907,12 +1900,10 @@ impl EngramAtsGpuDesc {
     }
 }
 
-/// Backing buffer for a paged KV layer: either static `DeviceBuffer` or Architecture F's
-/// `ElasticVmmKvPool` (permanent virtual address for CUDA graphs + on-demand 2 MiB physical
-/// chunk map/unmap so idle KV reclaims ~5-8 GiB of unified memory).
 pub(in crate::gpu_engine) enum ElasticKvBacking {
     Device(DeviceBuffer),
     ElasticVmm(ElasticVmmKvPool),
+    ArenaSlice { ptr: u64, bytes: usize },
 }
 
 impl ElasticKvBacking {
@@ -1920,6 +1911,7 @@ impl ElasticKvBacking {
         match self {
             Self::Device(b) => b.device_ptr(),
             Self::ElasticVmm(p) => p.device_ptr(),
+            Self::ArenaSlice { ptr, .. } => *ptr,
         }
     }
 
@@ -1927,200 +1919,136 @@ impl ElasticKvBacking {
         match self {
             Self::Device(b) => b.bytes(),
             Self::ElasticVmm(p) => p.mapped_bytes(),
+            Self::ArenaSlice { bytes, .. } => *bytes,
         }
     }
 
     pub(in crate::gpu_engine) fn ensure_mapped(&mut self, needed_bytes: usize) -> Result<usize> {
         match self {
-            Self::Device(_) => Ok(0),
+            Self::Device(_) | Self::ArenaSlice { .. } => Ok(0),
             Self::ElasticVmm(p) => Ok(p.ensure_mapped(needed_bytes)?),
         }
     }
 
     pub(in crate::gpu_engine) fn reclaim_idle_above(&mut self, active_bytes: usize) -> Result<usize> {
         match self {
-            Self::Device(_) => Ok(0),
+            Self::Device(_) | Self::ArenaSlice { .. } => Ok(0),
             Self::ElasticVmm(p) => Ok(p.reclaim_idle_above(active_bytes)?),
         }
     }
 }
 
-/// One full-attention layer's paged FP8 KV: `[pages, 16, 2, 256]` K / V bytes and
-/// `[pages, 16, 2]` F32 K / V scales (the layout of the V13 paged kernels).
 pub(in crate::gpu_engine) struct PagedKvLayer {
     pub(in crate::gpu_engine) k_pages: ElasticKvBacking,
-    pub(in crate::gpu_engine) k_scales: DeviceBuffer,
+    pub(in crate::gpu_engine) k_scales: ElasticKvBacking,
     pub(in crate::gpu_engine) v_pages: ElasticKvBacking,
-    pub(in crate::gpu_engine) v_scales: DeviceBuffer,
+    pub(in crate::gpu_engine) v_scales: ElasticKvBacking,
 }
 
-/// Device side of continuous batching: 10 paged KV layers, per-slot recurrent state
-/// (`[30 x 1 MiB SSM | 30 x 96 KiB conv | 288 KiB PLE conv]` per slot), the per-row pointer
-/// tables the multi-slot GDN kernel reads, and per-row page tables / sequence lengths.
 pub(in crate::gpu_engine) struct ConcurrentGpuPool {
     pub(in crate::gpu_engine) kv_layers: Vec<PagedKvLayer>,
+    pub(in crate::gpu_engine) _kv_arena: Option<DeviceBuffer>,
+    pub(in crate::gpu_engine) _kv_scales_arena: Option<DeviceBuffer>,
+    pub(in crate::gpu_engine) kv_arena_contiguous: bool,
+    pub(in crate::gpu_engine) kv_arena_plane_stride_bytes: usize,
     pub(in crate::gpu_engine) slot_state: ElasticKvBacking,
-    /// `[30, 64]` u64: row `c` of GDN layer `lin` -> that row's slot SSM state.
     pub(in crate::gpu_engine) ssm_ptr_tables: DeviceBuffer,
-    /// `[30, 64]` u64: row `c` of GDN layer `lin` -> that row's slot conv state.
     pub(in crate::gpu_engine) conv_ptr_tables: DeviceBuffer,
-    /// `[64, 16]` u32 last-reader tickets of `gdn_decode_multi_slot_v13_sm120` (self-resetting).
     pub(in crate::gpu_engine) conv_tickets: DeviceBuffer,
-    /// `[64, max_pages_per_seq]` i32 page table per batch row.
     pub(in crate::gpu_engine) page_tables: DeviceBuffer,
-    /// `[64]` i32 KV rows per batch row (including this step's token).
     pub(in crate::gpu_engine) seq_lens: DeviceBuffer,
-    /// `[64]` i32 KV rows BEFORE this step's token (`kv_len - 1`) for the `8:1` GQA-shared
-    /// V25 Tensor Core paged decode kernel (`K = 1`).
     pub(in crate::gpu_engine) base_seq_lens: DeviceBuffer,
     pub(in crate::gpu_engine) max_pages_per_seq: usize,
-    /// `(slot, live SSM bank)` of each batch row the pointer tables were last built for.
     pub(in crate::gpu_engine) row_slots: Vec<(usize, u8)>,
-    /// Page table last uploaded for each batch row.
     pub(in crate::gpu_engine) row_tables: Vec<Vec<u32>>,
-    /// `(C, attn_splits)` decode graphs (`C = 2..=64`), bounded to [`MAX_CONCURRENT_DECODE_GRAPHS`].
     pub(in crate::gpu_engine) decode_graphs: HashMap<(usize, usize), ConcurrentDecodeGraph>,
-    /// LRU order for [`Self::decode_graphs`] so long-running servers stay memory-bounded.
     pub(in crate::gpu_engine) decode_graph_lru: std::collections::VecDeque<(usize, usize)>,
-    /// `(C, attn_splits)` capture failure tracker (per-key retry budget; failed keys stay eager).
     pub(in crate::gpu_engine) graph_failures: GraphCaptureFailureTracker<(usize, usize)>,
-    /// `(C, attn_splits)` buckets that have completed at least one eager warmup step before
-    /// first CUDA graph capture so lazy kernel/plan init cannot trip capture.
     pub(in crate::gpu_engine) warmed_buckets: HashSet<(usize, usize)>,
-    /// `[64]` u64 per-row Layer-1 PLE conv pointers for the V14.1 multi-slot PLE kernel
-    /// (uploaded each step, <= 512 bytes; captured graphs read it at a fixed address).
     pub(in crate::gpu_engine) ple_conv_ptrs: DeviceBuffer,
-    /// Pinned readback of the GPU-reduced `lm_head` ([`CONCURRENT_TOPK_READBACK_BYTES`]).
     pub(in crate::gpu_engine) topk_readback: PinnedHostBuffer,
-    /// Double-buffered pinned per-step control staging (`[0..256)` toks, `[256..512)` pos,
-    /// `[512..768)` lens, `[768..1024)` base_lens, `[1024..1536)` ple_conv_ptrs) so step N+1
-    /// writes host controls without racing step N's in-flight H2D copies.
     pub(in crate::gpu_engine) step_ctrl_pinned: [PinnedHostBuffer; 2],
     pub(in crate::gpu_engine) step_ctrl_buf_idx: usize,
-    /// Safe 1.4 MiB scratch target for padded cliff-aware CUDA graph bucket rows (`c..bucket`)
-    /// so dummy rows never corrupt any live slot's SSM, conv, PLE, or KV page state.
     pub(in crate::gpu_engine) dummy_ssm_layer: DeviceBuffer,
     pub(in crate::gpu_engine) dummy_conv_layer: DeviceBuffer,
     pub(in crate::gpu_engine) dummy_ple_conv: DeviceBuffer,
     pub(in crate::gpu_engine) dummy_kv_page_id: u32,
-    /// Concurrent speculative buffers, `None` unless DFlash2 FP8, all 18 V25 kernels and
-    /// enough VRAM are present (see [`plan_concurrent_pool_with_spec`]).
     pub(in crate::gpu_engine) spec: Option<ConcurrentSpecPool>,
 }
 
-/// Device side of concurrent speculative decode for the first `spec_slots` pool slots:
-/// per-slot DFlash2 rings and alternate SSM banks, verify conv / replay history, batched
-/// DFlash2 draft scratch, the batched verify `lm_head`, per-slot control tables, and the
-/// shortlist with its conversation-local appendix. Sizes follow [`ConcurrentSpecLayout`].
 pub(in crate::gpu_engine) struct ConcurrentSpecPool {
     pub(in crate::gpu_engine) spec_slots: usize,
-    /// `min(spec_slots * 16, 384)` verify rows.
     pub(in crate::gpu_engine) b_max: usize,
-    /// `[spec_slots, 5, 2, 2048, 2, 128]` BF16, slot `s` at `s * 10 MiB`.
     pub(in crate::gpu_engine) dflash2_rings: ElasticKvBacking,
     pub(in crate::gpu_engine) dflash2_coverage: Vec<Dflash2Coverage>,
-    /// `[spec_slots, 30, 32, 128, 128]` BF16.
     pub(in crate::gpu_engine) slot_state_alt: ElasticKvBacking,
-    /// Live SSM bank per slot: `0` = `pool.slot_state`, `1` = `slot_state_alt`.
     pub(in crate::gpu_engine) ssm_bank: Vec<u8>,
-    /// Runtime-packed `[30, C, K + 3, 8192]` F32: rows `0..3` the pre-step conv state, then
-    /// `K` rows (see [`ConcurrentSpecLayout::gdn_conv_hist`]).
     pub(in crate::gpu_engine) gdn_conv_hist: DeviceBuffer,
-    /// `[30, spec_slots, 15, 48 * 128]` BF16 (bank 0).
     pub(in crate::gpu_engine) gdn_replay_kv: DeviceBuffer,
-    /// `[30, spec_slots, 15, 64]` F32 (bank 0).
     pub(in crate::gpu_engine) gdn_replay_gb: DeviceBuffer,
-    /// Optional bank 1 ping-pong replay logs for `V34_GDN_VERIFY_DEFERRED_REPLAY`.
     pub(in crate::gpu_engine) gdn_replay_kv_alt: Option<DeviceBuffer>,
     pub(in crate::gpu_engine) gdn_replay_gb_alt: Option<DeviceBuffer>,
-    /// Per-slot deferred GDN replay state machine.
     pub(in crate::gpu_engine) deferred_gdn: DeferredGdnReplayTracker,
-    /// Runtime-packed `[C, K + 9, 8192]` F32: rows `0..9` the pre-step PLE conv window, then
-    /// `K` rows.
     pub(in crate::gpu_engine) ple_conv_hist: DeviceBuffer,
-    /// `[spec_slots * 32]` u32 arrival counters (zeroed, self-resetting).
     pub(in crate::gpu_engine) head_done: DeviceBuffer,
-    /// `[B_max, 5, 2048]` F32.
     pub(in crate::gpu_engine) dflash2_verify_taps: DeviceBuffer,
-    pub(in crate::gpu_engine) blk_h: DeviceBuffer,        // [B_max, 2048] bf16
-    pub(in crate::gpu_engine) blk_res: DeviceBuffer,      // [B_max, 2048] bf16
-    pub(in crate::gpu_engine) blk_norm: DeviceBuffer,     // [B_max, 2048] bf16
-    pub(in crate::gpu_engine) blk_conv: DeviceBuffer,     // [B_max, 2048] bf16
-    pub(in crate::gpu_engine) blk_qkv: DeviceBuffer,      // [B_max, 2560] bf16
-    pub(in crate::gpu_engine) blk_attn_out: DeviceBuffer, // [B_max, 2048] bf16
-    pub(in crate::gpu_engine) blk_mlp_gu: DeviceBuffer,   // [B_max, 12288] bf16
-    pub(in crate::gpu_engine) blk_mlp_mid: DeviceBuffer,  // [B_max, 6144] bf16
-    pub(in crate::gpu_engine) tail_hidden: DeviceBuffer,  // [B_max, 2048] bf16
-    pub(in crate::gpu_engine) proj_hidden: DeviceBuffer,  // [B_max, 256] bf16
-    pub(in crate::gpu_engine) dflash2_splitkv_out: DeviceBuffer, // [B_max, 16, 16, 128] f32
-    pub(in crate::gpu_engine) dflash2_splitkv_m: DeviceBuffer,   // [B_max, 16, 16] f32
-    pub(in crate::gpu_engine) dflash2_splitkv_l: DeviceBuffer,   // [B_max, 16, 16] f32
-    pub(in crate::gpu_engine) d_cand_ids: DeviceBuffer,          // [B_max, 32] i32 draft lm_head Top-32 ids
-    pub(in crate::gpu_engine) d_cand_probs: DeviceBuffer,        // [B_max, 32] f32 their T = 1 softmax
-    pub(in crate::gpu_engine) d_draft_topk_ids: DeviceBuffer,    // [B_max, 32] i32 selector distributions
-    pub(in crate::gpu_engine) d_draft_probs: DeviceBuffer,       // [B_max, 32] f32
-    /// `[128, vocab]` F32 batched verify logits (one `cuBLASLt` call per 128 rows); `None`
-    /// with the fused V27 `lm_head`, which never materializes logits.
+    pub(in crate::gpu_engine) blk_h: DeviceBuffer,
+    pub(in crate::gpu_engine) blk_res: DeviceBuffer,
+    pub(in crate::gpu_engine) blk_norm: DeviceBuffer,
+    pub(in crate::gpu_engine) blk_conv: DeviceBuffer,
+    pub(in crate::gpu_engine) blk_qkv: DeviceBuffer,
+    pub(in crate::gpu_engine) blk_attn_out: DeviceBuffer,
+    pub(in crate::gpu_engine) blk_mlp_gu: DeviceBuffer,
+    pub(in crate::gpu_engine) blk_mlp_mid: DeviceBuffer,
+    pub(in crate::gpu_engine) tail_hidden: DeviceBuffer,
+    pub(in crate::gpu_engine) proj_hidden: DeviceBuffer,
+    pub(in crate::gpu_engine) dflash2_splitkv_out: DeviceBuffer,
+    pub(in crate::gpu_engine) dflash2_splitkv_m: DeviceBuffer,
+    pub(in crate::gpu_engine) dflash2_splitkv_l: DeviceBuffer,
+    pub(in crate::gpu_engine) d_cand_ids: DeviceBuffer,
+    pub(in crate::gpu_engine) d_cand_probs: DeviceBuffer,
+    pub(in crate::gpu_engine) d_draft_topk_ids: DeviceBuffer,
+    pub(in crate::gpu_engine) d_draft_probs: DeviceBuffer,
     pub(in crate::gpu_engine) multi_slot_logits: Option<DeviceBuffer>,
-    /// `[B_max, 16, 32]` F32 / i32 Stage-1 Top-32 partials.
     pub(in crate::gpu_engine) lmhead_stage1_vals: DeviceBuffer,
     pub(in crate::gpu_engine) lmhead_stage1_ids: DeviceBuffer,
-    /// Single 2 MiB `HOST_NUMA` VMM slab backing all 10 Stage-A metadata tables on GB10.
     pub(in crate::gpu_engine) _uma_ctrl_slab: Option<HostNumaVmmBuffer>,
-    pub(in crate::gpu_engine) d_slot_ids: UmaMetaSlot,         // [spec_slots] i32 pool slot (= ring slot) per row
-    pub(in crate::gpu_engine) d_base_pos: UmaMetaSlot,         // [spec_slots] i32 fed token position per row
-    pub(in crate::gpu_engine) d_ctx_from: UmaMetaSlot,         // [spec_slots] i32 min valid ring pos per row (V31 partial)
-    pub(in crate::gpu_engine) d_anchors: UmaMetaSlot,          // [spec_slots] i32 fed token per row
-    pub(in crate::gpu_engine) d_tokens: DeviceBuffer,          // [B_max] i32 verify tokens
-    pub(in crate::gpu_engine) d_draft_ids: DeviceBuffer,       // [spec_slots * 15] i32
-    pub(in crate::gpu_engine) d_accepted_ids: DeviceBuffer,    // [B_max] i32
-    pub(in crate::gpu_engine) d_num_accepted: DeviceBuffer,    // [spec_slots] i32
-    /// `[spec_slots]` i32 real draft count per slot (`slot_draft_lens` of the V29 verify):
-    /// rows past it are padding the verify never reads.
+    pub(in crate::gpu_engine) d_slot_ids: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_base_pos: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_ctx_from: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_anchors: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_tokens: DeviceBuffer,
+    pub(in crate::gpu_engine) d_draft_ids: DeviceBuffer,
+    pub(in crate::gpu_engine) d_accepted_ids: DeviceBuffer,
+    pub(in crate::gpu_engine) d_num_accepted: DeviceBuffer,
     pub(in crate::gpu_engine) d_slot_draft_lens: DeviceBuffer,
-    /// `[2, spec_slots, 3]` F32 `[inv_temp, top_p, min_p]`: draft selector, then verify.
     pub(in crate::gpu_engine) d_sample_f32: UmaMetaSlot,
-    /// `[2, spec_slots, 4]` u32 `[seed_lo, seed_hi, philox_step, top_k]`: draft, then verify.
     pub(in crate::gpu_engine) d_rng_u32: UmaMetaSlot,
-    pub(in crate::gpu_engine) d_ssm_live_ptrs: UmaMetaSlot,    // [30 * spec_slots] u64
-    pub(in crate::gpu_engine) d_ssm_alt_ptrs: UmaMetaSlot,     // [30 * spec_slots] u64
-    pub(in crate::gpu_engine) d_prev_replay_kv_ptrs: UmaMetaSlot, // [30 * spec_slots] u64
-    pub(in crate::gpu_engine) d_prev_replay_gb_ptrs: UmaMetaSlot, // [30 * spec_slots] u64
-    pub(in crate::gpu_engine) d_out_replay_kv_ptrs: UmaMetaSlot,  // [30 * spec_slots] u64
-    pub(in crate::gpu_engine) d_out_replay_gb_ptrs: UmaMetaSlot,  // [30 * spec_slots] u64
-    pub(in crate::gpu_engine) d_prev_adv: UmaMetaSlot,            // [spec_slots] i32
-    pub(in crate::gpu_engine) d_row_pos: UmaMetaSlot,          // [B_max] i32 absolute position per DFlash2 row
-    pub(in crate::gpu_engine) d_row_slots: UmaMetaSlot,        // [B_max] i32 ring slot per DFlash2 row
-    /// `[2, B_max]` i32: candidate lens, then draft top-k lens.
+    pub(in crate::gpu_engine) d_ssm_live_ptrs: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_ssm_alt_ptrs: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_prev_replay_kv_ptrs: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_prev_replay_gb_ptrs: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_out_replay_kv_ptrs: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_out_replay_gb_ptrs: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_prev_adv: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_row_pos: UmaMetaSlot,
+    pub(in crate::gpu_engine) d_row_slots: UmaMetaSlot,
     pub(in crate::gpu_engine) d_lens: DeviceBuffer,
-    /// Per slot `(seed, next Philox step)`, set on the slot's first speculative round.
     pub(in crate::gpu_engine) rng: Vec<Option<(u64, u32)>>,
-    /// Per-slot rolling acceptance trackers for breakeven gating.
     pub(in crate::gpu_engine) slot_spec_trackers: Vec<SlotSpecTracker>,
-    /// 4 KiB: 896-byte draft readback or 1,152-byte accept readback.
     pub(in crate::gpu_engine) pinned_readback: PinnedHostBuffer,
-    /// `[base_len + 1024]` i32: the static shortlist, then the live appendix.
+    pub(in crate::gpu_engine) ingest_ctrl_pinned: Mutex<(PinnedHostBuffer, usize)>,
     pub(in crate::gpu_engine) shortlist_ids: DeviceBuffer,
-    /// `[1]` i32: live shortlist length, rewritten before every draft so the captured draft
-    /// graph (Graph A) replays `dflash2_shortlist_lmhead_dynlen_v29_sm120` unchanged.
     pub(in crate::gpu_engine) d_short_len: DeviceBuffer,
     pub(in crate::gpu_engine) shortlist_appendix: DynamicShortlistAppendix,
-    /// Split-KV partitions of this round's verify attention (part of its graph key).
     pub(in crate::gpu_engine) verify_attn_splits: usize,
-    /// Captured verify graphs per `(c, k, ple_active, w4a4_moe, splits)` round shape.
     pub(in crate::gpu_engine) spec_graphs: SpecGraphCache<SpecRoundGraphs>,
-    /// Graph A: the captured DFlash2 draft per `c` (keyed `(c, 8, false, false)`).
     pub(in crate::gpu_engine) draft_graphs: SpecGraphCache<CapturedGraph>,
 }
 
-/// The [`CONCURRENT_SPEC_GRAPH_STAGES`] captured verify graphs of one round shape (stage 2 may
-/// remain `None` when first captured on a masked round, then filled on the first unmasked
-/// round), plus the host HC ping-pong state Layer 0 leaves (later stages depend on it).
 pub(in crate::gpu_engine) struct SpecRoundGraphs {
     pub(in crate::gpu_engine) stages: [Option<CapturedGraph>; CONCURRENT_SPEC_GRAPH_STAGES],
-    /// Captured CUDA Graph for masked Stage-2 LM-head verify (bound to fixed-VA `d_vocab_mask`).
     pub(in crate::gpu_engine) stage2_masked: Option<CapturedGraph>,
-    /// Device pointer `d_vocab_mask` captured inside `stage2_masked` (re-captured only if resized).
     pub(in crate::gpu_engine) stage2_masked_ptr: u64,
     pub(in crate::gpu_engine) hc_after_l0: HcPingPongState,
 }
@@ -2295,6 +2223,12 @@ impl ConcurrentSpecPool {
             pinned_readback: backend
                 .alloc_pinned_host_bytes(CONCURRENT_SPEC_PINNED_READBACK_BYTES)
                 .context("alloc concurrent spec pinned readback")?,
+            ingest_ctrl_pinned: Mutex::new((
+                backend
+                    .alloc_pinned_host_bytes((4 * b * 4).max(512))
+                    .context("alloc concurrent spec pinned ingest ctrl")?,
+                0,
+            )),
             shortlist_ids,
             d_short_len: zeroed(4, "shortlist length")?,
             shortlist_appendix: DynamicShortlistAppendix::new(base_shortlist),
@@ -2304,7 +2238,6 @@ impl ConcurrentSpecPool {
         })
     }
 
-    /// Device bytes actually allocated (`/debug/profile` checks it against the plan).
     pub(in crate::gpu_engine) fn device_bytes(&self) -> usize {
         self.dflash2_rings.bytes()
             + self.slot_state_alt.bytes()
@@ -2362,6 +2295,18 @@ impl ConcurrentSpecPool {
             .map(|b| b.bytes())
             .sum::<usize>()
             + self.multi_slot_logits.as_ref().map_or(0, DeviceBuffer::bytes)
+            + self.gdn_replay_kv_alt.as_ref().map_or(0, DeviceBuffer::bytes)
+            + self.gdn_replay_gb_alt.as_ref().map_or(0, DeviceBuffer::bytes)
+            + [
+                &self.d_prev_replay_kv_ptrs,
+                &self.d_prev_replay_gb_ptrs,
+                &self.d_out_replay_kv_ptrs,
+                &self.d_out_replay_gb_ptrs,
+                &self.d_prev_adv,
+            ]
+            .iter()
+            .map(|b| b.bytes())
+            .sum::<usize>()
     }
 
     pub(in crate::gpu_engine) fn ensure_slots_mapped(&mut self, max_slot_exclusive: usize) -> Result<()> {
@@ -2376,10 +2321,10 @@ impl ConcurrentSpecPool {
         Ok(())
     }
 
-    pub(in crate::gpu_engine) fn reclaim_idle_slots(&mut self) -> Result<usize> {
+    pub(in crate::gpu_engine) fn reclaim_idle_slots(&mut self, keep: usize) -> Result<usize> {
         let mut reclaimed = 0usize;
-        reclaimed += self.dflash2_rings.reclaim_idle_above(0)?;
-        reclaimed += self.slot_state_alt.reclaim_idle_above(0)?;
+        reclaimed += self.dflash2_rings.reclaim_idle_above(keep * CONCURRENT_SPEC_RING_BYTES)?;
+        reclaimed += self.slot_state_alt.reclaim_idle_above(keep * CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES)?;
         Ok(reclaimed)
     }
 
@@ -2387,13 +2332,11 @@ impl ConcurrentSpecPool {
         self.dflash2_rings.device_ptr() + (slot * CONCURRENT_SPEC_RING_BYTES) as u64
     }
 
-    /// Slot `slot`'s alternate SSM state of GDN layer `lin` (bank 1).
     pub(in crate::gpu_engine) fn alt_ssm_ptr(&self, slot: usize, lin: usize) -> u64 {
         self.slot_state_alt.device_ptr()
             + ((slot * CONCURRENT_GDN_LAYERS + lin) * CONCURRENT_SSM_LAYER_BYTES) as u64
     }
 
-    /// Live shortlist length (static base plus appendix) for the draft `lm_head`.
     pub(in crate::gpu_engine) fn deferred_replay_ready(&self) -> bool {
         self.gdn_replay_kv_alt.is_some() && self.gdn_replay_gb_alt.is_some()
     }
@@ -2426,16 +2369,11 @@ impl ConcurrentSpecPool {
         self.shortlist_appendix.base_len() + self.shortlist_appendix.tokens().len()
     }
 
-    /// Writes the live shortlist length to `d_short_len`, then the whole 1,024-entry appendix
-    /// region when it changed, zero past the live entries, so released slots' ids never stay
-    /// on the GPU. Stream-ordered.
     pub(in crate::gpu_engine) fn upload_shortlist_appendix(
         &mut self,
         mem_ops: &CudaMemOps,
         stream: *mut c_void,
     ) -> Result<()> {
-        // The 4-byte device length is written every call (also before the first appendix
-        // change), so it always matches the ids the next draft reads.
         let len = [self.shortlist_len() as i32];
         mem_ops.memcpy_htod_async(self.d_short_len.device_ptr(), i32_slice_as_bytes(&len), stream)?;
         if !self.shortlist_appendix.take_dirty() {
@@ -2449,7 +2387,6 @@ impl ConcurrentSpecPool {
         )
     }
 
-    /// Drops `slot`'s appendix tokens (host and device) and its ring / bank bookkeeping.
     pub(in crate::gpu_engine) fn release_slot(&mut self, slot: usize, mem_ops: &CudaMemOps, stream: *mut c_void) -> Result<()> {
         if slot >= self.spec_slots {
             return Ok(());
@@ -2466,9 +2403,6 @@ impl ConcurrentSpecPool {
 impl ConcurrentGpuPool {
     pub(in crate::gpu_engine) fn alloc(backend: &CudaBackend, plan: &SlotCapacityPlan, max_seq_len: usize) -> Result<Self> {
         use qwen4_cache::paged_slot_pool::{KV_PAGE_TOKENS, MAX_CONCURRENT_SLOTS};
-        // Place `dummy_kv_page_id` at the start of a disjoint 2 MiB VMM tail chunk above all
-        // scheduler-owned pages (`0..plan.kv_pages`) so padded cliff-aware CUDA graph bucket
-        // rows never touch live KV pages AND never fault on unmapped ElasticVmmKvPool tails.
         let kv_row_bytes = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
         let kv_page_bytes = KV_PAGE_TOKENS * kv_row_bytes;
         let pages_per_vmm_chunk = (2 * 1024 * 1024) / kv_page_bytes;
@@ -2487,34 +2421,84 @@ impl ConcurrentGpuPool {
                     elastic_env.as_deref().map(str::trim),
                     Some("1" | "true" | "on")
                 ));
-        // Keep a modest resident floor (8 MiB/layer = 160 MiB across 10 K+V layers) plus the
-        // 2 MiB pinned tail chunk for `dummy_kv_page_id`, growing elastically in 2 MiB chunks.
         let min_resident_bytes = super::concurrent_kv_initial_resident_bytes(elastic_kv_layer_bytes);
-        let alloc_kv_buf = || -> Result<ElasticKvBacking> {
-            if elastic_vmm {
-                if let Ok(pool) = backend.alloc_elastic_vmm_kv_pool_with_pinned_tail(
-                    elastic_kv_layer_bytes,
-                    min_resident_bytes,
-                    min_resident_bytes,
-                ) {
-                    return Ok(ElasticKvBacking::ElasticVmm(pool));
-                }
-            }
-            Ok(ElasticKvBacking::Device(
-                backend.alloc_device_bytes_raw(total_kv_layer_bytes)?,
-            ))
+        let num_full_layers = qwen4_core::NUM_FULL_ATTENTION_LAYERS;
+        let scale_plane_bytes = rows * scale_row_bytes;
+        let scale_stride_bytes = align_up_256(scale_plane_bytes);
+        let kv_scales_arena = backend
+            .alloc_device_bytes_raw(num_full_layers * 2 * scale_stride_bytes)
+            .context("alloc contiguous paged KV scales arena")?;
+        let scales_base = kv_scales_arena.device_ptr();
+        let make_scale_slice = |plane_idx: usize| ElasticKvBacking::ArenaSlice {
+            ptr: scales_base + (plane_idx * scale_stride_bytes) as u64,
+            bytes: scale_plane_bytes,
         };
-        let kv_layers = (0..qwen4_core::NUM_FULL_ATTENTION_LAYERS)
-            .map(|_| {
-                Ok(PagedKvLayer {
-                    k_pages: alloc_kv_buf()?,
-                    k_scales: backend.alloc_device_bytes_raw(rows * scale_row_bytes)?,
-                    v_pages: alloc_kv_buf()?,
-                    v_scales: backend.alloc_device_bytes_raw(rows * scale_row_bytes)?,
+        let mut kv_arena: Option<DeviceBuffer> = None;
+        let mut kv_arena_contiguous = false;
+        let mut kv_arena_plane_stride_bytes = 0usize;
+        let vmm_layers = if elastic_vmm {
+            let mut built = Vec::with_capacity(num_full_layers);
+            let mut ok = true;
+            for i in 0..num_full_layers {
+                let (Ok(k_pool), Ok(v_pool)) = (
+                    backend.alloc_elastic_vmm_kv_pool_with_pinned_tail(
+                        elastic_kv_layer_bytes,
+                        min_resident_bytes,
+                        min_resident_bytes,
+                    ),
+                    backend.alloc_elastic_vmm_kv_pool_with_pinned_tail(
+                        elastic_kv_layer_bytes,
+                        min_resident_bytes,
+                        min_resident_bytes,
+                    ),
+                ) else {
+                    ok = false;
+                    break;
+                };
+                built.push(PagedKvLayer {
+                    k_pages: ElasticKvBacking::ElasticVmm(k_pool),
+                    k_scales: make_scale_slice(2 * i),
+                    v_pages: ElasticKvBacking::ElasticVmm(v_pool),
+                    v_scales: make_scale_slice(2 * i + 1),
+                });
+            }
+            if ok { Some(built) } else { None }
+        } else {
+            None
+        };
+        let kv_layers = if let Some(layers) = vmm_layers {
+            layers
+        } else {
+            let plane_stride = align_up_256(total_kv_layer_bytes);
+            let arena = backend
+                .alloc_device_bytes_raw(num_full_layers * 2 * plane_stride)
+                .context("alloc contiguous paged KV arena")?;
+            let arena_base = arena.device_ptr();
+            kv_arena = Some(arena);
+            kv_arena_contiguous = true;
+            kv_arena_plane_stride_bytes = plane_stride;
+            (0..num_full_layers)
+                .map(|i| PagedKvLayer {
+                    k_pages: ElasticKvBacking::ArenaSlice {
+                        ptr: arena_base + (2 * i * plane_stride) as u64,
+                        bytes: total_kv_layer_bytes,
+                    },
+                    k_scales: make_scale_slice(2 * i),
+                    v_pages: ElasticKvBacking::ArenaSlice {
+                        ptr: arena_base + ((2 * i + 1) * plane_stride) as u64,
+                        bytes: total_kv_layer_bytes,
+                    },
+                    v_scales: make_scale_slice(2 * i + 1),
                 })
-            })
-            .collect::<Result<Vec<_>>>()
-            .context("alloc paged KV pool")?;
+                .collect()
+        };
+        if kv_arena_contiguous {
+            info!(
+                arena_mib = (kv_arena_plane_stride_bytes * num_full_layers * 2) / (1024 * 1024),
+                scales_mib = (scale_stride_bytes * num_full_layers * 2) / (1024 * 1024),
+                "allocated single contiguous paged KV + scales arena"
+            );
+        }
         if elastic_vmm
             && kv_layers
                 .first()
@@ -2528,7 +2512,6 @@ impl ConcurrentGpuPool {
         }
         let max_pages_per_seq = max_seq_len.div_ceil(KV_PAGE_TOKENS);
         let table_bytes = CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8;
-        // Control staging: tokens + pos + seq_lens + base_seq_lens + ple_conv_ptrs + VRAM engram n-grams.
         let ctrl_bytes = MAX_CONCURRENT_SLOTS * 4 * 4
             + CONCURRENT_PLE_PTR_TABLE_BYTES
             + MAX_CONCURRENT_SLOTS * 12;
@@ -2552,6 +2535,10 @@ impl ConcurrentGpuPool {
         };
         Ok(Self {
             kv_layers,
+            _kv_arena: kv_arena,
+            _kv_scales_arena: Some(kv_scales_arena),
+            kv_arena_contiguous,
+            kv_arena_plane_stride_bytes,
             slot_state,
             ssm_ptr_tables: backend.alloc_device_bytes(table_bytes)?,
             conv_ptr_tables: backend.alloc_device_bytes(table_bytes)?,
@@ -2605,10 +2592,10 @@ impl ConcurrentGpuPool {
         Ok(())
     }
 
-    pub(in crate::gpu_engine) fn reclaim_idle_slot_states(&mut self) -> Result<usize> {
-        let mut reclaimed = self.slot_state.reclaim_idle_above(0)?;
+    pub(in crate::gpu_engine) fn reclaim_idle_slot_states(&mut self, keep: usize) -> Result<usize> {
+        let mut reclaimed = self.slot_state.reclaim_idle_above(keep * CONCURRENT_SLOT_STATE_BYTES)?;
         if let Some(ref mut spec) = self.spec {
-            reclaimed += spec.reclaim_idle_slots()?;
+            reclaimed += spec.reclaim_idle_slots(keep)?;
         }
         Ok(reclaimed)
     }
@@ -2645,12 +2632,10 @@ impl ConcurrentGpuPool {
         self.slot_state.device_ptr() + (slot * CONCURRENT_SLOT_STATE_BYTES) as u64
     }
 
-    /// Bank 0 (`slot_state`) SSM state of GDN layer `lin`.
     pub(in crate::gpu_engine) fn slot_ssm_ptr(&self, slot: usize, lin: usize) -> u64 {
         self.slot_base(slot) + (lin * CONCURRENT_SSM_LAYER_BYTES) as u64
     }
 
-    /// Live SSM bank of `slot` (`0` without a speculative pool or outside it).
     pub(in crate::gpu_engine) fn slot_ssm_bank(&self, slot: usize) -> u8 {
         self.spec
             .as_ref()
@@ -2658,8 +2643,6 @@ impl ConcurrentGpuPool {
             .unwrap_or(0)
     }
 
-    /// `(live, alt)` SSM state of `slot`'s GDN layer `lin` (see [`spec_ssm_bank_ptrs`]);
-    /// both are bank 0 for slots without an alternate bank.
     pub(in crate::gpu_engine) fn slot_ssm_bank_ptrs(&self, slot: usize, lin: usize) -> (u64, u64) {
         let bank0 = self.slot_ssm_ptr(slot, lin);
         match self.spec.as_ref().filter(|sp| slot < sp.spec_slots) {
@@ -2703,9 +2686,6 @@ impl ConcurrentGpuPool {
         }
     }
 
-    /// `8:1` GQA-shared FP16 Tensor Core paged decode (`K = 1`) via the V25 verify attention
-    /// kernels + optional split-KV partials borrowed from `self.spec`. Cuts long-context KV
-    /// memory traffic by `8x` across both GB10 Spark and RTX 5090.
     pub(in crate::gpu_engine) fn attn_layer_v25_decode(&self, full_idx: usize, c: usize, splits: usize) -> MultiSlotLayer {
         let kv = &self.kv_layers[full_idx];
         let (partial_out, partial_m, partial_l) = if splits > 1 {
@@ -2738,8 +2718,6 @@ impl ConcurrentGpuPool {
 }
 
 impl LiveQwen4Engine {
-    /// Loads all 40 layers, optional SSD Engram, optional shipped NVFP4 MTP, optional bundled
-    /// ViT vision encoder, tool state bank, and Qwen4 tokenizer onto GPU 0.
     pub fn load(mut config: LiveEngineConfig) -> Result<Self> {
         let t_total = Instant::now();
         if let Ok(raw) = std::env::var("QWEN4_MTP_STEPS")
@@ -2783,7 +2761,6 @@ impl LiveQwen4Engine {
             VerifyProfileArm::parse(std::env::var("QWEN4_PROFILE_VERIFY_LAYERS").ok().as_deref())
                 .map(|arm| VerifyLayerProfiler::new(&mem_ops).map(|prof| (prof, arm)))
                 .transpose()?;
-        // Total VRAM picks the context default before any KV cache is sized from it.
         let (_, total_vram_bytes) = mem_ops.mem_get_info()?;
         if config.max_seq_len_auto {
             config.max_seq_len = vram_capacity_defaults(total_vram_bytes).max_seq_len;
@@ -2824,9 +2801,6 @@ impl LiveQwen4Engine {
         );
         let use_pdl = should_enable_pdl(&hardware_profile);
 
-        // Pillar 3 V9: Pre-read tiny `.q4bin` header (a few KB) so `CublasTensorCore::new` &
-        // `CublasLtNvfp4::new`, tokenizer + 24K L2-pinned shortlist, SSD Engram mmap open, and
-        // `.q4state` `ToolStateBank::preload_all` ALL overlap behind `.q4bin` DMA streaming!
         let checkpoint_dir = config.checkpoint_dir.clone();
         let enable_ssd_engram = config.enable_ssd_engram;
         let engram_policy = resolved.engram_cache_policy;
@@ -2912,7 +2886,11 @@ impl LiveQwen4Engine {
                         Qwen4Tokenizer::from_dir(&tok_dir)
                             .context("load Qwen4Tokenizer from checkpoint_dir")?,
                     );
-                    let shortlist = tok.build_english_json_shortlist(shortlist_cap);
+                    let shortlist = if shortlist_cap == super::WIDE_L2_SHORTLIST_MAX_TOKENS {
+                        tok.build_qwen4_wide_shortlist()
+                    } else {
+                        tok.build_english_json_shortlist(shortlist_cap)
+                    };
                     let ms = t_tok.elapsed().as_secs_f64() * 1000.0;
                     info!(
                         shortlist_len = shortlist.len(),
@@ -2997,8 +2975,6 @@ impl LiveQwen4Engine {
             ) = if let (Some(cache_path), Some(header)) =
                 (config.cache_image.as_ref(), pre_header)
             {
-                // Architecture F: attempt <1 ms POSIX FD import from `qwen4_weight_keeper`
-                // daemon before reading 22 GB from NVMe.
                 let imported_vmm = crate::weight_keeper::weight_keeper_sock_from_env()
                     .and_then(|sock| {
                         match crate::weight_keeper::cuda_keeper::try_import_from_weight_keeper(
@@ -3059,8 +3035,6 @@ impl LiveQwen4Engine {
                     .context("alloc GPU-native DeviceBuffer for .q4bin")?;
                 let dev_ptr = dev_buf.device_ptr();
 
-                // If `model.visual.pos_embed.weight` is bundled in `.q4bin`, capture its
-                // 5.3 MiB host bytes during streaming so ViT init needs ZERO extra disk reads!
                 let pos_span: Option<(usize, usize)> =
                     if config.enable_vision && flat_header_has_vision(&header) {
                         header
@@ -3094,8 +3068,6 @@ impl LiveQwen4Engine {
                     .with_unified_memory(hardware_profile.unified_memory)
                     .resolve_for_path(cache_path);
                 stream_opts.threads = stream_opts.threads.min(V9_DMA_RING_SLOTS);
-                // Always route `.q4bin` through the checksum-verifying pipelined V9 DMA ring
-                // (including GB10 UMA, eliminating the unverified 16-thread parallel bypass).
                 let dma_streams = [
                     backend
                         .create_nonblocking_stream()
@@ -3161,9 +3133,6 @@ impl LiveQwen4Engine {
                             )));
                         }
                         let dma_stream = &dma_streams[slot_idx & 1];
-                        // SAFETY: `dev_ptr + off` is within `dev_buf`, `slice` is pinned
-                        // host memory inside `ring_buf`, and `SyncedPinnedSlice::as_mut`
-                        // waits on `slot_events[slot_idx]` before any reuse.
                         unsafe {
                             backend.copy_htod_async_on_stream(
                                 dev_ptr + off as u64,
@@ -3294,8 +3263,6 @@ impl LiveQwen4Engine {
             Ok((tok_res, eng_res, bank_res, cublas_res, dflash2_res, flat_tuple))
         })?;
 
-        // Bind VisionEncoderGpu zero-copy from the already-loaded flat VRAM image when bundled;
-        // fall back cleanly to `VisionEncoderGpu::load(...)` for legacy `.q4bin` images.
         let (vision, vision_bind_ms) = if config.enable_vision {
             let t_vis = Instant::now();
             let vit = if let Some(pos_u16) = bundled_pos_embed_u16
@@ -3341,8 +3308,6 @@ impl LiveQwen4Engine {
             (None, 0.0)
         };
 
-        // Upload 49K English/JSON draft shortlist IDs (~196 KiB) to persistent GPU memory for
-        // V7-P3 L2-resident draft-only MTP `lm_head`.
         let lm_head_shortlist_ids = if !shortlist_ids_host.is_empty() {
             let mut dev = backend
                 .alloc_device_bytes_raw(shortlist_ids_host.len() * 4)
@@ -3362,8 +3327,6 @@ impl LiveQwen4Engine {
                 shortlist_ids_bitset[idx >> 5] |= 1u32 << (idx & 31);
             }
         }
-        // Load 30 GDN `linear_attn.conv1d.weight` tensors from `.q4bin` if present, or fall back
-        // to reading those 30 tiny tensors (1.97 MB total, ~5 ms) from `checkpoint_dir`.
         let (conv1d_fallback_buf, conv1d_fallback_views) = if flat_img
             .contains("model.language_model.layers.0.linear_attn.conv1d.weight")
         {
@@ -3391,14 +3354,9 @@ impl LiveQwen4Engine {
             .filter(|&l| !(l + 1).is_multiple_of(FULL_ATTENTION_INTERVAL))
             .count();
 
-        // Contiguous persisting L2 residency arena (`[Bank 0 SSM | optional L2 Payload | Bank 1 SSM]`):
-        // in `SsmOnly` this is the classic 60 MiB dual-bank SSM pool; in `SsmPlusSharedExpert` or
-        // `SsmPlusHotRouted` on 128 MiB L2 GPUs (RTX PRO 6000), up to 66 MiB of hot weights sit
-        // physically adjacent to Bank 0 inside the single persisting L2 window.
         let (_, ssm_bank_bytes) =
             v10_ssm_dual_bank_span(0, num_linear_layers, GDN_SSM_STATE_BYTES);
         let l2_arena_mode = L2ArenaPackMode::from_env();
-        // Estimated 40-layer NVFP4 shared expert footprint (~67.5 MiB); exact slices packed below.
         let est_shared_40l_bytes = NUM_LAYERS * 1_728 * 1024;
         let l2_arena_layout = plan_contiguous_l2_arena_layout(
             l2_arena_mode,
@@ -3537,9 +3495,7 @@ impl LiveQwen4Engine {
             });
         }
 
-        // Lever 3: Physical contiguous 128 MiB L2 arena packing.
-        let mut hot_routed_arena: Option<HotRoutedArenaRuntime> = None;
-        if l2_arena_layout.mode == L2ArenaPackMode::SsmPlusSharedExpert
+        if l2_arena_layout.mode.packs_shared_experts()
             && l2_arena_layout.payload_bytes > 0
         {
             let mut slices: Vec<(u64, usize)> = Vec::with_capacity(NUM_LAYERS * 9);
@@ -3617,42 +3573,13 @@ impl LiveQwen4Engine {
         } else if l2_arena_layout.mode == L2ArenaPackMode::SsmPlusHotRouted
             && l2_arena_layout.payload_bytes > 0
         {
-            let expert_stride_bytes = 512 * HIDDEN_SIZE / 2;
-            let slots_total = l2_arena_layout.payload_bytes / expert_stride_bytes.max(256);
-            let top_k_per_layer = (slots_total / NUM_LAYERS).clamp(1, 8);
-            let mut layer_ptr_tables = Vec::with_capacity(NUM_LAYERS);
-            for layer in &layers {
-                let host_ptrs: Vec<u64> = (0..NUM_EXPERTS)
-                    .map(|e| layer.moe.gate_u8.ptr + (e * expert_stride_bytes) as u64)
-                    .collect();
-                let mut dev_tbl = backend.alloc_device_bytes_raw(NUM_EXPERTS * 8)?;
-                dev_tbl.copy_from_host(bytemuck::cast_slice(&host_ptrs))?;
-                layer_ptr_tables.push(dev_tbl);
-            }
-            let manager = HotRoutedArenaManager::new(HotRoutedArenaConfig {
-                num_layers: NUM_LAYERS,
-                num_experts: NUM_EXPERTS,
-                top_k_per_layer,
-                window_steps: 64,
-                repack_shift_threshold: 0.35,
-                min_steps_between_repacks: 32,
-                staging_base_ptr: ssm_pool_dual.device_ptr()
-                    + l2_arena_layout.payload_offset as u64,
-                expert_slot_bytes: expert_stride_bytes,
-            });
-            info!(
-                top_k_per_layer,
+            warn!(
                 payload_mib = format_args!(
                     "{:.2}",
                     l2_arena_layout.payload_bytes as f64 / (1024.0 * 1024.0)
                 ),
-                "initialized contiguous Hot Routed Expert L2 staging arena with rolling hit tracker"
+                "ssm-hot-routed L2 arena runtime staging is not wired; skipping unused arena allocation"
             );
-            hot_routed_arena = Some(HotRoutedArenaRuntime {
-                manager,
-                layer_ptr_tables,
-                expert_stride_bytes,
-            });
         }
 
         let ple_layer1 = if config.enable_ssd_engram {
@@ -3764,7 +3691,6 @@ impl LiveQwen4Engine {
         let scratch =
             ScratchGpu::new(&backend, max_prefill_chunk, sm_grid.full_lmhead_partials as usize)?;
 
-        // Wave 3C: resolve the V26 / V27 switches against the loaded kernels.
         let wave3c_knobs = Wave3cKnobs::from_lookup(|key| std::env::var(key).ok());
         let w4a4_moe_loaded = kernels.has_v26_w4a4_moe()
             && kernels.moe_group_experts_sm120.is_some()
@@ -3779,8 +3705,6 @@ impl LiveQwen4Engine {
                 kernels.has_v27_fused_lmhead(),
                 lm_head_tensor_scale.is_some(),
             );
-        // The V29 `lm_head` replaces the V27 kernel inside the fused path (same quantized
-        // input and device tensor scale).
         let mut v29 = V29Switches::resolve(
             |key| std::env::var(key).ok(),
             kernels.v29_loaded(),
@@ -3821,7 +3745,7 @@ impl LiveQwen4Engine {
                 qsa_fp8_cache,
             )?;
             let cache_bytes = if qsa.fp8_cache {
-                qsa_indexer_cache_bytes_bf16(qsa.max_tokens) / 2
+                qsa_indexer_cache_bytes_fp8(qsa.max_tokens, 1)
             } else if qsa.bf16_cache {
                 qsa_indexer_cache_bytes_bf16(qsa.max_tokens)
             } else {
@@ -3898,10 +3822,6 @@ impl LiveQwen4Engine {
             concurrent_spec_max_k: wave3c_knobs.concurrent_spec_max_k,
         };
 
-        // L2 persisting window is applied AFTER DFlash2 graph capture below so DFlash2 graphs
-        // never inherit L2 access-policy attributes, and GB10 dynamically pins 18 MiB SSM
-        // (`miss_prop = Normal`) at C=1 / 16 MiB shared prefix KV at C>=4 instead of unused
-        // `hc_streams` with `EvictFirst`.
         let l2_pin_error: Option<String> = None;
         let pin_ssm_l2_mb = 0.0f64;
 
@@ -3951,21 +3871,23 @@ impl LiveQwen4Engine {
             )
             .as_bytes(),
         );
-        // Unified Host RAM checkpoint cap: 1 GiB for session_caches on discrete GPUs (leaving
-        // 1 GiB for static/radix/draft caches = 2 GiB total cap instead of 13.8+ GiB sprawl).
         let session_ram_budget = if hardware_profile.unified_memory {
             super::DEFAULT_SESSION_CHECKPOINT_RAM_BYTES
         } else {
             1024 * 1024 * 1024
         };
-        let session_caches = EngineSessionCaches::new(
+        let session_cache_dir =
+            std::env::var_os("QWEN4_SESSION_CACHE_DIR").map(std::path::PathBuf::from);
+        let persist_session_cache = session_cache_dir.is_some();
+        let session_caches = EngineSessionCaches::new_with_persistence(
             qwen4_cache::ttl_session_cache::CheckpointStoreConfig {
                 ram_budget_bytes: session_ram_budget,
-                ssd_dir: std::env::var_os("QWEN4_SESSION_CACHE_DIR").map(std::path::PathBuf::from),
+                ssd_dir: session_cache_dir,
                 max_ttl: qwen4_cache::ttl_session_cache::DEFAULT_MAX_TTL,
             },
             super::DEFAULT_VISION_CACHE_RAM_BYTES,
             weights_fingerprint,
+            persist_session_cache,
         )
         .map_err(|err| anyhow!("open session caches: {err}"))?;
 
@@ -4026,7 +3948,6 @@ impl LiveQwen4Engine {
                     };
                     dflash2_prepare_ms = payload.prepare_ms;
                     dflash2_fp8_cache_hit = payload.fp8_cache_hit;
-                    // Taps hold as many rows as any forward can carry (the scratch rows).
                     let d = Dflash2Gpu::from_host_payload(
                         &backend,
                         payload,
@@ -4261,9 +4182,14 @@ impl LiveQwen4Engine {
         let kv_transfer_mapped = backend.alloc_pinned_mapped_bytes(1024 * 1024).ok();
         let kv_transfer_done = backend.create_event().ok();
         let ctrl_mapped = backend.alloc_pinned_mapped_bytes(2 * 1024 * 1024).ok();
-        let host_engram_fp8_pinned = backend
-            .alloc_pinned_host_bytes(scratch.max_b * HIDDEN_SIZE)
-            .ok();
+        let ple_vram_resident = engram_ats_gpu.as_ref().is_some_and(|d| d.vram_resident);
+        let host_engram_fp8_pinned = if ple_vram_resident {
+            None
+        } else {
+            backend
+                .alloc_pinned_host_bytes(scratch.max_b * HIDDEN_SIZE)
+                .ok()
+        };
         let dual_stream_green_ctx = if (hardware_profile.sm_count >= 120
             || (hardware_profile.unified_memory && hardware_profile.sm_count == 48))
             && parse_default_off_env(
@@ -4290,16 +4216,11 @@ impl LiveQwen4Engine {
                 }
             };
             let heavy_plan = if is_gb10 {
-                // 8 decode SMs already saturate the measured 252 GB/s LPDDR5X bus, leaving
-                // 40 SMs for compute-bound QSA/GDN prefill (exp-036).
                 qwen4_kernels::backend::GreenContextPartitionPlan {
                     decode_sms: 8,
                     compute_sms: 40,
                 }
             } else if is_pro6000 {
-                // Empirically calibrated on 188-SM RTX PRO 6000 (1,459 GB/s ECC GDDR7):
-                // 64 decode SMs saturate the memory bus while freeing 124 SMs for compute-bound
-                // prefill (cutting Mixed 8K TTFT by -138 ms and max ITL by 2.6x vs 84/104).
                 let decode_sms = std::env::var("QWEN4_PRO6000_HEAVY_DECODE_SMS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u32>().ok())
@@ -4315,8 +4236,14 @@ impl LiveQwen4Engine {
                     compute_sms: total_sms.saturating_sub(96u32.min(total_sms.saturating_sub(64))),
                 }
             };
-            let mega_prefill_mixed = if is_pro6000 {
-                let compute_sms = 128u32.min(total_sms.saturating_sub(60));
+            let mega_prefill_mixed = if is_pro6000
+                || (total_sms == qwen4_core::RTX5090_SM_COUNT as u32 && !hardware_profile.unified_memory)
+            {
+                let compute_sms = if is_pro6000 {
+                    128u32.min(total_sms.saturating_sub(60))
+                } else {
+                    total_sms - super::RTX5090_LONG_DECODE_SMS
+                };
                 backend
                     .create_green_context_pair(
                         qwen4_kernels::backend::GreenContextPartitionPlan {
@@ -4331,7 +4258,8 @@ impl LiveQwen4Engine {
             let mut ladder = Vec::new();
             if is_pro6000 {
                 for &req_pf in &super::PRO6000_SM_LADDER_COMPUTE_SMS {
-                    let compute_sms = req_pf.min(total_sms.saturating_sub(20));
+                    let compute_sms =
+                        req_pf.min(total_sms.saturating_sub(super::PRO6000_MIN_DECODE_SMS));
                     let decode_sms = total_sms.saturating_sub(compute_sms);
                     if let Ok(pair) = backend.create_green_context_pair(
                         qwen4_kernels::backend::GreenContextPartitionPlan {
@@ -4357,13 +4285,8 @@ impl LiveQwen4Engine {
                     Ok(prefill_done_event),
                     Ok(stream_fence_event),
                 ) => {
-                    // L2 cache isolation: configure all prefill Green Context streams with
-                    // `CU_ACCESS_PROPERTY_STREAMING` (evict-first) over the flat weight image
-                    // so prefill weight sweeps never evict decode's persisting L2 arena.
                     let weights_ptr = flat_img.buf.device_ptr();
                     let streaming_bytes = if hardware_profile.unified_memory {
-                        // GB10 has a 24 MiB L2. A 128 MiB window overflows it and leaves the
-                        // access-policy descriptor covering memory the cache cannot hold.
                         16 * 1024 * 1024
                     } else {
                         128 * 1024 * 1024
@@ -4442,8 +4365,6 @@ impl LiveQwen4Engine {
                         decode_engram_fp8_pinned,
                         prefill_done_event,
                         stream_fence_event,
-                        decode_l2_pinned_ptr: 0,
-                        decode_l2_pinned_bytes: 0,
                         in_flight: None,
                     })
                 }
@@ -4492,6 +4413,11 @@ impl LiveQwen4Engine {
         } else {
             Vec::new()
         };
+        let greedy_id_readback_enabled = super::should_use_id_only_greedy_readback(
+            &hardware_profile,
+            std::env::var("QWEN4_ID_ONLY_GREEDY_READBACK").ok().as_deref(),
+            cfg!(feature = "pro6000-v51"),
+        );
         let mut engine = Self {
             config,
             hardware_profile,
@@ -4537,7 +4463,6 @@ impl LiveQwen4Engine {
             ssm_pool_dual,
             ssm_bank_bytes,
             l2_arena_layout,
-            hot_routed_arena,
             active_ssm_bank: 0,
             conv_state_pool,
             embed_tokens,
@@ -4564,8 +4489,6 @@ impl LiveQwen4Engine {
             single_thinking_closures: 0,
             single_greedy_ctrl_uploaded: false,
             single_zero_sync_draft_k: None,
-            // Unified Host RAM prefix cache cap (~1 GiB combined across static/radix/draft on
-            // discrete GPUs, paired with 1 GiB `session_caches` = 2 GiB total Host RAM cap).
             static_prefix_cache: StaticPrefixStateCache::new(if unified_memory {
                 super::static_prefix_cache_capacity_for_host_ram(
                     unified_memory,
@@ -4589,6 +4512,7 @@ impl LiveQwen4Engine {
                     6
                 },
             ),
+            recent_prefix_prompts: Vec::with_capacity(4),
             draft_resident_pool: super::DraftResidentPool::new(if unified_memory {
                 super::static_prefix_cache_capacity_for_host_ram(
                     unified_memory,
@@ -4606,8 +4530,6 @@ impl LiveQwen4Engine {
             scrub_vram_on_release: parse_scrub_vram_env(
                 std::env::var("QWEN4_SCRUB_VRAM_ON_RELEASE").ok().as_deref(),
             ),
-            // Pre-allocate one reusable 128 MiB pinned restore buffer on high-VRAM discrete
-            // GPUs so mid-request restores never trigger 94-114 ms `cuMemHostAlloc` stalls.
             restore_pinned_buf,
             decode_step_pinned: None,
             engram_ngrams_pinned: None,
@@ -4638,8 +4560,16 @@ impl LiveQwen4Engine {
             )),
             d_vocab_mask: None,
             tokenizer,
-            host_engram: vec![0.0f32; scratch.max_b * HIDDEN_SIZE],
-            host_engram_fp8: vec![0u8; scratch.max_b * HIDDEN_SIZE],
+            host_engram: if ple_vram_resident {
+                Vec::new()
+            } else {
+                vec![0.0f32; scratch.max_b * HIDDEN_SIZE]
+            },
+            host_engram_fp8: if ple_vram_resident {
+                Vec::new()
+            } else {
+                vec![0u8; scratch.max_b * HIDDEN_SIZE]
+            },
             scratch,
             host_logits: vec![0.0f32; MAX_DECODE_BATCH * VOCAB_SIZE],
             cur_pos: 0,
@@ -4680,6 +4610,7 @@ impl LiveQwen4Engine {
             concurrent_spec_graphs_env: parse_default_on_env(
                 std::env::var("QWEN4_CONCURRENT_SPEC_GRAPHS").ok().as_deref(),
             ),
+            greedy_id_readback_enabled,
             weights_fingerprint,
             dflash2,
             cublaslt_min_b,
@@ -4743,17 +4674,11 @@ impl LiveQwen4Engine {
                 }
             }
         }
-        // Pin L2 ONLY AFTER DFlash2 graph capture so DFlash2 graphs never inherit L2 persist
-        // attributes. Dynamically pins 18 MiB SSM (`Normal`) on GB10 or full SSM on discrete.
         engine.apply_boot_l2_pin();
         engine.sync_live_shm_l2_and_publish();
         Ok(engine)
     }
 
-    /// Pillar 3: Spawns a low-priority detached background thread right after `/ping -> 200`
-    /// to pull all SSD Engram shards (parallel workers, auto NVMe / network) into host page
-    /// cache when `RetainInHostRam` is active (zero impact on cold boot or live request
-    /// latency); foreground prefill pauses it.
     pub fn spawn_background_engram_warmup(&self) {
         if self.engram_ats_gpu.as_ref().is_some_and(|d| d.vram_resident) {
             self.engram_warm_done
@@ -4766,8 +4691,6 @@ impl LiveQwen4Engine {
         let Some(rt) = self.ssd_engram.as_ref().map(Arc::clone) else {
             return;
         };
-        // Boot opened Engram with its `WILLNEED` readahead held back so the `.q4bin` load had
-        // the disk to itself; release it now that the server is answering `/ping`.
         let advised = rt.trigger_deferred_prefetch();
         info!(files = advised, "released deferred SSD Engram readahead");
         let warm_status = Arc::clone(&self.engram_warm_status);
@@ -4780,7 +4703,6 @@ impl LiveQwen4Engine {
                     unsafe extern "C" {
                         fn nice(inc: i32) -> i32;
                     }
-                    // SAFETY: Raising niceness lowers scheduling priority of background IO.
                     unsafe {
                         let _ = nice(10);
                     }
@@ -4812,7 +4734,6 @@ impl LiveQwen4Engine {
             });
     }
 
-    /// [`engram_lookup_io`] for `b` rows with this engine's policy, filesystem and warmup state.
     pub(in crate::gpu_engine) fn engram_lookup_io(&self, b: usize) -> (bool, bool) {
         engram_lookup_io(
             self.engram_cache_policy,
@@ -4822,17 +4743,12 @@ impl LiveQwen4Engine {
         )
     }
 
-    /// Returns `true` when `lm_head` + loaded `sm_120a` V8 kernels support fused persistent
-    /// Top-K (`K = 1` greedy & `K = 32` stochastic) + GPU softmax/filter + stochastic verify.
     pub(in crate::gpu_engine) fn can_use_fused_nvfp4_lmhead_topk(&self) -> bool {
         self.use_sm120
             && matches!(self.lm_head, DenseWeight::Nvfp4 { .. })
             && self.kernels.supports_gpu_stochastic_verify()
     }
 
-    /// Pillar 3: Preemptible single-step idle warmup called by `run_gpu_worker` between
-    /// `job_rx.try_recv()` polls AFTER `/ping -> 200`. Returns `true` if more warmup steps
-    /// remain, or `false` once all VRAM tool snapshots, CUDA Graphs, and cuBLASLt plans are warm.
     pub fn prewarm_next_step(&mut self, step: usize) -> bool {
         let plan = prewarm_plan();
         let Some(&task) = plan.get(step) else {
@@ -4846,10 +4762,6 @@ impl LiveQwen4Engine {
         false
     }
 
-    /// Runs only the first [`PREFILL_READY_PREWARM_TASKS`] of [`prewarm_plan`] (VRAM tool
-    /// states + `cuBLASLt` prefill plans) so serverless Wake-on-Type workers flip `/ping -> 200`
-    /// and start absorbing buffered WebSocket prefills ~200-300 ms earlier while decode CUDA
-    /// graphs finish capturing in idle gaps via [`Self::prewarm_next_step`].
     pub fn prewarm_prefill_ready(&mut self) -> usize {
         for &task in prewarm_plan().iter().take(PREFILL_READY_PREWARM_TASKS) {
             self.run_prewarm_task(task);
@@ -4858,24 +4770,11 @@ impl LiveQwen4Engine {
         PREFILL_READY_PREWARM_TASKS
     }
 
-    /// Runs the first [`CRITICAL_PREWARM_TASKS`] of [`prewarm_plan`] (VRAM tool states,
-    /// `cuBLASLt` plans, `T > 0` `B = 1` / `B = 4` decode graphs) so the first request does
-    /// not pay ~300 ms of lazy setup. Call before reporting ready; the idle loop then resumes
-    /// [`Self::prewarm_next_step`] at step `CRITICAL_PREWARM_TASKS`.
-    pub fn prewarm_critical(&mut self) -> usize {
-        for &task in prewarm_plan().iter().take(CRITICAL_PREWARM_TASKS) {
-            self.run_prewarm_task(task);
-        }
-        let _ = self.reset_request_state();
-        CRITICAL_PREWARM_TASKS
-    }
-
     pub(in crate::gpu_engine) fn run_prewarm_task(&mut self, task: PrewarmTask) {
         let _ = self.backend.make_current();
         let supports_fused_topk = self.can_use_fused_nvfp4_lmhead_topk();
         match task {
             PrewarmTask::StateBankUpload => {
-                // Step 0: Upload preloaded `.q4state` snapshots into the 512 MiB VRAM bank.
                 let snapshots = self
                     .tool_state_bank
                     .as_ref()
@@ -4909,6 +4808,65 @@ impl LiveQwen4Engine {
                         ),
                         "pre-uploaded baked .q4state snapshots into VRAM bank"
                     );
+                }
+            }
+            PrewarmTask::QsaGraphs => {
+                if self.use_cuda_graphs
+                    && self.kv_cache_dtype == KvCacheDType::FP8E4M3
+                    && self.kernels.supports_fp8_devpos()
+                    && self.kernels.has_v35_qsa_fp8_graph_decode()
+                    && self
+                        .wave3c
+                        .qsa
+                        .as_ref()
+                        .is_some_and(|q| q.fp8_cache && q.max_tokens >= 32_768)
+                {
+                    let modes = [
+                        DecodeOutputMode::GpuGreedyTop1,
+                        DecodeOutputMode::GpuStochasticTop32,
+                    ];
+                    for b in 1..=MAX_DECODE_BATCH {
+                        for mode in modes {
+                            let mode_ok = match mode {
+                                DecodeOutputMode::GpuGreedyTop1 => {
+                                    supports_fused_topk || self.kernels.supports_gpu_argmax()
+                                }
+                                DecodeOutputMode::GpuStochasticTop32 => supports_fused_topk,
+                                DecodeOutputMode::LogitsOnly => false,
+                            };
+                            if !mode_ok {
+                                continue;
+                            }
+                            for bank in 0..=1 {
+                                if self
+                                    .single_decode_graphs_qsa
+                                    .get(bank, b, mode)
+                                    .is_none()
+                                {
+                                    if let Some(q) = self.wave3c.qsa.as_mut() {
+                                        let _ = q.ensure_mapped(32, false, b);
+                                    }
+                                    match self.capture_single_decode_graph_inner(
+                                        b, mode, bank, false, true,
+                                    ) {
+                                        Ok(graph) => {
+                                            self.single_decode_graphs_qsa
+                                                .set(bank, b, mode, graph);
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                batch_size = b,
+                                                bank,
+                                                out_mode = ?mode,
+                                                "QSA decode graph prewarm capture failed"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             PrewarmTask::GreedyGraph(b) => {
@@ -5119,9 +5077,6 @@ impl LiveQwen4Engine {
                 }
             }
             PrewarmTask::CublasLtPlans => {
-                // V8 Upgrade 1: Pre-warm the canonical `cuBLASLt` NVFP4 prefill buckets plus
-                // the 2K / 4K prefill chunks across ALL unique `(N, K)` dense shapes (excluding `shared_down_proj`, which
-                // bypasses fixed-scale W4A4 so SwiGLU spikes > 65,504 are never clipped).
                 if let Some(ref lt) = self.cublaslt_nvfp4 {
                     let x_sc = self.scratch.act_nvfp4_scales.device_ptr();
                     let max_b = self.scratch.max_b as i32;
@@ -5201,9 +5156,6 @@ impl LiveQwen4Engine {
             }
             PrewarmTask::VitPlans => {
                 if let Some(ref vit) = self.vision {
-                    // Prewarm a realistic 16x16 (256-patch, 64 merged tokens) ViT FP8 GEMM
-                    // shape at boot so the first live multimodal request avoids the ~199 ms
-                    // cold cuBLASLt / FP8 plan initialization spike.
                     let dummy_img = crate::qwen4_vision::PreprocessedImage {
                         content_hash: 0,
                         grid_thw: (1, 16, 16),
@@ -5328,10 +5280,6 @@ impl LiveQwen4Engine {
         self.ssm_pool_ptr_for_bank(self.active_ssm_bank ^ 1)
     }
 
-    /// Pressure-only rate-limited (10 s) Engram page-cache trim safe to call from single-stream
-    /// decode without double-counting the normal 256-token interval trim.
-    /// Also pauses background warmup during ECU Yellow/Red pressure and resets
-    /// `engram_warm_done = false` on trim so GPU-direct ATS never faults on evicted pages.
     pub(in crate::gpu_engine) fn maybe_trim_engram_on_pressure(&mut self) -> bool {
         let snap = self.ecu_supervisor.snapshot();
         let ecu_trim = snap.request_page_cache_trim;
@@ -5357,8 +5305,6 @@ impl LiveQwen4Engine {
         }
     }
 
-    /// Trims Linux page cache for Engram shards during continuous batching whenever the
-    /// emitted-token interval is reached or the slow ECU supervisor signals memory pressure.
     pub(in crate::gpu_engine) fn maybe_trim_concurrent_engram(&mut self, emitted_tokens: usize) {
         self.concurrent_engram_tokens_since_trim = self
             .concurrent_engram_tokens_since_trim
@@ -5372,6 +5318,22 @@ impl LiveQwen4Engine {
                 let _ = rt.maybe_trim_page_cache(self.engram_cache_policy);
             }
         }
+    }
+
+    pub(in crate::gpu_engine) fn ensure_prompt_vmm_mapped(&mut self, prompt_len: usize) -> Result<()> {
+        if prompt_len == 0
+            || super::should_reclaim_idle_vmm(
+                self.hardware_profile.unified_memory,
+                self.total_vram_bytes,
+            )
+        {
+            return Ok(());
+        }
+        self.ensure_single_stream_kv_mapped(prompt_len)?;
+        if let Some(q) = self.wave3c.qsa.as_mut() {
+            q.ensure_key_caches_mapped(prompt_len)?;
+        }
+        Ok(())
     }
 
     pub(in crate::gpu_engine) fn ensure_single_stream_kv_mapped(&mut self, end_tokens: usize) -> Result<()> {
@@ -5505,9 +5467,6 @@ impl LiveQwen4Engine {
         }
     }
 
-    /// Launches GPU-resident (VRAM or ATS) Engram/PLE n-gram gather on `stream`, preferring
-    /// Fusion 1 (`engram_gather_dequant_dual_f32_fp16_v35_sm120`) to emit both F32 and FP16
-    /// rows in a single launch.
     pub(in crate::gpu_engine) fn launch_engram_gpu_gather_on_stream(
         &self,
         desc: &EngramAtsGpuDesc,
@@ -5530,7 +5489,6 @@ impl LiveQwen4Engine {
             .as_ref()
             .ok_or_else(|| anyhow!("missing engram_gather_dequant_dual_f32_fp16_v35_sm120"))?;
         let mut p_dst_fp16 = self.scratch.ple_engram_fp16.device_ptr();
-        // SAFETY: Arguments match `engram_gather_dequant_dual_f32_fp16_v35_sm120` (11 args).
         unsafe {
             let mut args: [*mut c_void; 11] = [
                 (&mut p_ngrams as *mut u64).cast(),
@@ -5584,8 +5542,6 @@ impl LiveQwen4Engine {
         }
     }
 
-    /// Returns `true` when all 30 linear layers support V9 ping-pong `S_A / S_B` + single-launch
-    /// `ReplaySSM` (`gdn_replay_all30_sm120`) zero-checkpoint-write verification!
     pub(in crate::gpu_engine) fn supports_zero_rollback_ckpts(&self) -> bool {
         let has_conv_all_b = self.kernels.fused_gdn_in_proj_4way_conv_b2_sm120.is_some()
             && self.kernels.fused_gdn_in_proj_4way_conv_b4_sm120.is_some()
@@ -5621,15 +5577,10 @@ impl LiveQwen4Engine {
         })
     }
 
-    /// Looks up one SSD Engram row per history (`histories[r]` ends with row `r`'s token) and
-    /// leaves them as F32 in `scratch.ple_engram_in` (`[rows, 2048]`), stream-ordered.
     pub(in crate::gpu_engine) fn upload_engram_rows(&mut self, histories: &[&[i32]]) -> Result<()> {
         self.upload_engram_rows_on_stream(histories, self.backend.raw_stream())
     }
 
-    /// [`Self::upload_engram_rows`] on `stream`. Writes only `scratch.ple_engram_fp8` and
-    /// `true` when GPU-direct ATS Engram gather can execute safely on the resident OS page
-    /// cache without host gather or HtoD staging.
     pub(in crate::gpu_engine) fn can_use_gpu_ats_engram(&self, batch: usize) -> bool {
         let Some(ref desc) = self.engram_ats_gpu else {
             return false;
@@ -5650,7 +5601,6 @@ impl LiveQwen4Engine {
         )
     }
 
-    /// `scratch.ple_engram_in`.
     pub(in crate::gpu_engine) fn upload_engram_rows_on_stream(&mut self, histories: &[&[i32]], stream: *mut c_void) -> Result<()> {
         let Some(rt) = self.ssd_engram.clone() else {
             return Ok(());
@@ -5753,8 +5703,6 @@ impl LiveQwen4Engine {
                     .host_engram_fp8_pinned
                     .as_ref()
                     .expect("checked above");
-                // SAFETY: Pinned host buffer sized to `scratch.max_b * HIDDEN_SIZE`; stream
-                // consumes `ple_engram_fp8` in `dequant_fp8_engram_to_f32` before next reuse.
                 unsafe {
                     self.backend.copy_htod_async_on_stream(
                         self.scratch.ple_engram_fp8.device_ptr(),
@@ -5773,7 +5721,6 @@ impl LiveQwen4Engine {
             let mut p_dst = self.scratch.ple_engram_in.device_ptr();
             let mut ws = rt.weight_scale();
             let mut tot = needed as i32;
-            // SAFETY: Kernel arguments match `dequant_fp8_engram_to_f32`.
             unsafe {
                 let mut args: [*mut c_void; 4] = [
                     (&mut p_src as *mut u64).cast(),

@@ -1,21 +1,9 @@
-//! Wave 4A-2 (Blackwell sm_120a / sm_121a) TDD for `kernels/qwen4_sm120_v28_prefill.cuh`:
-//!   - source ABI checks (name, exact parameter list against the V27 kernel it replaces, launch
-//!     bounds, PDL hooks, Tensor Core helper reuse, movmatrix PTX, no duplicate symbols against
-//!     the including translation unit, register-only local arrays, SMEM budget),
-//!   - an exact CPU model of the full-warp parallel-V GDN recurrence (each warp = 8 value
-//!     columns, state as the B operand) checked against the sequential FP64 recurrence and
-//!     against the V27 model, B = 37 .. 512.
-
 mod common;
 
 use std::collections::HashSet;
 
 use half::bf16;
 use qwen4_kernels::gdn_rmsnorm_silu_gate_d128_ref;
-
-// ============================================================================
-// Shared helpers
-// ============================================================================
 
 struct Lcg(u64);
 
@@ -32,7 +20,6 @@ impl Lcg {
         (self.0 >> 32) as u32
     }
 
-    /// Uniform in [-scale, scale).
     fn sym(&mut self, scale: f32) -> f32 {
         let u = (self.next_u32() >> 8) as f32 / (1u32 << 24) as f32;
         (u * 2.0 - 1.0) * scale
@@ -63,10 +50,6 @@ fn rbf(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
 }
 
-// ============================================================================
-// Source ABI checks
-// ============================================================================
-
 const BF16_MMA: &str = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
 const MOVMATRIX: &str = "movmatrix.sync.aligned.m8n8.trans.b16";
 
@@ -87,7 +70,6 @@ fn expected_v28_prefill_kernels(src: &str) -> Vec<KernelSig> {
         .collect()
 }
 
-/// Removes `//` line comments and `/* */` block comments.
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -183,13 +165,11 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     let clean = strip_comments(&src);
     let kernels = expected_v28_prefill_kernels(&src);
 
-    // Kernel set, parameter counts and launch bounds.
     for (sig, &(name, params, lb)) in kernels.iter().zip(EXPECTED_KERNELS.iter()) {
         assert_eq!(sig.params.len(), params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
     }
 
-    // PDL: wait first (after the shared declarations), trigger last, once each.
     for sig in &kernels {
         let inner = sig.body[1..sig.body.len() - 1].trim();
         let first_code = inner
@@ -203,21 +183,17 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         assert_eq!(inner.matches("pdl_launch_dependents();").count(), 1);
     }
 
-    // Tensor Core paths: the PTX lives in the shared helpers, plus movmatrix.
     assert!(clean.contains(BF16_MMA));
     assert!(clean.contains(MOVMATRIX));
     let gdn = &kernels[0].body;
     assert!(!gdn.contains("mma.sync"), "no MMA PTX of its own");
-    // P and QS (k-step loop), Delta, Y, S update (m-tile loop).
     assert_eq!(gdn.matches("mma_bf16x3_v27(").count(), 5);
-    // S0 tile per k-step, R, Delta, diag(suf) Delta: accumulators become B operands in registers.
     assert_eq!(gdn.matches("acc_to_bfrag_bf16x3_v28(").count(), 4);
     assert!(
         !gdn.contains("s_y"),
         "Y leaves straight from the accumulators"
     );
 
-    // No duplicate __global__ kernel definitions across sm120 headers.
     let mut seen_kernels = HashSet::new();
     for k in parse_kernels(&clean) {
         assert!(
@@ -251,7 +227,6 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         assert!(gdn.contains(mac.split(' ').next().unwrap()));
     }
 
-    // Zero-stack rule: per-thread arrays are fixed register tiles indexed by unrolled loops.
     let allowed = ["s_acc[8][4]", "ah[4]", "al[4]"];
     let mut seen = 0;
     for line in gdn.lines() {
@@ -281,20 +256,12 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         }
     }
     assert_eq!(seen, allowed.len() + 3);
-    // Only the streaming chunk loop stays rolled.
     assert_eq!(gdn.matches("#pragma unroll 1").count(), 1);
 
-    // Static SMEM budget (<= 48 KiB, 2 CTAs / SM within the 99 KiB carve-out).
     let gdn_smem = 4 * 16 * 136 * 2 + 2 * 128 * 24 * 2 + 4 * 16 * 24 * 2 + 16 * 4;
     assert_eq!(gdn_smem, 32_832);
     assert!(gdn_smem <= 48 * 1024 && 2 * gdn_smem <= 99 * 1024);
-    for doc in [
-        "Static SMEM: 32,832 B",
-        "Grid: (32, 4, 1) = 128 CTAs, Block: (128, 1, 1), norm_w = nullptr",
-        "gdn_rmsnorm_silu_gate_d128",
-    ] {
-        assert!(src.contains(doc), "doc: {doc}");
-    }
+    assert!(src.contains("gdn_rmsnorm_silu_gate_d128"), "doc: gdn_rmsnorm_silu_gate_d128");
     for code in [
         "if (vh >= 32 || B <= 0 || num_chunks <= 0 || (gridDim.y != 3u && gridDim.y != 4u) || blockDim.x != 128u || norm_w != nullptr) return;",
         "const int v_col0 = tile_beg + warp * 8 + (tq << 1);",
@@ -303,10 +270,6 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     }
     assert!(!gdn.contains("z["), "raw-y path never reads z");
 }
-
-// ============================================================================
-// V28-1: full-warp parallel-V GDN recurrence
-// ============================================================================
 
 const CK: usize = 16;
 const D: usize = 128;
@@ -356,8 +319,6 @@ fn l2norm(x: &[f32]) -> Vec<f32> {
     x.iter().map(|v| v * inv).collect()
 }
 
-/// Independent sequential FP64 recurrence. Returns (raw y [B, 128] = S^T q / sqrt(128), final
-/// state [k][v]) of head vh.
 fn gdn_sequential(c: &GdnCase, vh: usize) -> (Vec<f64>, Vec<f64>) {
     let kh = vh / 2;
     let mut s: Vec<f64> = c.state[vh * D * D..(vh + 1) * D * D]
@@ -392,10 +353,9 @@ fn gdn_sequential(c: &GdnCase, vh: usize) -> (Vec<f64>, Vec<f64>) {
     (y, s)
 }
 
-/// Exact model of `gdn_prefill_tc_chunk16_prep_v27_sm120` for (chunk, vh): the ws_* inputs.
 struct PrepOut {
-    q: Vec<f32>, // [16][128]
-    k: Vec<f32>, // [16][128]
+    q: Vec<f32>,
+    k: Vec<f32>,
     g: [f32; CK],
     solve: [[f32; CK]; CK],
     mqk: [[f32; CK]; CK],
@@ -460,7 +420,6 @@ fn gdn_prep(c: &GdnCase, chunk: usize, vh: usize) -> PrepOut {
     }
 }
 
-/// A 16-element operand in split BF16: x = h + l.
 struct Split {
     h: Vec<f32>,
     l: Vec<f32>,
@@ -483,7 +442,6 @@ fn dot64(a: &[f32], b: &[f32]) -> f32 {
         .sum::<f64>() as f32
 }
 
-/// `mma_bf16x3_v27` for one output element: acc += al.bh; acc += ah.bl; acc += ah.bh.
 fn mma3(acc: f32, a: &Split, b: &Split) -> f32 {
     let acc = acc + dot64(&a.l, &b.h);
     let acc = acc + dot64(&a.h, &b.l);
@@ -492,13 +450,10 @@ fn mma3(acc: f32, a: &Split, b: &Split) -> f32 {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Roles {
-    /// V27: the state S^T is the A operand (warp = 16 value rows of S^T).
     V27,
-    /// V28: the state S is the B operand (warp = 8 value columns = one n8 tile).
     V28,
 }
 
-/// One GEMM element with `state_side` (the operand that carries a value column) and `other`.
 fn op(roles: Roles, acc: f32, state_side: &Split, other: &Split) -> f32 {
     match roles {
         Roles::V27 => mma3(acc, state_side, other),
@@ -507,14 +462,11 @@ fn op(roles: Roles, acc: f32, state_side: &Split, other: &Split) -> f32 {
 }
 
 struct RecurOut {
-    y_raw: Vec<f32>,      // [B, 128] of head vh
-    state_f32: Vec<f32>,  // [k][v] FP32 registers after the last chunk
-    state_bf16: Vec<f32>, // [k][v] as stored
+    y_raw: Vec<f32>,
+    state_f32: Vec<f32>,
+    state_bf16: Vec<f32>,
 }
 
-/// Exact model of the recurrence kernels for head vh. V28: CTA by in 0..4, warp w in 0..4 owns
-/// columns 32 by + 8 w .. +7; V27: one column per accumulator row. Each column runs the same
-/// instruction sequence, so the model iterates columns with the per-role operand order.
 fn gdn_recur(c: &GdnCase, vh: usize, roles: Roles) -> RecurOut {
     let num_chunks = c.b.div_ceil(CK);
     let mut s: Vec<f32> = c.state[vh * D * D..(vh + 1) * D * D]
@@ -618,7 +570,6 @@ fn gdn_recur(c: &GdnCase, vh: usize, roles: Roles) -> RecurOut {
     }
 }
 
-/// The caller's second launch (`gdn_rmsnorm_silu_gate_d128`) on head vh of raw y.
 fn gate_head(c: &GdnCase, vh: usize, y_raw: &[f32]) -> Vec<f32> {
     let mut raw = vec![0.0f32; c.b * 4096];
     for t in 0..c.b {
@@ -645,13 +596,9 @@ fn gate_head_ref(c: &GdnCase, vh: usize, y: &[f64]) -> Vec<f64> {
     out
 }
 
-/// The m16n8k16 fragment identity the V28 recurrence relies on: an FP32 accumulator tile packed
-/// to 16-bit pairs and passed through movmatrix.trans is the B fragment of the same matrix.
 fn movmatrix_maps_accumulators_to_b_fragments() {
-    // X[r][c] = 100 r + c, a 16 x 8 tile.
     let x = |r: usize, c: usize| (100 * r + c) as u32;
     for half in 0..2 {
-        // Source: lane l holds the pair (X[8 half + g][2tq], X[8 half + g][2tq + 1]).
         let src: Vec<(u32, u32)> = (0..32)
             .map(|l| {
                 (
@@ -660,8 +607,6 @@ fn movmatrix_maps_accumulators_to_b_fragments() {
                 )
             })
             .collect();
-        // movmatrix.trans: lane l receives row l / 4, cols 2 (l % 4) .. +1 of the transpose,
-        // i.e. element (r, c) of the transpose comes from source element (c, r).
         let elem = |r: usize, c: usize| -> u32 {
             let p = src[r * 4 + c / 2];
             if c.is_multiple_of(2) { p.0 } else { p.1 }
@@ -669,7 +614,6 @@ fn movmatrix_maps_accumulators_to_b_fragments() {
         for l in 0..32 {
             let (g, tq) = (l / 4, l % 4);
             let got = (elem(2 * tq, g), elem(2 * tq + 1, g));
-            // B fragment (k = rows of X): b0 = X[2tq..2tq+1][g], b1 = X[2tq+8..2tq+9][g].
             let want = (x(8 * half + 2 * tq, g), x(8 * half + 2 * tq + 1, g));
             assert_eq!(got, want, "half {half} lane {l}");
         }
@@ -679,7 +623,6 @@ fn movmatrix_maps_accumulators_to_b_fragments() {
 #[test]
 fn v28_gdn_recur_full_warp_4tile_matches_sequential_fp32_across_chunks() {
     movmatrix_maps_accumulators_to_b_fragments();
-    // 64 / 256 / 512 = whole chunks, 37 = 2 chunks + 5-token tail, 250 = 15 chunks + 10-token tail.
     for (b, heads) in [
         (37usize, &[0usize, 31][..]),
         (64, &[0, 31][..]),
@@ -710,7 +653,6 @@ fn v28_gdn_recur_full_warp_4tile_matches_sequential_fp32_across_chunks() {
                 "B{b} vh{vh}: stored BF16 state rel_l2 {e_bf16:.3e}"
             );
 
-            // Same chunk algebra as V27 with only the operand roles swapped.
             let v27 = gdn_recur(&c, vh, Roles::V27);
             let d_y = rel_l2(
                 &v28.y_raw,
@@ -727,7 +669,6 @@ fn v28_gdn_recur_full_warp_4tile_matches_sequential_fp32_across_chunks() {
                 d_y < 2e-3 && d_s < 2e-3,
                 "B{b} vh{vh}: vs V27 {d_y:.3e} {d_s:.3e}"
             );
-            // Rows past B are never written.
             assert_eq!(v28.y_raw.len(), b * D);
         }
     }

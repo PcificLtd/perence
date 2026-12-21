@@ -4,28 +4,23 @@ use crate::CacheError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
-/// Default periodic SSM checkpoint stride in tokens (32 pages of 64 tokens = 2,048 tokens).
 pub const DEFAULT_SSM_CHECKPOINT_INTERVAL_TOKENS: usize = 2048;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const ROOT_NODE_ID: RadixNodeId = RadixNodeId(0);
 
-/// Deterministic chained 64-bit hash identifying a 64-token prefix page across nodes.
 pub type PageHash = u64;
 
-/// Internal handle to a node in the Hybrid RadixAttention tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RadixNodeId(pub u64);
 
-/// Deterministic chained hash for one full page of tokens given its parent page's hash.
 pub fn hash_token_page(parent_hash: PageHash, page_tokens: &[u32]) -> PageHash {
     let mut h = parent_hash ^ FNV_OFFSET_BASIS;
     for &tok in page_tokens {
         h ^= u64::from(tok);
         h = h.wrapping_mul(FNV_PRIME);
     }
-    // SplitMix64 avalanche for cross-node collision resistance
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 27;
@@ -34,7 +29,6 @@ pub fn hash_token_page(parent_hash: PageHash, page_tokens: &[u32]) -> PageHash {
     h
 }
 
-/// Computes chained `PageHash`es for all full `page_size`-token pages in `tokens`.
 pub fn compute_page_hashes(tokens: &[u32], page_size: usize) -> Vec<PageHash> {
     if page_size == 0 {
         return Vec::new();
@@ -49,24 +43,16 @@ pub fn compute_page_hashes(tokens: &[u32], page_size: usize) -> Vec<PageHash> {
     hashes
 }
 
-/// Result of matching a prompt against the Hybrid RadixAttention tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridPrefixMatch {
-    /// Number of usable matched pages up to the deepest aligned SSM checkpoint.
     pub matched_pages: usize,
-    /// Number of usable matched tokens (`matched_pages * page_size`).
     pub matched_tokens: usize,
-    /// Matched full-attention KV page IDs aligned with `ssm_checkpoint`.
     pub kv_page_ids: Vec<KvPageId>,
-    /// Deepest aligned BF16 SSM checkpoint slot ID, if any.
     pub ssm_checkpoint: Option<SsmSlotId>,
-    /// Tree node holding `ssm_checkpoint` (pass to `pin_prefix` / `unpin_prefix`).
     pub checkpoint_node_id: Option<RadixNodeId>,
-    /// Total KV pages matched even past the latest SSM checkpoint (diagnostic metric).
     pub raw_kv_matched_pages: usize,
 }
 
-/// Statistics returned by atomic LRU eviction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EvictionStats {
     pub evicted_nodes: usize,
@@ -85,7 +71,6 @@ struct RadixNode {
     children: HashMap<PageHash, RadixNodeId>,
 }
 
-/// Hybrid RadixAttention prefix tree storing full-attention KV page IDs and periodic/boundary SSM checkpoints.
 #[derive(Debug)]
 pub struct HybridRadixTree {
     page_size: usize,
@@ -143,7 +128,6 @@ impl HybridRadixTree {
         self.checkpoint_interval_tokens
     }
 
-    /// Returns true if a 1-based page index aligns with the periodic SSM checkpoint interval.
     pub fn should_checkpoint_page(&self, page_index_1based: usize) -> bool {
         page_index_1based > 0
             && (page_index_1based * self.page_size)
@@ -179,8 +163,6 @@ impl HybridRadixTree {
         }
     }
 
-    /// Inserts a sequence of page hashes, KV page IDs, and `(1-based page_index, SsmSlotId)` checkpoints.
-    /// Retains tree-owned references in both `kv_pool` and `ssm_pool`, returning the leaf `RadixNodeId`.
     pub fn insert_prefix(
         &mut self,
         page_hashes: &[PageHash],
@@ -214,7 +196,6 @@ impl HybridRadixTree {
             ckpt_map.insert(page_idx_1based - 1, slot_id);
         }
 
-        // Pre-validate all KV pages that would need retaining so insert_prefix is atomic.
         {
             let mut probe_id = ROOT_NODE_ID;
             let mut diverged = false;
@@ -280,7 +261,6 @@ impl HybridRadixTree {
                 self.next_node_id += 1;
                 let now = self.next_tick();
 
-                // Parent is no longer a leaf once we attach a child
                 if curr_id != ROOT_NODE_ID
                     && let Some(parent) = self.nodes.get(&curr_id)
                     && parent.children.is_empty()
@@ -317,9 +297,6 @@ impl HybridRadixTree {
         Ok(Some(curr_id))
     }
 
-    /// Inserts a sequence of chained `page_hashes` and externally refcounted GPU KV page IDs
-    /// (managed by [`crate::paged_slot_pool::PagedSlotPool`]) with an optional leaf SSM
-    /// checkpoint ID into the radix tree without touching CPU `KvPagePool`/`SsmStatePool`.
     pub fn insert_prefix_metadata_only(
         &mut self,
         page_hashes: &[PageHash],
@@ -398,7 +375,68 @@ impl HybridRadixTree {
         Ok(Some(curr_id))
     }
 
-    /// Finds the longest prefix match that has BOTH matched KV pages AND an aligned SSM checkpoint.
+    pub fn remove_prefix_metadata_only(
+        &mut self,
+        page_hashes: &[PageHash],
+        expected_ssm: SsmSlotId,
+    ) -> bool {
+        if page_hashes.is_empty() {
+            return false;
+        }
+        let mut curr_id = ROOT_NODE_ID;
+        let mut path = Vec::with_capacity(page_hashes.len());
+        for &hash in page_hashes {
+            let Some(child_id) = self
+                .nodes
+                .get(&curr_id)
+                .and_then(|n| n.children.get(&hash).copied())
+            else {
+                return false;
+            };
+            path.push(child_id);
+            curr_id = child_id;
+        }
+
+        let Some(leaf) = self.nodes.get_mut(&curr_id) else {
+            return false;
+        };
+        if leaf.ssm_checkpoint != Some(expected_ssm) {
+            return false;
+        }
+        leaf.ssm_checkpoint = None;
+        self.cached_ssm_checkpoints = self.cached_ssm_checkpoints.saturating_sub(1);
+
+        for node_id in path.into_iter().rev() {
+            let can_remove = self.nodes.get(&node_id).is_some_and(|n| {
+                n.children.is_empty() && n.lock_ref == 0 && n.ssm_checkpoint.is_none()
+            });
+            if !can_remove {
+                break;
+            }
+            let Some(removed) = self.nodes.remove(&node_id) else {
+                break;
+            };
+            self.evictable_leaves
+                .remove(&(removed.last_access_tick, node_id));
+            if removed.kv_page_id.is_some() {
+                self.cached_pages = self.cached_pages.saturating_sub(1);
+            }
+            if let Some(parent_id) = removed.parent
+                && let Some(parent) = self.nodes.get_mut(&parent_id)
+            {
+                parent.children.remove(&removed.page_hash);
+                if parent_id != ROOT_NODE_ID
+                    && parent.children.is_empty()
+                    && parent.lock_ref == 0
+                {
+                    self.evictable_leaves
+                        .insert((parent.last_access_tick, parent_id));
+                }
+            }
+        }
+        true
+    }
+
     pub fn match_prefix(&mut self, page_hashes: &[PageHash]) -> HybridPrefixMatch {
         let mut curr_id = ROOT_NODE_ID;
         let mut raw_kv_pages = Vec::new();
@@ -467,7 +505,6 @@ impl HybridRadixTree {
         Ok(path)
     }
 
-    /// Pins a matched node and all its ancestors so LRU eviction cannot reclaim them while in use.
     pub fn pin_prefix(&mut self, node_id: RadixNodeId) -> Result<(), CacheError> {
         let path = self.collect_path_to_root(node_id)?;
         for id in path {
@@ -484,7 +521,6 @@ impl HybridRadixTree {
         Ok(())
     }
 
-    /// Unpins a previously pinned node and all its ancestors.
     pub fn unpin_prefix(&mut self, node_id: RadixNodeId) -> Result<(), CacheError> {
         let path = self.collect_path_to_root(node_id)?;
         for &id in &path {
@@ -507,8 +543,33 @@ impl HybridRadixTree {
         Ok(())
     }
 
-    /// Atomically evicts unreferenced LRU leaves, freeing BOTH KV pages and SSM checkpoints together
-    /// until at least `target_kv_pages` and `target_ssm_slots` are reclaimed (or no evictable leaves remain).
+    fn leaf_chain_reclaims(
+        &self,
+        leaf_id: RadixNodeId,
+        want_kv: bool,
+        want_ssm: bool,
+    ) -> bool {
+        let mut cur = Some(leaf_id);
+        while let Some(id) = cur {
+            if id == ROOT_NODE_ID {
+                break;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            if node.lock_ref != 0 {
+                break;
+            }
+            if (want_kv && node.kv_page_id.is_some())
+                || (want_ssm && node.ssm_checkpoint.is_some())
+            {
+                return true;
+            }
+            cur = node.parent;
+        }
+        false
+    }
+
     pub fn evict_lru(
         &mut self,
         kv_pool: &mut KvPagePool,
@@ -520,9 +581,21 @@ impl HybridRadixTree {
         while stats.freed_kv_pages < target_kv_pages
             || stats.freed_ssm_checkpoints < target_ssm_slots
         {
-            let Some((_, leaf_id)) = self.evictable_leaves.pop_first() else {
+            let want_kv = stats.freed_kv_pages < target_kv_pages;
+            let want_ssm = stats.freed_ssm_checkpoints < target_ssm_slots;
+            let candidate = if want_kv && want_ssm {
+                self.evictable_leaves.iter().next().copied()
+            } else {
+                self.evictable_leaves
+                    .iter()
+                    .copied()
+                    .find(|&(_, id)| self.leaf_chain_reclaims(id, want_kv, want_ssm))
+            };
+            let Some(entry) = candidate else {
                 break;
             };
+            self.evictable_leaves.remove(&entry);
+            let (_, leaf_id) = entry;
             let Some(leaf) = self.nodes.remove(&leaf_id) else {
                 continue;
             };
@@ -579,7 +652,6 @@ mod tests {
         assert!(tree.should_checkpoint_page(32));
         assert!(!tree.should_checkpoint_page(31));
 
-        // 40 pages (2,560 tokens) with periodic SSM checkpoint at page 32 (2,048 tokens)
         let tokens: Vec<u32> = (0..(40 * 64) as u32).collect();
         let hashes = compute_page_hashes(&tokens, 64);
         assert_eq!(hashes.len(), 40);
@@ -595,13 +667,11 @@ mod tests {
             &mut ssm_pool,
         )
         .unwrap();
-        // Release requester's own references so tree solely owns the cached pages/checkpoint
         kv_pool.release_many(&kv_pages).unwrap();
         ssm_pool.release(ssm_ckpt_32).unwrap();
         assert_eq!(kv_pool.used_pages(), 40);
         assert_eq!(ssm_pool.used_slots(), 1);
 
-        // Query a 45-page prompt sharing the first 38 pages -> must align down to page 32's SSM checkpoint!
         let mut query_tokens = tokens[..(38 * 64)].to_vec();
         query_tokens.extend((100_000..100_000 + (7 * 64)).map(|x| x as u32));
         let query_hashes = compute_page_hashes(&query_tokens, 64);
@@ -620,7 +690,6 @@ mod tests {
         let (mut kv_pool, mut ssm_pool) = make_pools(64 * 16, 4);
         let mut tree = HybridRadixTree::new(64, 256).unwrap();
 
-        // Branch A (older): 4 pages + SSM checkpoint at page 4
         let tokens_a: Vec<u32> = (0..256).collect();
         let hashes_a = compute_page_hashes(&tokens_a, 64);
         let pages_a = kv_pool.allocate_pages(4).unwrap();
@@ -630,7 +699,6 @@ mod tests {
         kv_pool.release_many(&pages_a).unwrap();
         ssm_pool.release(ssm_a).unwrap();
 
-        // Branch B (newer): 4 pages + SSM checkpoint at page 4
         let tokens_b: Vec<u32> = (10_000..10_256).collect();
         let hashes_b = compute_page_hashes(&tokens_b, 64);
         let pages_b = kv_pool.allocate_pages(4).unwrap();
@@ -642,7 +710,6 @@ mod tests {
         kv_pool.release_many(&pages_b).unwrap();
         ssm_pool.release(ssm_b).unwrap();
 
-        // Touch Branch A so Branch B becomes LRU, then pin Branch B so ONLY Branch A can be evicted!
         let match_a = tree.match_prefix(&hashes_a);
         assert_eq!(match_a.matched_pages, 4);
         tree.pin_prefix(leaf_b).unwrap();
@@ -653,16 +720,13 @@ mod tests {
         assert_eq!(kv_pool.used_pages(), 4);
         assert_eq!(ssm_pool.used_slots(), 1);
 
-        // Branch A is gone, Branch B is intact
         assert_eq!(tree.match_prefix(&hashes_a).matched_pages, 0);
         assert_eq!(tree.match_prefix(&hashes_b).matched_pages, 4);
 
-        // Trying to evict while Branch B is still pinned frees nothing
         let stats_pinned = tree.evict_lru(&mut kv_pool, &mut ssm_pool, 4, 1).unwrap();
         assert_eq!(stats_pinned.freed_kv_pages, 0);
         assert_eq!(stats_pinned.freed_ssm_checkpoints, 0);
 
-        // After unpinning Branch B, eviction frees the remaining 4 KV pages + 1 SSM checkpoint
         tree.unpin_prefix(leaf_b).unwrap();
         let stats_unpinned = tree.evict_lru(&mut kv_pool, &mut ssm_pool, 4, 1).unwrap();
         assert_eq!(stats_unpinned.freed_kv_pages, 4);
@@ -676,13 +740,12 @@ mod tests {
         let (mut kv_pool, mut ssm_pool) = make_pools(64 * 8, 4);
         let mut tree = HybridRadixTree::new(64, 256).unwrap();
 
-        let tokens: Vec<u32> = (0..192).collect(); // 3 pages
+        let tokens: Vec<u32> = (0..192).collect();
         let hashes = compute_page_hashes(&tokens, 64);
         let valid_pages = kv_pool.allocate_pages(2).unwrap();
         let invalid_page = KvPageId(999);
         let bad_pages = vec![valid_pages[0], valid_pages[1], invalid_page];
 
-        // Page 2 is invalid: insert_prefix must fail atomically without inserting pages 0..1 or bumping refcounts!
         assert!(
             tree.insert_prefix(&hashes, &bad_pages, &[], &mut kv_pool, &mut ssm_pool)
                 .is_err()
@@ -692,7 +755,6 @@ mod tests {
         assert_eq!(kv_pool.refcount(valid_pages[0]).unwrap(), 1);
         assert_eq!(kv_pool.refcount(valid_pages[1]).unwrap(), 1);
 
-        // Similarly, invalid SSM checkpoint slot on page 3 must leave pages 0..2 untouched!
         let p2 = kv_pool.allocate_page().unwrap();
         let good_pages = vec![valid_pages[0], valid_pages[1], p2];
         assert!(
@@ -709,5 +771,69 @@ mod tests {
         for &p in &good_pages {
             assert_eq!(kv_pool.refcount(p).unwrap(), 1);
         }
+    }
+
+    #[test]
+    fn evict_lru_preserves_older_kv_only_branch_when_only_ssm_slot_needed() {
+        let (mut kv_pool, mut ssm_pool) = make_pools(64 * 16, 4);
+        let mut tree = HybridRadixTree::new(64, 256).unwrap();
+
+        let tokens_kv: Vec<u32> = (0..128).collect();
+        let hashes_kv = compute_page_hashes(&tokens_kv, 64);
+        let pages_kv = kv_pool.allocate_pages(2).unwrap();
+        tree.insert_prefix(&hashes_kv, &pages_kv, &[], &mut kv_pool, &mut ssm_pool)
+            .unwrap();
+        kv_pool.release_many(&pages_kv).unwrap();
+
+        let tokens_ssm: Vec<u32> = (10_000..10_256).collect();
+        let hashes_ssm = compute_page_hashes(&tokens_ssm, 64);
+        let pages_ssm = kv_pool.allocate_pages(4).unwrap();
+        let ssm_slot = ssm_pool.allocate(SsmSlotRole::PrefixCheckpoint).unwrap();
+        tree.insert_prefix(
+            &hashes_ssm,
+            &pages_ssm,
+            &[(4, ssm_slot)],
+            &mut kv_pool,
+            &mut ssm_pool,
+        )
+        .unwrap();
+        kv_pool.release_many(&pages_ssm).unwrap();
+        ssm_pool.release(ssm_slot).unwrap();
+
+        let stats = tree.evict_lru(&mut kv_pool, &mut ssm_pool, 0, 1).unwrap();
+        assert_eq!(stats.freed_ssm_checkpoints, 1);
+        assert_eq!(
+            tree.match_prefix(&hashes_kv).raw_kv_matched_pages,
+            2,
+            "older KV-only branch must remain warm when only an SSM slot was needed"
+        );
+        assert_eq!(tree.match_prefix(&hashes_ssm).matched_pages, 0);
+    }
+
+    #[test]
+    fn remove_prefix_metadata_only_prunes_empty_nodes_without_leaking_ancestors() {
+        let mut tree = HybridRadixTree::new(16, 1024).unwrap();
+        let tokens_a: Vec<u32> = (0..64).collect();
+        let tokens_b: Vec<u32> = (0..32).chain(1000..1032).collect();
+        let hashes_a = compute_page_hashes(&tokens_a, 16);
+        let hashes_b = compute_page_hashes(&tokens_b, 16);
+        let pages: Vec<KvPageId> = (0..4).map(KvPageId).collect();
+
+        tree.insert_prefix_metadata_only(&hashes_a, &pages, Some(SsmSlotId(1)))
+            .unwrap();
+        tree.insert_prefix_metadata_only(&hashes_b, &pages, Some(SsmSlotId(2)))
+            .unwrap();
+        assert_eq!(tree.cached_ssm_checkpoints(), 2);
+
+        assert!(tree.remove_prefix_metadata_only(&hashes_a, SsmSlotId(1)));
+        assert_eq!(tree.cached_ssm_checkpoints(), 1);
+        assert_eq!(tree.match_prefix(&hashes_a).ssm_checkpoint, None);
+        assert_eq!(
+            tree.match_prefix(&hashes_b).ssm_checkpoint,
+            Some(SsmSlotId(2))
+        );
+        assert!(tree.remove_prefix_metadata_only(&hashes_b, SsmSlotId(2)));
+        assert_eq!(tree.cached_ssm_checkpoints(), 0);
+        assert_eq!(tree.cached_pages(), 0);
     }
 }

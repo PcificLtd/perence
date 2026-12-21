@@ -1,7 +1,3 @@
-//! Exact Qwen3-VL / Qwen4 Vision preprocessing (smart resize, merge-block patchification,
-//! bilinear position embedding interpolation, 2D RoPE) and (`#[cfg(feature = "cuda")]`) the
-//! 27-block Blackwell GPU ViT encoder.
-
 use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,7 +8,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use image::imageops::FilterType;
 
-/// Exact Qwen4 `vision_config` architectural constants (`Qwen3VLMoeVisionModel`).
 pub const VIT_DEPTH: usize = 27;
 pub const VIT_HIDDEN_SIZE: usize = 1152;
 pub const VIT_INTERMEDIATE_SIZE: usize = 4304;
@@ -26,45 +21,26 @@ pub const VIT_NUM_POS_EMBED: usize = 2304;
 pub const VIT_POS_GRID_SIZE: usize = 48;
 pub const VIT_OUT_HIDDEN_SIZE: usize = 2048;
 
-/// Flattened input patch dimension: `3 * 2 * 16 * 16 = 1536`.
 pub const VIT_PATCH_DIM: usize =
     VIT_IN_CHANNELS * VIT_TEMPORAL_PATCH_SIZE * VIT_PATCH_SIZE * VIT_PATCH_SIZE;
-/// 2D RoPE half-head dimension: `head_dim / 2 = 36` (`[18_h, 18_w]`).
 pub const VIT_ROPE_HALF_DIM: usize = VIT_HEAD_DIM / 2;
-/// 2D RoPE per-axis frequency count: `head_dim / 4 = 18`.
 pub const VIT_ROPE_AXIS_DIM: usize = VIT_HEAD_DIM / 4;
-/// 2D RoPE base frequency (`VisionRotaryEmbedding`).
 pub const VIT_ROPE_THETA: f64 = 10_000.0;
-/// Smart-resize pixel alignment factor: `patch_size * spatial_merge_size = 32`.
 pub const VIT_SMART_RESIZE_FACTOR: u32 = (VIT_PATCH_SIZE * VIT_SPATIAL_MERGE_SIZE) as u32;
-/// Default minimum total pixels (`256 * 256 = 65_536`).
 pub const VIT_DEFAULT_MIN_PIXELS: u64 = 65_536;
-/// Default maximum total pixels (`1024 * 1024 = 1_048_576`, `<= 4096` patches / `1024` LLM tokens).
 pub const VIT_DEFAULT_MAX_PIXELS: u64 = 1_048_576;
 
-/// CPU-preprocessed image ready for Qwen3-VL / Qwen4 ViT encoding.
 #[derive(Debug, Clone)]
 pub struct PreprocessedImage {
-    /// Fast 64-bit word hash over the compressed input image bytes (`< 0.05 ms` vs 18-55 ms
-    /// byte-by-byte FNV-1a over 75 MB of `patches_f32`).
     pub content_hash: u64,
-    /// Grid `(t=1, grid_h, grid_w)` where `grid_h` and `grid_w` are even multiples of `spatial_merge_size = 2`.
     pub grid_thw: (usize, usize, usize),
-    /// Number of patches `t * grid_h * grid_w`.
     pub num_patches: usize,
-    /// Number of merged LLM visual tokens `t * (grid_h / 2) * (grid_w / 2)`.
     pub num_merged_tokens: usize,
-    /// Flattened patches in exact Qwen3-VL `(bh, bw, mh, mw)` merge-block order:
-    /// shape `[num_patches, 1536]` where each patch is `[c=3, tp=2, ph=16, pw=16]` normalized `(px/255.0 - 0.5) / 0.5`.
     pub patches_f32: Vec<f32>,
-    /// 2D RoPE cosine table `[num_patches, 36]` (`[cos_h(18), cos_w(18)]`, `theta = 10000.0`).
     pub rope_cos: Vec<f32>,
-    /// 2D RoPE sine table `[num_patches, 36]` (`[sin_h(18), sin_w(18)]`, `theta = 10000.0`).
     pub rope_sin: Vec<f32>,
 }
 
-/// Fast deterministic 64-bit word-at-a-time hash over raw image bytes (SplitMix64/Wyhash-style
-/// avalanche mixer, ~8 bytes/iteration, `< 0.05 ms` on 1 MiB JPEG payloads).
 pub fn fast_content_hash64(bytes: &[u8]) -> u64 {
     const K1: u64 = 0x9e37_79b9_7f4a_7c15;
     const K2: u64 = 0xbf58_476d_1ce4_e5b9;
@@ -86,7 +62,6 @@ pub fn fast_content_hash64(bytes: &[u8]) -> u64 {
         }
         h = (h ^ tail.wrapping_mul(K2)).rotate_left(27).wrapping_mul(K3);
     }
-    // Final SplitMix64 avalanche.
     h ^= h >> 30;
     h = h.wrapping_mul(K2);
     h ^= h >> 27;
@@ -200,11 +175,6 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
     }
 }
 
-/// FIPS 180-4 SHA-256 over the raw (still compressed) image bytes.
-///
-/// Computed BEFORE decoding so an L3 vision-cache hit skips the image decode and CatmullRom
-/// resize entirely. 256 bits makes accidental collisions between different images practically
-/// impossible, unlike the 64-bit [`fast_content_hash64`].
 pub fn hash_image_bytes_sha256(bytes: &[u8]) -> [u8; 32] {
     let mut state: [u32; 8] = [
         0x6a09_e667,
@@ -220,7 +190,6 @@ pub fn hash_image_bytes_sha256(bytes: &[u8]) -> [u8; 32] {
     for block in &mut blocks {
         sha256_compress(&mut state, block);
     }
-    // Padding: 0x80, zeros, then the 64-bit big-endian bit length (one or two final blocks).
     let rem = blocks.remainder();
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
@@ -239,29 +208,21 @@ pub fn hash_image_bytes_sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Lowercase 64-character hex encoding of a SHA-256 digest.
 pub fn sha256_hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// URL prefix for hash-only image references whose embedding is already in the L3 vision cache.
 pub const PERENCE_SHA256_PREFIX: &str = "perence-sha256:";
 
-/// Default HTTPS image byte cap (16 MiB).
 pub const DEFAULT_MAX_HTTPS_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
-/// One resolved OpenAI `image_url`, hashed before any decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VisionImageInput {
-    /// Raw compressed image bytes (from `data:`, `file://`, local path, or `https://`) plus their
-    /// SHA-256, so the caller can probe its L3 cache before paying for decode + resize.
     Bytes { sha256: [u8; 32], bytes: Vec<u8> },
-    /// `perence-sha256:<64 hex>`: the client asserts the embedding is cached; zero bytes decoded.
     HashRef([u8; 32]),
 }
 
 impl VisionImageInput {
-    /// SHA-256 cache key of this image.
     pub fn sha256(&self) -> [u8; 32] {
         match self {
             Self::Bytes { sha256, .. } => *sha256,
@@ -270,25 +231,13 @@ impl VisionImageInput {
     }
 }
 
-/// Which remote image URLs may be fetched. HTTPS is off by default because fetching arbitrary
-/// URLs from the server is a server-side request forgery risk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisionUrlPolicy {
-    /// Enables `https://` image URLs (`QWEN4_ALLOW_HTTPS_IMAGES=1`).
     pub allow_https: bool,
-    /// Host suffixes allowed for HTTPS (`QWEN4_HTTPS_IMAGE_HOSTS`, comma separated); empty means
-    /// any host once `allow_https` is on.
     pub allowed_host_suffixes: Vec<String>,
-    /// Whole-transfer timeout for one HTTPS image.
     pub https_timeout: Duration,
-    /// Maximum HTTPS image size in bytes; larger downloads are aborted.
     pub max_https_bytes: usize,
-    /// Allow reading local filesystem images (`file://` or bare path). Off by default so HTTP
-    /// callers cannot read arbitrary host files; opt in with `QWEN4_ALLOW_LOCAL_IMAGES=1` AND
-    /// at least one allowlisted directory in [`Self::allowed_local_dirs`].
     pub allow_local_files: bool,
-    /// Canonical directory roots from which local images may be read when
-    /// [`Self::allow_local_files`] is enabled (`QWEN4_LOCAL_IMAGE_DIRS`, comma separated).
     pub allowed_local_dirs: Vec<std::path::PathBuf>,
 }
 
@@ -306,8 +255,6 @@ impl Default for VisionUrlPolicy {
 }
 
 impl VisionUrlPolicy {
-    /// Reads `QWEN4_ALLOW_HTTPS_IMAGES`, `QWEN4_HTTPS_IMAGE_HOSTS`,
-    /// `QWEN4_ALLOW_LOCAL_IMAGES`, and `QWEN4_LOCAL_IMAGE_DIRS`.
     pub fn from_env() -> Self {
         let allow = std::env::var("QWEN4_ALLOW_HTTPS_IMAGES").ok();
         let hosts = std::env::var("QWEN4_HTTPS_IMAGE_HOSTS").ok();
@@ -321,13 +268,10 @@ impl VisionUrlPolicy {
         )
     }
 
-    /// Builds a policy from raw HTTPS env values (`1`/`true`/`yes`/`on` enable HTTPS).
-    /// Local filesystem image reads stay disabled.
     pub fn from_env_values(allow_https: Option<&str>, hosts: Option<&str>) -> Self {
         Self::from_env_values_with_local(allow_https, hosts, None, None)
     }
 
-    /// Builds a policy from raw HTTPS and local-file env values.
     pub fn from_env_values_with_local(
         allow_https: Option<&str>,
         hosts: Option<&str>,
@@ -366,9 +310,6 @@ impl VisionUrlPolicy {
         }
     }
 
-    /// Validates a local filesystem path against [`Self::allow_local_files`] and
-    /// [`Self::allowed_local_dirs`], canonicalizing both sides so `..` segments and symlinks
-    /// cannot escape the allowlisted directory roots.
     pub fn resolve_allowed_local_path(&self, raw_path: &str) -> anyhow::Result<std::path::PathBuf> {
         if !self.allow_local_files {
             bail!(
@@ -393,8 +334,6 @@ impl VisionUrlPolicy {
         Ok(canon)
     }
 
-    /// `true` when `url`'s host equals or is a subdomain of an allowlisted suffix (or the list
-    /// is empty).
     pub fn https_host_allowed(&self, url: &str) -> bool {
         let Some(host) = https_url_host(url) else {
             return false;
@@ -409,7 +348,6 @@ impl VisionUrlPolicy {
     }
 }
 
-/// Extracts the lowercase host of an `https://` URL, dropping userinfo and port.
 fn https_url_host(url: &str) -> Option<String> {
     let rest = url.trim().strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -434,9 +372,6 @@ fn parse_sha256_ref(prefix: &str, hex: &str) -> anyhow::Result<[u8; 32]> {
     Ok(digest)
 }
 
-/// Downloads an HTTPS image through the system `curl` (no TLS stack is linked into this crate),
-/// restricted to the HTTPS protocol, no redirects, `policy.https_timeout`, and
-/// `policy.max_https_bytes`.
 fn fetch_https_image(url: &str, policy: &VisionUrlPolicy) -> anyhow::Result<Vec<u8>> {
     let timeout_secs = policy.https_timeout.as_secs().max(1).to_string();
     let cap = policy.max_https_bytes;
@@ -480,10 +415,6 @@ fn fetch_https_image(url: &str, policy: &VisionUrlPolicy) -> anyhow::Result<Vec<
     Ok(bytes)
 }
 
-/// Resolves an OpenAI `image_url` into [`VisionImageInput`] without decoding the image:
-/// - `perence-sha256:<64 hex>` (or any prefix in `extra_prefixes`) -> [`VisionImageInput::HashRef`]
-/// - `data:image/...;base64,...`, `file://`, local path, or (when `policy` allows) `https://`
-///   -> [`VisionImageInput::Bytes`] with the SHA-256 of the raw bytes.
 pub fn resolve_image_input_with_aliases(
     url: &str,
     policy: &VisionUrlPolicy,
@@ -502,7 +433,6 @@ pub fn resolve_image_input_with_aliases(
     })
 }
 
-/// Resolves an OpenAI `image_url` into [`VisionImageInput`] with default `perence-sha256:` support.
 pub fn resolve_image_input(
     url: &str,
     policy: &VisionUrlPolicy,
@@ -510,15 +440,11 @@ pub fn resolve_image_input(
     resolve_image_input_with_aliases(url, policy, &[])
 }
 
-/// `true` when `(height, width)` are positive multiples of [`VIT_SMART_RESIZE_FACTOR`] (`32` =
-/// `16 px` ViT patch x `2` spatial merge), the only sizes the ViT patch grid accepts.
 pub fn is_vit_aligned(height: u32, width: u32) -> bool {
     let factor = VIT_SMART_RESIZE_FACTOR;
     height > 0 && width > 0 && height.is_multiple_of(factor) && width.is_multiple_of(factor)
 }
 
-/// Converts `f32` to BF16 bits with round-to-nearest-even (NaN stays NaN), halving the size of
-/// cached vision embeddings.
 #[inline]
 pub fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -529,19 +455,14 @@ pub fn f32_to_bf16(v: f32) -> u16 {
     ((bits + rounding_bias) >> 16) as u16
 }
 
-/// Packs an `f32` embedding into BF16 bits for the L3 vision cache.
 pub fn f32_slice_to_bf16(src: &[f32]) -> Vec<u16> {
     src.iter().map(|&v| f32_to_bf16(v)).collect()
 }
 
-/// Expands BF16 bits from the L3 vision cache back to `f32`.
 pub fn bf16_slice_to_f32(src: &[u16]) -> Vec<f32> {
     src.iter().map(|&b| bf16_to_f32(b)).collect()
 }
 
-/// Exact `Qwen2VLImageProcessorFast` smart resize:
-/// Rounds `(height, width)` to multiples of `factor` (typically `32 = patch_size * merge_size`),
-/// clamping total pixels to `[min_pixels, max_pixels]` while preserving aspect ratio.
 pub fn smart_resize(
     height: u32,
     width: u32,
@@ -571,7 +492,6 @@ pub fn smart_resize(
     (h_bar as u32, w_bar as u32)
 }
 
-/// Returns `true` when `bytes` begins with the JPEG Start-Of-Image (`FF D8 FF`) marker.
 pub fn is_jpeg_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
 }
@@ -588,9 +508,6 @@ fn catmull_rom_weight(x: f32) -> f32 {
     }
 }
 
-/// Exact CPU numerical reference for `vit_resize_norm_patchify_rgb_v35_sm120` (Catmull-Rom
-/// bicubic resize to `smart_resize(..., max_pixels)` + `(px / 255.0 - 0.5) / 0.5` normalization +
-/// `tp = 2` duplicate + `(bh, bw, mh, mw)` merge-block transpose directly from interleaved RGB).
 pub fn gpu_resize_norm_patchify_rgb_ref(
     src_rgb: &[u8],
     src_h: u32,
@@ -706,7 +623,6 @@ pub fn gpu_resize_norm_patchify_rgb_ref(
     })
 }
 
-/// Decodes raw image bytes (PNG/JPEG/WebP/GIF via `image` crate) and builds [`PreprocessedImage`].
 pub fn preprocess_image_bytes(bytes: &[u8], max_pixels: u64) -> anyhow::Result<PreprocessedImage> {
     if bytes.is_empty() {
         bail!("image byte payload is empty");
@@ -759,9 +675,6 @@ pub fn preprocess_image_bytes(bytes: &[u8], max_pixels: u64) -> anyhow::Result<P
     let raw_rgb = resized.as_raw();
     let img_w = new_w as usize;
 
-    // Normalize with mean=0.5, std=0.5: (px / 255.0 - 0.5) / 0.5.
-    // Single-image frame is tiled across temporal_patch_size = 2 identical frames.
-    // Patch order: (bh, bw, mh, mw); per-patch layout: [c=3, tp=2, ph=16, pw=16].
     let mut patches_f32 = Vec::with_capacity(num_patches * VIT_PATCH_DIM);
     let spatial_patch_area = VIT_PATCH_SIZE * VIT_PATCH_SIZE;
 
@@ -780,7 +693,6 @@ pub fn preprocess_image_bytes(bytes: &[u8], max_pixels: u64) -> anyhow::Result<P
                                 patches_f32.push(((px as f32) / 255.0 - 0.5) / 0.5);
                             }
                         }
-                        // Duplicate identical frame for tp = 1..VIT_TEMPORAL_PATCH_SIZE.
                         for _ in 1..VIT_TEMPORAL_PATCH_SIZE {
                             patches_f32.extend_from_within(start..start + spatial_patch_area);
                         }
@@ -804,17 +716,10 @@ pub fn preprocess_image_bytes(bytes: &[u8], max_pixels: u64) -> anyhow::Result<P
     })
 }
 
-/// Decodes an OpenAI `image_url` string under [`VisionUrlPolicy::from_env`]; see
-/// [`load_image_from_url_with_policy`].
 pub fn load_image_from_url(url: &str) -> anyhow::Result<Vec<u8>> {
     load_image_from_url_with_policy(url, &VisionUrlPolicy::from_env())
 }
 
-/// Decodes an OpenAI `image_url` string:
-/// - `data:image/...;base64,<b64>` -> base64 decode
-/// - `file://<path>` or existing local path -> `std::fs::read`
-/// - `https://...` -> bounded download when `policy` allows it
-/// - Rejects `perence-sha256:` refs (no bytes to return) and unsupported schemes cleanly.
 pub fn load_image_from_url_with_policy(
     url: &str,
     policy: &VisionUrlPolicy,
@@ -919,15 +824,9 @@ where
     if len == 1 {
         return Ok(vec![f(0)?]);
     }
-    // Bound all concurrent image preprocessing across all HTTP requests to the global 8..=10
-    // A725 efficiency-core pool, eliminating the 32x20 = 640-thread storm and keeping X925
-    // P-cores (and the pinned GPU worker core) uncontested.
     qwen4_core::thread_affinity::vision_ecore_pool().parallel_try_map(len, f)
 }
 
-/// Decodes, smart-resizes, normalizes, patchifies, and computes 2D RoPE for multiple raw image
-/// byte payloads. Uses scoped OS threads (`std::thread::scope`) when `images.len() > 1` while
-/// preserving exact deterministic output order and bit-for-bit identical values vs sequential.
 pub fn preprocess_images_bytes_parallel<T: AsRef<[u8]> + Sync>(
     images: &[T],
     max_pixels: u64,
@@ -938,9 +837,6 @@ pub fn preprocess_images_bytes_parallel<T: AsRef<[u8]> + Sync>(
     })
 }
 
-/// Loads (`data:image/...;base64,...` or local file path) and preprocesses multiple OpenAI
-/// `image_url` strings in parallel when `urls.len() > 1`, preserving exact deterministic output
-/// order and bit-for-bit identical pixel/patch outputs vs sequential processing.
 pub fn preprocess_image_urls_parallel<S: AsRef<str> + Sync>(
     urls: &[S],
     max_pixels: u64,
@@ -953,9 +849,6 @@ pub fn preprocess_image_urls_parallel<S: AsRef<str> + Sync>(
     })
 }
 
-/// Computes exact Qwen3-VL `fast_pos_embed_interpolate_from_list` bilinear interpolation from
-/// `pos_embed_bf16_u16` (`[2304, 1152]` BF16 raw values as `u16` little-endian) for `(t, h, w)`,
-/// returning `[t * h * w, 1152]` F32 in `(bh, bw, mh, mw)` merge-block order.
 pub fn interpolate_pos_embed(
     pos_embed_bf16_u16: &[u16],
     grid_thw: (usize, usize, usize),
@@ -1047,9 +940,6 @@ pub fn interpolate_pos_embed(
     out
 }
 
-/// Computes concatenated bilinear position embeddings for multiple image grids, parallelizing
-/// across grids with `std::thread::scope` when `grids.len() > 1` while preserving exact
-/// deterministic concatenation order and bit-for-bit identical F32 values vs sequential.
 pub fn interpolate_pos_embed_batch(
     pos_embed_bf16_u16: &[u16],
     grids: &[(usize, usize, usize)],
@@ -1074,8 +964,6 @@ pub fn interpolate_pos_embed_batch(
     all
 }
 
-/// Computes 2D RoPE `(cos, sin)` tables of length `t * h * w * 36` (`[cos_h(18), cos_w(18)]`,
-/// `theta = 10000.0`) in `(bh, bw, mh, mw)` merge-block order (matching `RotaryPosMixin::rot_pos_ids`).
 pub fn compute_vit_2d_rope(grid_thw: (usize, usize, usize)) -> (Vec<f32>, Vec<f32>) {
     let (t, h, w) = grid_thw;
     assert!(
@@ -1127,13 +1015,11 @@ pub fn compute_vit_2d_rope(grid_thw: (usize, usize, usize)) -> (Vec<f32>, Vec<f3
     (cos_tbl, sin_tbl)
 }
 
-/// Expands BF16 bits to `f32` (exact).
 #[inline]
 pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-/// Canonical specification of one BF16 `model.visual.*` tensor bundled inside `.q4bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VitTensorSpec {
     pub name: String,
@@ -1146,7 +1032,6 @@ impl VitTensorSpec {
     }
 }
 
-/// Returns all 333 BF16 `model.visual.*` tensors in exact execution order for `.q4bin` bundling.
 pub fn vit_tensor_specs() -> Vec<VitTensorSpec> {
     const VIT_QKV_DIM: usize = VIT_HIDDEN_SIZE * 3;
     const VIT_MERGER_HIDDEN_SIZE: usize =
@@ -1214,8 +1099,6 @@ pub fn vit_tensor_specs() -> Vec<VitTensorSpec> {
     specs
 }
 
-/// Returns `true` when `header` contains all 333 bundled `model.visual.*` BF16 tensors with exact
-/// byte lengths, enabling zero-copy `VisionEncoderGpu::from_flat_weights`.
 pub fn flat_header_has_vision(header: &qwen4_weights::FlatImageHeader) -> bool {
     let by_name: std::collections::HashMap<&str, u64> = header
         .tensors
@@ -1227,8 +1110,6 @@ pub fn flat_header_has_vision(header: &qwen4_weights::FlatImageHeader) -> bool {
         .all(|spec| by_name.get(spec.name.as_str()) == Some(&(spec.byte_len() as u64)))
 }
 
-/// Computes `(grid_dim, block_dim)` for ViT 2D-RoPE attention (`vit_2d_rope_attn_bf16_sm120` vs
-/// `vit_2d_rope_attn_f32`).
 pub fn vit_attn_launch_config(
     num_patches: usize,
     use_bf16_sm120: bool,
@@ -1243,11 +1124,8 @@ pub fn vit_attn_launch_config(
     }
 }
 
-/// 256-byte sub-region alignment inside the single reusable ViT pinned H2D staging buffer.
 pub const VIT_PACKED_INPUT_ALIGN: usize = 256;
 
-/// 256-byte-aligned byte layout of all per-request ViT host inputs packed into ONE contiguous
-/// reusable `PinnedHostBuffer` and uploaded via a single async `cuMemcpyHtoDAsync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VitPackedInputLayout {
     pub patches_offset: usize,
@@ -1265,9 +1143,6 @@ pub struct VitPackedInputLayout {
     pub total_bytes: usize,
 }
 
-/// Computes per-image prefix patch offsets (`[0, t0*h0*w0, ...]`, length `grids.len() + 1`)
-/// for `vit_pos_embed_interp_bf16_sm120` (handles both single-frame `t == 1` and multi-frame
-/// `t > 1` inputs cleanly).
 pub fn compute_img_patch_offsets(grids: &[(usize, usize, usize)]) -> Vec<i32> {
     let mut offsets = Vec::with_capacity(grids.len() + 1);
     let mut running = 0i32;
@@ -1279,12 +1154,10 @@ pub fn compute_img_patch_offsets(grids: &[(usize, usize, usize)]) -> Vec<i32> {
     offsets
 }
 
-/// Launch grid `(16, ceil(N / 64), 1)` for `vit_2d_rope_attn_tc_bf16_sm120` (`Br = 64`, 16 heads).
 pub fn vit_tc_attn_grid(num_patches: usize) -> (u32, u32, u32) {
     (16, num_patches.div_ceil(64).max(1) as u32, 1)
 }
 
-/// Launch grid for vectorized `uint4` pure-BF16 `vit_bias_gelu_bf16_sm120` (`Block = 256`).
 pub fn vit_bias_gelu_bf16_grid(m: usize, n_out: usize) -> (u32, u32, u32) {
     let work_items = if n_out.is_multiple_of(8) {
         m * (n_out / 8)
@@ -1300,8 +1173,6 @@ impl VitPackedInputLayout {
         n.div_ceil(VIT_PACKED_INPUT_ALIGN) * VIT_PACKED_INPUT_ALIGN
     }
 
-    /// Computes exact 256-byte-aligned byte offsets for `(patches, cos, sin, cu_seqlens,
-    /// grid_thw[, pos_embed])` inside one contiguous staging & device input buffer.
     pub fn compute(
         total_patches: usize,
         cu_seqlens_len: usize,
@@ -1343,9 +1214,6 @@ impl VitPackedInputLayout {
     }
 }
 
-/// Packs `(patches, cos, sin, cu_seqlens, grid_thw[, pos_embed])` directly from borrowed
-/// `&[&PreprocessedImage]` into ONE contiguous staging buffer (`dst[..layout.total_bytes]`) with
-/// zero intermediate multi-image `Vec<f32>` concatenations.
 pub fn pack_vit_inputs_into(
     layout: &VitPackedInputLayout,
     images: &[&PreprocessedImage],
@@ -1362,7 +1230,6 @@ pub fn pack_vit_inputs_into(
 
     #[inline]
     fn f32_bytes(values: &[f32]) -> &[u8] {
-        // SAFETY: `f32` has no padding bytes and target platforms (x86_64/aarch64) are little-endian.
         unsafe {
             std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
         }
@@ -1370,7 +1237,6 @@ pub fn pack_vit_inputs_into(
 
     #[inline]
     fn i32_bytes(values: &[i32]) -> &[u8] {
-        // SAFETY: `i32` has no padding bytes and target platforms (x86_64/aarch64) are little-endian.
         unsafe {
             std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
         }
@@ -1422,8 +1288,6 @@ pub fn pack_vit_inputs_into(
 #[cfg(feature = "cuda")]
 pub use cuda_vit::{V9VitFastKernels, VisionEncoderGpu};
 
-/// Quantizes a BF16 weight matrix to per-tensor FP8 E4M3 (`scale = max(absmax / 448.0, 1e-12)`),
-/// cutting the 0.89 GB ViT linear weights in half to ~0.45 GB for 214 TFLOPS Blackwell FP8 GEMMs.
 pub fn quantize_bf16_to_fp8_e4m3_per_tensor(bf16_words: &[u16]) -> (Vec<u8>, f32) {
     let mut absmax = 0.0f32;
     for &w in bf16_words {
@@ -1442,7 +1306,6 @@ pub fn quantize_bf16_to_fp8_e4m3_per_tensor(bf16_words: &[u16]) -> (Vec<u8>, f32
     (out, scale)
 }
 
-/// Returns `true` when `(m, n, k)` satisfy Blackwell cuBLASLt FP8 E4M3 16-element alignment.
 #[inline]
 pub fn vit_fp8_gemm_shape_supported(m: i32, n: i32, k: i32) -> bool {
     m > 0 && n > 0 && k > 0 && m % 16 == 0 && n % 16 == 0 && k % 16 == 0
@@ -1501,7 +1364,6 @@ mod cuda_vit {
     ) -> c_int;
     type CublasDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
-    /// Optional cuBLASLt FP8 E4M3 Tensor Core GEMM runner (214 TFLOPS on GB10, 2x BF16 rate).
     struct CublasLtFp8VisionGemm {
         lib: *mut c_void,
         handle: *mut c_void,
@@ -1534,7 +1396,6 @@ mod cuda_vit {
         destroy_handle: unsafe extern "C" fn(*mut c_void) -> c_int,
     }
 
-    // SAFETY: cuBLASLt handle & workspace are owned exclusively by `VisionEncoderGpu` and serialized.
     unsafe impl Send for CublasLtFp8VisionGemm {}
     unsafe impl Sync for CublasLtFp8VisionGemm {}
 
@@ -1549,7 +1410,6 @@ mod cuda_vit {
                 let Ok(c) = CString::new(cand) else {
                     continue;
                 };
-                // SAFETY: Valid NUL-terminated library soname.
                 lib = unsafe { dlopen(c.as_ptr(), 1) };
                 if !lib.is_null() {
                     break;
@@ -1593,7 +1453,6 @@ mod cuda_vit {
                     return None;
                 }
             };
-            // SAFETY: Loaded symbols match NVIDIA cuBLASLt 13.0 C ABI.
             unsafe {
                 let create: unsafe extern "C" fn(*mut *mut c_void) -> c_int =
                     std::mem::transmute(p_create);
@@ -1619,8 +1478,6 @@ mod cuda_vit {
             }
         }
 
-        /// Computes row-major `Y[n, m] (out_dtype) = X_fp8[n, k] @ W_fp8[m, k]^T * (s_w * s_x)`
-        /// using Blackwell cuBLASLt FP8 E4M3 Tensor Cores (`CUDA_R_8F_E4M3 = 28`).
         fn gemm_fp8(
             &self,
             stream: *mut c_void,
@@ -1723,7 +1580,6 @@ mod cuda_vit {
                 Ok(())
             })();
 
-            // SAFETY: Clean up all created cuBLASLt descriptors regardless of matmul status.
             unsafe {
                 if !c_lay.is_null() {
                     let _ = (self.destroy_matrix_layout)(c_lay);
@@ -1747,7 +1603,6 @@ mod cuda_vit {
             unsafe extern "C" {
                 fn dlclose(handle: *mut c_void) -> c_int;
             }
-            // SAFETY: Handle and dlopen library are owned by `self`.
             unsafe {
                 if !self.handle.is_null() {
                     let _ = (self.destroy_handle)(self.handle);
@@ -1787,7 +1642,6 @@ mod cuda_vit {
         destroy: Option<CublasDestroyFn>,
     }
 
-    // SAFETY: cuBLAS handle is synchronized via CUDA streams and used under serialized calls.
     unsafe impl Send for CublasVisionGemm {}
     unsafe impl Sync for CublasVisionGemm {}
 
@@ -1800,7 +1654,6 @@ mod cuda_vit {
             let mut lib = ptr::null_mut();
             for cand in ["libcublas.so.12", "libcublas.so.13", "libcublas.so"] {
                 let c = CString::new(cand).context("invalid library name")?;
-                // SAFETY: `c` is a valid NUL-terminated library soname.
                 lib = unsafe { dlopen(c.as_ptr(), RTLD_LAZY) };
                 if !lib.is_null() {
                     break;
@@ -1819,7 +1672,6 @@ mod cuda_vit {
                 fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
             }
             let c = CString::new(name).context("invalid symbol name")?;
-            // SAFETY: `lib` is a valid dlopen handle and `c` is NUL-terminated.
             let p = unsafe { dlsym(lib, c.as_ptr()) };
             if p.is_null() {
                 bail!("missing cuBLAS symbol `{name}`");
@@ -1838,7 +1690,6 @@ mod cuda_vit {
                 let p_gemm_ex = Self::load_sym(lib, "cublasGemmEx")?;
                 let p_destroy = Self::load_sym(lib, "cublasDestroy_v2")?;
 
-                // SAFETY: Symbol pointers match standard cuBLAS C ABI signatures.
                 unsafe {
                     let create: unsafe extern "C" fn(*mut *mut c_void) -> c_int =
                         std::mem::transmute(p_create);
@@ -1868,7 +1719,6 @@ mod cuda_vit {
             })();
 
             if init_res.is_err() {
-                // SAFETY: `lib` was successfully opened by `dlopen` above.
                 unsafe {
                     let _ = dlclose(lib);
                 }
@@ -1876,8 +1726,6 @@ mod cuda_vit {
             init_res
         }
 
-        /// Wraps an already-created caller-owned `cublasHandle_t` (zero extra `cublasCreate_v2`
-        /// initialization overhead at boot; caller retains ownership of `handle`).
         fn from_shared_handle(handle: *mut c_void, stream: *mut c_void) -> anyhow::Result<Self> {
             unsafe extern "C" {
                 fn dlclose(handle: *mut c_void) -> c_int;
@@ -1889,7 +1737,6 @@ mod cuda_vit {
             let init_res: anyhow::Result<Self> = (|| {
                 let p_set_stream = Self::load_sym(lib, "cublasSetStream_v2")?;
                 let p_gemm_ex = Self::load_sym(lib, "cublasGemmEx")?;
-                // SAFETY: Symbol pointers match standard cuBLAS C ABI signatures.
                 unsafe {
                     let set_stream: CublasSetStreamFn = std::mem::transmute(p_set_stream);
                     let gemm_ex: CublasGemmExFn = std::mem::transmute(p_gemm_ex);
@@ -1908,7 +1755,6 @@ mod cuda_vit {
                 }
             })();
             if init_res.is_err() {
-                // SAFETY: `lib` was successfully opened by `dlopen` above.
                 unsafe {
                     let _ = dlclose(lib);
                 }
@@ -1917,7 +1763,6 @@ mod cuda_vit {
         }
 
         fn bind_stream(&self, stream: *mut c_void) -> anyhow::Result<()> {
-            // SAFETY: `self.handle` is a valid cuBLAS handle and `stream` is a valid CUstream.
             let status = unsafe { (self.set_stream)(self.handle, stream) };
             if status != 0 {
                 bail!("cublasSetStream_v2 failed with status {status}");
@@ -1925,7 +1770,6 @@ mod cuda_vit {
             Ok(())
         }
 
-        /// Computes row-major `Y[m, n_out] (F32) = X[m, k] (BF16) @ W[n_out, k]^T (BF16)`.
         fn gemm_bf16_f32(
             &self,
             w_bf16: u64,
@@ -1943,8 +1787,6 @@ mod cuda_vit {
             let (n_out, m, k) = dims;
             let alpha: f32 = 1.0;
             let beta: f32 = 0.0;
-            // SAFETY: Device pointers and leading dimensions match row-major
-            // `Y[m, n_out] = X[m, k] @ W[n_out, k]^T` viewed in column-major order.
             let status = unsafe {
                 (self.gemm_ex)(
                     self.handle,
@@ -1974,9 +1816,6 @@ mod cuda_vit {
             Ok(())
         }
 
-        /// Computes pure-BF16 row-major `Y[m, n_out] (BF16) = X[m, k] (BF16) @ W[n_out, k]^T (BF16)`
-        /// with FP32 Tensor Core accumulation (`CUBLAS_COMPUTE_32F`), eliminating all 108
-        /// `f32_to_bf16_vec` cast launches across the 27-block ViT pass when V9 BF16 kernels run.
         fn gemm_bf16_bf16(
             &self,
             w_bf16: u64,
@@ -1993,8 +1832,6 @@ mod cuda_vit {
             let (n_out, m, k) = dims;
             let alpha: f32 = 1.0;
             let beta: f32 = 0.0;
-            // SAFETY: Device pointers and leading dimensions match row-major
-            // `Y[m, n_out] (BF16) = X[m, k] (BF16) @ W[n_out, k]^T (BF16)` in column-major order.
             let status = unsafe {
                 (self.gemm_ex)(
                     self.handle,
@@ -2032,7 +1869,6 @@ mod cuda_vit {
             unsafe extern "C" {
                 fn dlclose(handle: *mut c_void) -> c_int;
             }
-            // SAFETY: `handle` (when owned) and `lib` were created in `CublasVisionGemm`.
             unsafe {
                 if self.owns_handle
                     && !self.handle.is_null()
@@ -2104,14 +1940,11 @@ mod cuda_vit {
         fc2_b: VitWeightBuf,
     }
 
-    /// Optional V9 pure-BF16 Blackwell `sm_120a` ViT kernels auto-loaded from the active
-    /// [`PtxModule`] when present (gracefully falls back to V7 kernels when absent).
     pub struct V9VitFastKernels {
         pub vit_pos_embed_interp_bf16_sm120: Option<CudaFunction>,
         pub vit_residual_add_ln_bf16_sm120: Option<CudaFunction>,
         pub vit_bias_gelu_bf16_sm120: Option<CudaFunction>,
         pub vit_2d_rope_attn_tc_bf16_sm120: Option<CudaFunction>,
-        /// Native Blackwell FP8 `m16n8k32` ViT GEMM (eliminates Ampere `sm_80` WMMA fallback).
         pub vit_gemm_fp8_tc_v34_sm120: Option<CudaFunction>,
     }
 
@@ -2134,7 +1967,6 @@ mod cuda_vit {
             }
         }
 
-        /// Returns `true` when all 4 V9 pure-BF16 ViT kernels are available in the loaded cubin.
         pub fn is_complete(&self) -> bool {
             self.vit_pos_embed_interp_bf16_sm120.is_some()
                 && self.vit_residual_add_ln_bf16_sm120.is_some()
@@ -2143,9 +1975,6 @@ mod cuda_vit {
         }
     }
 
-    /// Dynamic `libnvjpeg.so` hardware JPEG decoder targeting the 4x hardware JPEG decode engines
-    /// on NVIDIA RTX PRO 6000 Blackwell (and Blackwell/Hopper/Ada GPUs). Falls back cleanly to
-    /// `None` when `libnvjpeg.so` is absent or for non-JPEG formats (PNG/WebP/GIF).
     #[repr(C)]
     struct NvJpegImage {
         channel: [*mut u8; 4],
@@ -2187,12 +2016,10 @@ mod cuda_vit {
         decode: FnNvJpegDecode,
     }
 
-    // SAFETY: `NvJpegInner` is always accessed exclusively behind a `Mutex`.
     unsafe impl Send for NvJpegInner {}
 
     impl Drop for NvJpegInner {
         fn drop(&mut self) {
-            // SAFETY: Handles were created by `nvjpegCreateSimple` / `nvjpegJpegStateCreate`.
             unsafe {
                 if !self.state.is_null() {
                     let _ = (self.state_destroy)(self.state);
@@ -2217,7 +2044,6 @@ mod cuda_vit {
             ];
             let mut lib: *mut c_void = std::ptr::null_mut();
             for name in candidates {
-                // SAFETY: `name` is a static NUL-terminated C string.
                 let h = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
                 if !h.is_null() {
                     lib = h;
@@ -2228,7 +2054,6 @@ mod cuda_vit {
                 return None;
             }
             let sym = |name: &std::ffi::CStr| -> Option<*mut c_void> {
-                // SAFETY: `lib` is a valid dlopen handle and `name` is NUL-terminated.
                 let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
                 (!p.is_null()).then_some(p)
             };
@@ -2238,7 +2063,6 @@ mod cuda_vit {
             let p_st_destroy = sym(c"nvjpegJpegStateDestroy")?;
             let p_info = sym(c"nvjpegGetImageInfo")?;
             let p_decode = sym(c"nvjpegDecode")?;
-            // SAFETY: Function signatures match CUDA Toolkit `nvjpeg.h`.
             unsafe {
                 let create: FnNvJpegCreateSimple = std::mem::transmute(p_create);
                 let destroy: FnNvJpegDestroy = std::mem::transmute(p_destroy);
@@ -2269,7 +2093,6 @@ mod cuda_vit {
             }
         }
 
-        /// Decodes a JPEG byte slice directly into interleaved `[H, W, 3]` u8 GPU VRAM on `stream`.
         fn decode_jpeg_to_vram(
             &self,
             backend: &CudaBackend,
@@ -2284,7 +2107,6 @@ mod cuda_vit {
             let mut subsampling = 0i32;
             let mut widths = [0i32; 4];
             let mut heights = [0i32; 4];
-            // SAFETY: Output arrays have length 4 as required by `nvjpegGetImageInfo`.
             let info_st = unsafe {
                 (guard.get_image_info)(
                     guard.handle,
@@ -2315,7 +2137,6 @@ mod cuda_vit {
                 ],
                 pitch: [pitch, 0, 0, 0],
             };
-            // SAFETY: `dev_rgb` holds `src_h * pitch` bytes of GPU VRAM for `NVJPEG_OUTPUT_RGBI`.
             let dec_st = unsafe {
                 (guard.decode)(
                     guard.handle,
@@ -2372,12 +2193,8 @@ mod cuda_vit {
         }
     }
 
-    /// Reusable high-water-mark GPU + pinned-host scratch buffers owned by [`VisionEncoderGpu`]
-    /// so repeated vision requests perform zero `cuMemAlloc` / `cuMemFree` round-trips and upload
-    /// all per-request inputs via ONE async pinned `cuMemcpyHtoDAsync`.
     #[derive(Default)]
     struct VitScratchBuffers {
-        /// Zero-copy `HOST_NUMA` VMM ping-pong input buffers on GB10 (eliminates 53 GB/s copy-engine H2D).
         uma_packed_in: [Option<HostNumaVmmBuffer>; 2],
         uma_slot_events: [Option<CudaEvent>; 2],
         uma_slot_in_flight: [bool; 2],
@@ -2399,7 +2216,6 @@ mod cuda_vit {
         d_out: Option<DeviceBuffer>,
     }
 
-    /// Live 27-block Qwen3-VL / Qwen4 Blackwell GPU Vision Encoder (`sm_121` & `sm_120a`).
     pub struct VisionEncoderGpu {
         pos_embed_bf16: VitWeightBuf,
         patch_embed_w: VitWeightBuf,
@@ -2414,12 +2230,6 @@ mod cuda_vit {
     }
 
     impl VisionEncoderGpu {
-        /// Zero-copy constructor binding all 332 GPU weight pointers directly into an already-loaded
-        /// `.q4bin` flat VRAM buffer (zero extra disk reads).
-        ///
-        /// # Safety Contract (logical lifetime)
-        /// The caller must keep the flat VRAM allocation backing `flat_base_ptr` alive for the
-        /// entire lifetime of the returned `VisionEncoderGpu` (guaranteed inside `LiveQwen4Engine`).
         pub fn from_flat_weights(
             backend: &Arc<CudaBackend>,
             flat_base_ptr: u64,
@@ -2438,13 +2248,6 @@ mod cuda_vit {
             )
         }
 
-        /// Zero-copy `.q4bin` constructor with optional shared [`PtxModule`] and/or caller-owned
-        /// `cublasHandle_t` so boot avoids duplicate cubin loading and `cublasCreate_v2` setup.
-        ///
-        /// # Safety Contract
-        /// When `shared_cublas_handle` is `Some(handle)`, `handle` must remain valid for the
-        /// lifetime of the returned `VisionEncoderGpu` and must not be used concurrently with ViT
-        /// encoding on a conflicting stream.
         pub fn from_flat_weights_with_shared(
             backend: &Arc<CudaBackend>,
             flat_base_ptr: u64,
@@ -2490,7 +2293,6 @@ mod cuda_vit {
             let pos_embed_bf16 = match view("pos_embed.weight", expected_pos) {
                 Ok(buf) => buf,
                 Err(_) => {
-                    // Fallback if a synthetic flat header omitted `pos_embed.weight`: upload once.
                     let mut bytes = Vec::with_capacity(expected_pos * 2);
                     for &u in &pos_embed_u16 {
                         bytes.extend_from_slice(&u.to_le_bytes());
@@ -2579,11 +2381,6 @@ mod cuda_vit {
             })
         }
 
-        /// Hardware-accelerated JPEG decode (`libnvjpeg.so` 4x JPEG engines) + fused GPU Catmull-Rom
-        /// `smart_resize` + `(px/255.0 - 0.5)/0.5` normalize + `tp = 2` duplicate + `(bh, bw, mh, mw)`
-        /// merge-block patchify writing `[num_patches, 1536]` directly into `d_patches_out` VRAM.
-        /// Returns `Ok(None)` cleanly when `libnvjpeg.so` or the Blackwell kernel is unavailable,
-        /// allowing callers to fall back to CPU [`preprocess_image_bytes`].
         pub fn preprocess_and_patchify_on_gpu(
             &self,
             backend: &CudaBackend,
@@ -2626,7 +2423,6 @@ mod cuda_vit {
             let mut dh = dst_h as i32;
             let mut dw = dst_w as i32;
             let mut p_out = d_patches_out;
-            // SAFETY: Arguments match `vit_resize_norm_patchify_rgb_v35_sm120` (6 args).
             unsafe {
                 let mut args: [*mut c_void; 6] = [
                     (&mut p_src as *mut u64).cast(),
@@ -2642,8 +2438,6 @@ mod cuda_vit {
             Ok(Some(((1, grid_h, grid_w), num_patches, num_merged)))
         }
 
-        /// Quantizes the 27 ViT block linears + merger linears from BF16 -> FP8 E4M3 directly on
-        /// the GPU at boot (~2 ms, 0.89 GB -> 0.45 GB) so Blackwell executes ViT at 214 TFLOPS.
         fn try_build_fp8_pack(
             backend: &CudaBackend,
             kernels: &VitKernels,
@@ -2734,7 +2528,6 @@ mod cuda_vit {
         ) -> anyhow::Result<()> {
             let (absmax_fn, quant_fn) = fns;
             let (src_bf16, dst_fp8, d_scale) = ptrs;
-            // SAFETY: `d_scale` is a 4-byte device float buffer valid on `stream`.
             unsafe {
                 backend.memset_zero_raw_async(d_scale, 4, stream)?;
             }
@@ -2743,7 +2536,6 @@ mod cuda_vit {
             let mut p_scale = d_scale;
             let mut total = elems as i32;
             let grid = ((elems as u32).div_ceil(256)).clamp(1, 256);
-            // SAFETY: Argument pointers match `vit_bf16_absmax_scale_f32` and `vit_bf16_to_fp8_e4m3_tensor`.
             unsafe {
                 let mut args1: [*mut c_void; 3] = [
                     ptr::from_mut(&mut p_src).cast(),
@@ -2762,24 +2554,18 @@ mod cuda_vit {
             Ok(())
         }
 
-        /// Returns `true` when ViT linears are quantized to FP8 E4M3 for 214 TFLOPS execution.
         pub fn using_fp8_weights(&self) -> bool {
             self.fp8.is_some()
         }
 
-        /// Returns `true` when the fast tiled `sm_120a` BF16 ViT FlashAttention kernel is active.
-        /// Returns `true` when all 4 V9 pure-BF16 ViT kernels were found in the loaded cubin.
         pub fn using_v9_pure_bf16_kernels(&self) -> bool {
             self.kernels.v9.is_complete()
         }
 
-        /// Exposes the optional V9 pure-BF16 ViT kernel handles auto-loaded from the active cubin.
         pub fn v9_fast_kernels(&self) -> &V9VitFastKernels {
             &self.kernels.v9
         }
 
-        /// Device pointer to the resident `[2304, 1152]` BF16 positional embedding table in VRAM
-        /// (zero-copy view into `.q4bin` when loaded from flat weights, or uploaded once at init).
         pub fn pos_embed_bf16_device_ptr(&self) -> u64 {
             self.pos_embed_bf16.device_ptr()
         }
@@ -2796,7 +2582,6 @@ mod cuda_vit {
             let (mut n_out, mut m, mut k) = dims;
             let mut is_bf = out_is_bf16;
             let grid = ((n_out as u32).div_ceil(32), (m as u32).div_ceil(32), 1);
-            // SAFETY: Kernel arguments match `vit_gemm_fp8_tc_v34_sm120` (8 args).
             unsafe {
                 let mut args: [*mut c_void; 8] = [
                     (&raw mut wp).cast(),
@@ -2813,8 +2598,6 @@ mod cuda_vit {
             Ok(())
         }
 
-        /// Executes a native Blackwell FP8 `m16n8k32` ViT GEMM (`Y_bf16 = X_bf16 @ W_bf16^T`)
-        /// when `vit_gemm_fp8_tc_v34_sm120` is loaded, avoiding Ampere `sm_80` WMMA fallback.
         pub fn gemm_bf16_bf16(
             &self,
             stream: *mut c_void,
@@ -2830,8 +2613,6 @@ mod cuda_vit {
             self.cublas.gemm_bf16_bf16(w_bf16, x_bf16, y_bf16, dims)
         }
 
-        /// Executes a native Blackwell FP8 `m16n8k32` ViT GEMM (`Y_f32 = X_bf16 @ W_bf16^T`)
-        /// when `vit_gemm_fp8_tc_v34_sm120` is loaded, avoiding Ampere `sm_80` WMMA fallback.
         fn gemm_bf16_f32_fast(
             &self,
             stream: *mut c_void,
@@ -2846,8 +2627,6 @@ mod cuda_vit {
             self.cublas.gemm_bf16_f32(w_bf16, x_bf16, y_f32, dims)
         }
 
-        /// Loads all 333 `model.visual.*` BF16 tensors from `checkpoint_dir` and the ViT CUDA
-        /// kernels from `cubin_path`.
         pub fn load(
             backend: &Arc<CudaBackend>,
             checkpoint_dir: &Path,
@@ -2977,9 +2756,6 @@ mod cuda_vit {
             })
         }
 
-        /// Pre-allocates the persistent ViT GPU scratch arena at boot for up to `max_patches`
-        /// (e.g., 16,384 patches = ~4,096 merged tokens) so steady-state multimodal requests never
-        /// invoke blocking `cuMemAlloc_v2` / `cuMemFree_v2` during serving.
         pub fn prewarm_scratch_arena(
             &self,
             backend: &CudaBackend,
@@ -2995,7 +2771,6 @@ mod cuda_vit {
                 .map_err(|_| anyhow::anyhow!("VisionEncoderGpu scratch mutex poisoned"))?;
             let max_merged = max_patches.div_ceil(4).max(1);
             let act_elem_bytes = if self.using_v9_pure_bf16_kernels() { 2 } else { 4 };
-            // Packed input buffer: patches f32 + cos/sin + cu_seqlens + grid_thw + pos_embed.
             let packed_bytes = max_patches * (VIT_PATCH_DIM * 4 + 256) + 64 * 1024;
             let _ = ensure_device_buf(&mut scratch.d_packed_in, backend, packed_bytes)?;
             let _ = ensure_pinned_buf(&mut scratch.h_pinned_in, backend, packed_bytes)?;
@@ -3027,9 +2802,6 @@ mod cuda_vit {
             Ok(())
         }
 
-        /// Encodes borrowed `&[&PreprocessedImage]` directly into a caller-provided device buffer
-        /// (`dst_dev_ptr`, at least `total_merged * VIT_OUT_HIDDEN_SIZE * 4` bytes) using the
-        /// persistent ViT scratch arena — zero per-request `cuMemAlloc` / `cuMemFree`.
         pub fn encode_image_refs_into_device_ptr(
             &self,
             backend: &CudaBackend,
@@ -3055,10 +2827,6 @@ mod cuda_vit {
             self.encode_image_refs_into_out(backend, images, &mut scratch, dst_dev_ptr)
         }
 
-        /// Encodes borrowed `&[&PreprocessedImage]` (zero `.clone()` of 25 MB `patches_f32`
-        /// buffers!) through the 27-block ViT + 2x2 spatial merger while reusing pre-allocated
-        /// internal GPU scratch buffers, returning a freshly owned `[total_merged_tokens, 2048]`
-        /// F32 `DeviceBuffer`.
         pub fn encode_image_refs_to_device(
             &self,
             backend: &CudaBackend,
@@ -3079,8 +2847,6 @@ mod cuda_vit {
             Ok((d_out, encoded_merged))
         }
 
-        /// Encodes `images` through the 27-block ViT + 2x2 spatial merger and returns the
-        /// concatenated `[total_merged_tokens, 2048]` F32 visual embeddings on the GPU.
         pub fn encode_images_to_device(
             &self,
             backend: &CudaBackend,
@@ -3090,10 +2856,6 @@ mod cuda_vit {
             self.encode_image_refs_to_device(backend, &refs)
         }
 
-        /// Encodes borrowed `&[&PreprocessedImage]` (zero `.clone()`!) through the 27-block ViT +
-        /// 2x2 spatial merger using persistent high-water-mark GPU scratch buffers (zero
-        /// per-request `cuMemAlloc`/`cuMemFree` in steady state) and downloads directly into a
-        /// contiguous `Vec<f32>`.
         pub fn encode_image_refs(
             &self,
             backend: &CudaBackend,
@@ -3115,8 +2877,6 @@ mod cuda_vit {
             let out_ptr = ensure_device_buf(&mut scratch.d_out, backend, out_bytes)?.device_ptr();
             let encoded_merged =
                 self.encode_image_refs_into_out(backend, images, &mut scratch, out_ptr)?;
-            // `encode_image_refs_into_out` intentionally avoids host CPU sync so device-only
-            // callers stay fully asynchronous; synchronize here before host download.
             backend.synchronize()?;
             let total_floats = encoded_merged * VIT_OUT_HIDDEN_SIZE;
             let mut host = vec![0.0_f32; total_floats];
@@ -3128,8 +2888,6 @@ mod cuda_vit {
             Ok(host)
         }
 
-        /// Encodes `images` through the 27-block ViT + 2x2 spatial merger and returns the
-        /// concatenated `[total_merged_tokens, 2048]` F32 visual embeddings on CPU.
         pub fn encode_images(
             &self,
             backend: &CudaBackend,
@@ -3224,7 +2982,6 @@ mod cuda_vit {
             let stream = backend.raw_stream();
             self.cublas.bind_stream(stream)?;
 
-            // Lazily create dedicated async H2D stream + cross-stream GPU events once and reuse.
             if scratch.h2d_stream.is_none() {
                 scratch.h2d_stream = Some(backend.create_stream()?);
             }
@@ -3235,9 +2992,6 @@ mod cuda_vit {
                 scratch.compute_done_event = Some(backend.create_event()?);
             }
 
-            // Pack (patches, cos, sin, cu_seqlens, grid_thw[, pos_embed]) into ONE reusable
-            // `PinnedHostBuffer` and issue ONE async pinned `cuMemcpyHtoDAsync` instead of 5
-            // synchronous pageable `copy_from_host` calls. On V9 pure-BF16, skip CPU pos_embed!
             let layout = VitPackedInputLayout::compute(
                 total_patches,
                 cu_seqlens.len(),
@@ -3285,7 +3039,6 @@ mod cuda_vit {
                 d_packed_in_ptr
             } else {
                 if scratch.h2d_in_flight {
-                    // Only sync the tiny H2D stream (0 us in steady state) so `h_pinned_in` is idle.
                     scratch
                         .h2d_stream
                         .as_ref()
@@ -3330,13 +3083,8 @@ mod cuda_vit {
                         .as_slice()[..layout.total_bytes];
 
                     if scratch.h2d_in_flight {
-                        // GPU-side dependency ensures back-to-back calls never overwrite `d_packed_in`
-                        // before prior ViT kernels finish reading it (zero CPU stall).
                         h2d_stream.wait_event(compute_done)?;
                     }
-                    // SAFETY: `dev_ptr` has `>= layout.total_bytes`, `pinned_slice` is
-                    // page-locked host memory kept alive in `scratch.h_pinned_in`, and `h2d_stream`
-                    // is synchronized before any subsequent overwrite or deallocation.
                     unsafe {
                         backend.copy_htod_async_on_stream(
                             dev_ptr,
@@ -3345,7 +3093,6 @@ mod cuda_vit {
                         )?;
                     }
                     h2d_done.record_on(h2d_stream)?;
-                    // SAFETY: `stream` is the valid primary compute stream owned by `backend`.
                     unsafe {
                         h2d_done.wait_on_raw_stream(stream)?;
                     }
@@ -3359,7 +3106,6 @@ mod cuda_vit {
             let d_cu_seqlens_ptr = d_packed_in_ptr + layout.cu_seqlens_offset as u64;
             let d_grid_thw_ptr = d_packed_in_ptr + layout.grid_thw_offset as u64;
 
-            // Shared high-water-mark scratch allocations reused across all 27 blocks, merger, and requests.
             let act_elem_bytes = 2;
             let d_norm_ptr = ensure_device_buf(
                 &mut scratch.d_norm,
@@ -3472,10 +3218,6 @@ mod cuda_vit {
             };
 
             if use_v9_bf16 {
-                // V9 Pure-BF16 Blackwell `sm_120a` ViT fast path:
-                // - Zero CPU bilinear pos-embed interpolation (computed on GPU in BF16!)
-                // - Pure BF16 activations across all 27 blocks + merger fc1
-                // - Fused residual+bias+LayerNorm and bias+GELU kernels + BF16 TC 2D RoPE FlashAttn
                 let d_img_offsets_ptr = if cu_seqlens.len() == images.len() + 1 {
                     d_cu_seqlens_ptr
                 } else {
@@ -3483,7 +3225,6 @@ mod cuda_vit {
                     let byte_len = std::mem::size_of_val(img_offsets.as_slice());
                     let dev =
                         ensure_device_buf(&mut scratch.d_img_patch_offsets, backend, byte_len)?;
-                    // SAFETY: `i32` has no padding bytes and target is little-endian.
                     let raw_bytes = unsafe {
                         std::slice::from_raw_parts(img_offsets.as_ptr().cast::<u8>(), byte_len)
                     };
@@ -3491,7 +3232,6 @@ mod cuda_vit {
                     dev.device_ptr()
                 };
 
-                // 1. Patch embedding (BF16) + fused patch_bias + GPU bilinear pos_embed interp.
                 self.launch_f32_to_bf16(
                     stream,
                     d_patches_ptr,
@@ -3513,9 +3253,7 @@ mod cuda_vit {
                     (images.len() as i32, n_i32),
                 )?;
 
-                // 2. 27 pure-BF16 ViT Transformer blocks.
                 for (blk_idx, blk) in self.blocks.iter().enumerate() {
-                    // LN1 (for blocks 1..27, fuses previous block's `fc2 + fc2_b + residual`!).
                     if blk_idx == 0 {
                         self.launch_v9_residual_add_ln_bf16(
                             stream,
@@ -3540,7 +3278,6 @@ mod cuda_vit {
                         )?;
                     }
 
-                    // QKV projection + exact `qkv_b` bias -> BF16 for TC FlashAttention.
                     let qkv_fp8_ok = self
                         .fp8
                         .as_ref()
@@ -3578,7 +3315,6 @@ mod cuda_vit {
                         total_patches * VIT_QKV_DIM,
                     )?;
 
-                    // Pure-BF16 Tensor Core 2D RoPE Attention (`Br = 64, Bc = 64`).
                     self.launch_v9_2d_rope_attn_tc_bf16(
                         stream,
                         d_bf16_ptr,
@@ -3588,7 +3324,6 @@ mod cuda_vit {
                         (num_segs_i32, n_i32),
                     )?;
 
-                    // Output projection (FP8 214 TFLOPS or pure BF16) + fused `proj_b + residual + LN2`.
                     let proj_fp8_ok = self
                         .fp8
                         .as_ref()
@@ -3619,7 +3354,6 @@ mod cuda_vit {
                         (n_i32, VIT_HIDDEN_SIZE as i32),
                     )?;
 
-                    // MLP fc1 (FP8 214 TFLOPS or BF16) -> fused `fc1_b + gelu` -> fc2.
                     let fc1_fp8_ok = self
                         .fp8
                         .as_ref()
@@ -3674,9 +3408,6 @@ mod cuda_vit {
                     }
                 }
 
-                // 3. Patch merger: fuse final block's `fc2 + fc2_b + residual` directly into
-                //    `merger.norm` (over 1152 -> view as `[N/4, 4608]` BF16) -> fc1 + exact GELU
-                //    (BF16) -> fc2 (BF16 -> F32 `d_out_ptr`) + `merger.fc2_b`.
                 let last_blk = self
                     .blocks
                     .last()
@@ -3769,11 +3500,8 @@ mod cuda_vit {
                 )?;
             }
 
-            // Record GPU-only completion marker on `stream` without stalling the host CPU:
-            // `scatter_visual_embeddings` consumes `d_out_ptr` on this exact same CUDA stream.
             if let Some(slot) = used_uma_slot {
                 if let Some(ref ev) = scratch.uma_slot_events[slot] {
-                    // SAFETY: `stream` is the valid primary compute stream owned by `backend`.
                     unsafe {
                         ev.record_on_raw(stream)?;
                     }
@@ -3781,7 +3509,6 @@ mod cuda_vit {
                 }
             } else {
                 if let Some(ref compute_done) = scratch.compute_done_event {
-                    // SAFETY: `stream` is the valid primary compute stream owned by `backend`.
                     unsafe {
                         compute_done.record_on_raw(stream)?;
                     }
@@ -3807,7 +3534,6 @@ mod cuda_vit {
                 ptr::from_mut(&mut total_i32).cast(),
             ];
             let grid_x = total.div_ceil(256) as u32;
-            // SAFETY: Parameter layout matches `f32_to_bf16_vec` in `qwen4_sm121.cu`.
             unsafe {
                 self.kernels
                     .f32_to_bf16_vec
@@ -3839,7 +3565,6 @@ mod cuda_vit {
                 ptr::from_mut(&mut n_out).cast(),
             ];
             let grid_x = ((m as usize) * (n_out as usize)).div_ceil(256) as u32;
-            // SAFETY: Parameter layout matches `vit_add_bias_residual_f32`.
             unsafe {
                 self.kernels.vit_add_bias_residual_f32.launch(
                     (grid_x, 1, 1),
@@ -3883,7 +3608,6 @@ mod cuda_vit {
                 ptr::from_mut(&mut n).cast(),
                 ptr::from_mut(&mut add_inplace).cast(),
             ];
-            // SAFETY: Parameter layout matches `vit_pos_embed_interp_bf16_sm120` (8 args) in `qwen4_sm120_prefill.cu`.
             unsafe {
                 func.launch((n as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)?;
             }
@@ -3921,7 +3645,6 @@ mod cuda_vit {
                 ptr::from_mut(&mut d).cast(),
                 ptr::from_mut(&mut eps).cast(),
             ];
-            // SAFETY: Parameter layout matches `vit_residual_add_ln_bf16_sm120` (10 args) in `qwen4_sm120_prefill.cu`.
             unsafe {
                 func.launch((n as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)?;
             }
@@ -3958,7 +3681,6 @@ mod cuda_vit {
                 ptr::from_mut(&mut n_v).cast(),
             ];
             let grid = vit_tc_attn_grid(n_v as usize);
-            // SAFETY: Parameter layout matches `vit_2d_rope_attn_tc_bf16_sm120` (7 args) in `qwen4_sm120_prefill.cu`.
             unsafe {
                 func.launch(grid, (128, 1, 1), 0, stream, &mut args)?;
             }
@@ -3994,7 +3716,6 @@ mod cuda_vit {
                 ptr::from_mut(&mut tanh_arg).cast(),
             ];
             let grid = vit_bias_gelu_bf16_grid(m as usize, n_out as usize);
-            // SAFETY: Parameter layout matches `vit_bias_gelu_bf16_sm120` (6 args) in `qwen4_sm120_prefill.cu`.
             unsafe {
                 func.launch(grid, (256, 1, 1), 0, stream, &mut args)?;
             }
@@ -4009,8 +3730,6 @@ mod cuda_vit {
     ) -> anyhow::Result<&'a mut DeviceBuffer> {
         let needs_alloc = slot.as_ref().is_none_or(|buf| buf.bytes() < needed_bytes);
         if needs_alloc {
-            // Grow geometrically (next 2 MiB ceiling or 1.5x) so successive slightly larger images
-            // do not repeatedly reallocate and trigger blocking `cuMemFree_v2` stalls.
             let prev = slot.as_ref().map_or(0, DeviceBuffer::bytes);
             let grown = needed_bytes
                 .max(prev.saturating_add(prev / 2))
@@ -4035,7 +3754,6 @@ mod cuda_vit {
 
     #[inline]
     fn f32_slice_as_bytes_mut(values: &mut [f32]) -> &mut [u8] {
-        // SAFETY: `f32` has no padding bytes and accepts all bit patterns.
         unsafe {
             std::slice::from_raw_parts_mut(
                 values.as_mut_ptr().cast::<u8>(),
@@ -4186,7 +3904,6 @@ mod tests {
 
     #[test]
     fn smart_resize_preserves_aspect_ratio_and_factor_alignment() {
-        // 1080p screenshot clamped to 1024x1024 max_pixels:
         let (h, w) = smart_resize(
             1080,
             1920,
@@ -4199,7 +3916,6 @@ mod tests {
         assert!((h as u64) * (w as u64) <= VIT_DEFAULT_MAX_PIXELS);
         assert_eq!((h, w), (768, 1344));
 
-        // Small image upscaled to >= min_pixels:
         let (sh, sw) = smart_resize(
             64,
             64,
@@ -4209,7 +3925,6 @@ mod tests {
         );
         assert_eq!((sh, sw), (256, 256));
 
-        // Mid-sized exact multiple untouched:
         let (mh, mw) = smart_resize(
             512,
             384,
@@ -4222,9 +3937,6 @@ mod tests {
 
     #[test]
     fn preprocess_image_bytes_exact_merge_block_order_and_normalization() {
-        // Build a 64x64 image (grid_h = 4, grid_w = 4 -> 2x2 merge blocks of 2x2 patches)
-        // with distinct constant RGB color per 16x16 patch:
-        //   R encodes patch_row * 60, G encodes patch_col * 60, B = 255.
         let mut img = RgbImage::new(64, 64);
         for y in 0..64u32 {
             for x in 0..64u32 {
@@ -4243,7 +3955,6 @@ mod tests {
         assert_eq!(prep.rope_cos.len(), 16 * VIT_ROPE_HALF_DIM);
         assert_eq!(prep.rope_sin.len(), 16 * VIT_ROPE_HALF_DIM);
 
-        // Verify merge-block order (bh, bw, mh, mw) and [c=3, tp=2, ph=16, pw=16] layout:
         let mut idx = 0usize;
         for bh in 0..2 {
             for bw in 0..2 {
@@ -4256,13 +3967,10 @@ mod tests {
                         let exp_b = 1.0_f32;
                         let patch = &prep.patches_f32[idx * VIT_PATCH_DIM..(idx + 1) * VIT_PATCH_DIM];
 
-                        // c=0 (R), tp=0 and tp=1:
                         assert!((patch[0] - exp_r).abs() < 1e-5);
                         assert!((patch[256] - exp_r).abs() < 1e-5);
-                        // c=1 (G), tp=0 and tp=1:
                         assert!((patch[512] - exp_g).abs() < 1e-5);
                         assert!((patch[768] - exp_g).abs() < 1e-5);
-                        // c=2 (B), tp=0 and tp=1:
                         assert!((patch[1024] - exp_b).abs() < 1e-5);
                         assert!((patch[1280] - exp_b).abs() < 1e-5);
                         idx += 1;
@@ -4283,7 +3991,6 @@ mod tests {
         let from_data = load_image_from_url(&data_uri).expect("data URI decode failed");
         assert_eq!(from_data, png);
 
-        // Local file and file:// URL require explicit opt-in and an allowlisted directory.
         let allow_dir = std::env::temp_dir().join(format!(
             "qwen4_vision_allow_dir_{}",
             std::process::id()
@@ -4306,7 +4013,6 @@ mod tests {
             .expect("allowlisted file:// URL failed");
         assert_eq!(from_file_url, png);
 
-        // Opt-in with empty allowlist or path outside allowlist is still rejected.
         let no_dirs_policy = VisionUrlPolicy {
             allow_local_files: true,
             allowed_local_dirs: Vec::new(),
@@ -4325,7 +4031,6 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_path);
         let _ = std::fs::remove_dir(&allow_dir);
 
-        // Unsupported schemes rejected cleanly.
         let http_err = load_image_from_url("https://example.com/cat.png").unwrap_err();
         assert!(http_err.to_string().contains("unsupported image URL scheme"));
 
@@ -4362,7 +4067,6 @@ mod tests {
 
     #[test]
     fn interpolate_pos_embed_identity_at_48x48_and_bilinear_corners() {
-        // Encode coordinate ramps into dim 0 (row) and dim 1 (col) of the 48x48 BF16 pos_embed table.
         let mut table = vec![0u16; VIT_NUM_POS_EMBED * VIT_HIDDEN_SIZE];
         for r in 0..VIT_POS_GRID_SIZE {
             for c in 0..VIT_POS_GRID_SIZE {
@@ -4372,7 +4076,6 @@ mod tests {
             }
         }
 
-        // Exact 48x48 grid: must reproduce exact (r, c) coordinates in merge-block order.
         let full = interpolate_pos_embed(&table, (1, 48, 48));
         assert_eq!(full.len(), 48 * 48 * VIT_HIDDEN_SIZE);
         let mut idx = 0usize;
@@ -4390,7 +4093,6 @@ mod tests {
             }
         }
 
-        // 2x2 grid spans corners (0,0), (0,47), (47,0), (47,47) in exact (mh, mw) order.
         let small = interpolate_pos_embed(&table, (1, 2, 2));
         assert_eq!(small.len(), 4 * VIT_HIDDEN_SIZE);
         let expected_corners = [(0.0, 0.0), (0.0, 47.0), (47.0, 0.0), (47.0, 47.0)];
@@ -4399,10 +4101,7 @@ mod tests {
             assert!((small[i * VIT_HIDDEN_SIZE + 1] - ec).abs() < 1e-4);
         }
 
-        // 4x4 grid has linspace(0, 47, 4) = [0, 47/3, 94/3, 47]: bilinear interpolation of linear
-        // ramp must reproduce exact linspace value (within BF16 quantization of table entries).
         let mid = interpolate_pos_embed(&table, (1, 4, 4));
-        // Patch index 1 is (bh=0, bw=0, mh=0, mw=1) -> (row=0, col=47/3).
         let p1 = &mid[VIT_HIDDEN_SIZE..2 * VIT_HIDDEN_SIZE];
         assert!((p1[0] - 0.0).abs() < 1e-4);
         assert!((p1[1] - (47.0 / 3.0)).abs() < 0.05);
@@ -4414,29 +4113,23 @@ mod tests {
         assert_eq!(cos_tbl.len(), 16 * VIT_ROPE_HALF_DIM);
         assert_eq!(sin_tbl.len(), 16 * VIT_ROPE_HALF_DIM);
 
-        // Patch 0 is (bh=0, bw=0, mh=0, mw=0) -> pos_h=0, pos_w=0 -> cos=1, sin=0 everywhere.
         for d in 0..VIT_ROPE_HALF_DIM {
             assert!((cos_tbl[d] - 1.0).abs() < 1e-6);
             assert!(sin_tbl[d].abs() < 1e-6);
         }
 
-        // Patch 3 is (bh=0, bw=0, mh=1, mw=1) -> pos_h=1, pos_w=1.
-        // Patch 4 is (bh=0, bw=1, mh=0, mw=0) -> pos_h=0, pos_w=2.
         let p4_cos = &cos_tbl[4 * VIT_ROPE_HALF_DIM..5 * VIT_ROPE_HALF_DIM];
         let p4_sin = &sin_tbl[4 * VIT_ROPE_HALF_DIM..5 * VIT_ROPE_HALF_DIM];
-        // First 18 dims are pos_h = 0 -> cos=1, sin=0.
         for d in 0..VIT_ROPE_AXIS_DIM {
             assert!((p4_cos[d] - 1.0).abs() < 1e-6);
             assert!(p4_sin[d].abs() < 1e-6);
         }
-        // Last 18 dims are pos_w = 2 with inv_freq[i] = 1 / 10000^(2i/36).
         for i in 0..VIT_ROPE_AXIS_DIM {
             let angle = 2.0 / VIT_ROPE_THETA.powf((2 * i) as f64 / (VIT_ROPE_HALF_DIM as f64));
             assert!((p4_cos[VIT_ROPE_AXIS_DIM + i] - angle.cos() as f32).abs() < 1e-5);
             assert!((p4_sin[VIT_ROPE_AXIS_DIM + i] - angle.sin() as f32).abs() < 1e-5);
         }
 
-        // Unit norm check: cos^2 + sin^2 == 1 for all entries.
         for (&c, &s) in cos_tbl.iter().zip(sin_tbl.iter()) {
             assert!((c * c + s * s - 1.0).abs() < 1e-5);
         }
@@ -4445,7 +4138,6 @@ mod tests {
     #[test]
     fn vit_bundled_tensor_specs_cover_all_333_tensors_and_flat_header_detection() {
         let specs = vit_tensor_specs();
-        // 1 pos_embed + 2 patch_embed + 27 * 12 block tensors + 6 merger tensors = 333 tensors.
         assert_eq!(specs.len(), 333);
         assert_eq!(specs[0].name, "model.visual.pos_embed.weight");
         assert_eq!(specs[0].num_elems, VIT_NUM_POS_EMBED * VIT_HIDDEN_SIZE);
@@ -4480,8 +4172,6 @@ mod tests {
         };
         assert!(!flat_header_has_vision(&legacy_header));
 
-        // sm_120a BF16 tiled ViT attention uses BLOCK_Q=8 (grid.y = ceil(N/8), block = 256);
-        // fallback F32 kernel uses 1 query per block (grid.y = N, block = 128).
         assert_eq!(
             vit_attn_launch_config(100, true),
             ((16, 13, 1), (256, 1, 1))
@@ -4547,7 +4237,6 @@ mod tests {
             make_distinct_png(100, 80, 149),
         ];
 
-        // 0 images: empty output.
         let empty_bytes: Vec<Vec<u8>> = Vec::new();
         assert!(
             preprocess_images_bytes_parallel(&empty_bytes, max_pixels)
@@ -4561,14 +4250,12 @@ mod tests {
                 .is_empty()
         );
 
-        // 1 image: exact match with sequential single-image preprocessing.
         let single_seq = preprocess_image_bytes(&payloads[0], max_pixels).expect("seq 0");
         let single_par =
             preprocess_images_bytes_parallel(&payloads[..1], max_pixels).expect("par 1");
         assert_eq!(single_par.len(), 1);
         assert_preprocessed_bit_identical(&single_par[0], &single_seq);
 
-        // 4 distinct images: bit-for-bit identical in exact input order.
         let seq_all: Vec<PreprocessedImage> = payloads
             .iter()
             .map(|p| preprocess_image_bytes(p, max_pixels).expect("seq image"))
@@ -4580,7 +4267,6 @@ mod tests {
             assert_preprocessed_bit_identical(par, seq);
         }
 
-        // 4 distinct data URIs via `preprocess_image_urls_parallel`.
         let data_urls: Vec<String> = payloads
             .iter()
             .map(|p| format!("data:image/png;base64,{}", BASE64_STANDARD.encode(p)))
@@ -4591,7 +4277,6 @@ mod tests {
             assert_preprocessed_bit_identical(par, seq);
         }
 
-        // Parallel position-embedding batch interpolation matches sequential bit-for-bit.
         let mut table = vec![0u16; VIT_NUM_POS_EMBED * VIT_HIDDEN_SIZE];
         for (idx, slot) in table.iter_mut().enumerate() {
             *slot = f32_to_bf16_bits(((idx % 97) as f32) * 0.25 - 12.0);
@@ -4612,7 +4297,6 @@ mod tests {
         );
         assert!(interpolate_pos_embed_batch(&table, &[]).is_empty());
 
-        // Error case: corrupt image bytes in middle of batch must fail cleanly with index context.
         let mut bad_payloads = payloads.clone();
         bad_payloads[2] = b"not-a-valid-image".to_vec();
         let err = preprocess_images_bytes_parallel(&bad_payloads, max_pixels).unwrap_err();
@@ -4621,7 +4305,6 @@ mod tests {
             "unexpected error for corrupt image 2: {err:#}"
         );
 
-        // Error case: unsupported URL in batch must fail cleanly with index context.
         let mut bad_urls = data_urls.clone();
         bad_urls[1] = "https://example.com/blocked.png".to_string();
         let url_err = preprocess_image_urls_parallel(&bad_urls, max_pixels).unwrap_err();
@@ -4656,7 +4339,6 @@ mod tests {
         assert_ne!(prep_a1.content_hash, prep_b.content_hash);
         assert_ne!(prep_a1.content_hash, 0);
 
-        // Clean base64 (zero-copy fast path) and whitespace-wrapped base64 (slow path) decode identically.
         let clean_b64 = BASE64_STANDARD.encode(&png_a);
         let clean_uri = format!("data:image/png;base64,{clean_b64}");
         let mut wrapped_b64 = String::new();
@@ -4693,7 +4375,6 @@ mod tests {
             .map(|i| (i as f32) * 0.125)
             .collect();
 
-        // 1. With CPU pos_embed included (V7 fallback): every region is 256-byte aligned and packed cleanly.
         let layout_with_pos =
             VitPackedInputLayout::compute(total_patches, cu_seqlens.len(), imgs.len(), true);
         for off in [
@@ -4726,7 +4407,6 @@ mod tests {
             &mut staging,
         );
 
-        // Verify patches concatenated cleanly for both images.
         let mut expected_patches = Vec::with_capacity(total_patches * VIT_PATCH_DIM);
         expected_patches.extend_from_slice(&prep_a.patches_f32);
         expected_patches.extend_from_slice(&prep_b.patches_f32);
@@ -4741,7 +4421,6 @@ mod tests {
             );
         }
 
-        // Verify cu_seqlens bytes.
         let packed_cu = &staging[layout_with_pos.cu_seqlens_offset
             ..layout_with_pos.cu_seqlens_offset + layout_with_pos.cu_seqlens_bytes];
         let got_cu: Vec<i32> = packed_cu
@@ -4750,7 +4429,6 @@ mod tests {
             .collect();
         assert_eq!(got_cu, cu_seqlens);
 
-        // Verify grid_thw bytes ([t0, h0, w0, t1, h1, w1]).
         let packed_grids = &staging[layout_with_pos.grid_thw_offset
             ..layout_with_pos.grid_thw_offset + layout_with_pos.grid_thw_bytes];
         let got_grids: Vec<i32> = packed_grids
@@ -4769,7 +4447,6 @@ mod tests {
             ]
         );
 
-        // Verify pos_embed bytes.
         let packed_pos = &staging[layout_with_pos.pos_embed_offset
             ..layout_with_pos.pos_embed_offset + layout_with_pos.pos_embed_bytes];
         for (i, chunk) in packed_pos.chunks_exact(4).enumerate() {
@@ -4781,7 +4458,6 @@ mod tests {
             );
         }
 
-        // 2. Without CPU pos_embed (V9 GPU pos-embed interp): pos_embed_bytes == 0 and total shrinks.
         let layout_no_pos =
             VitPackedInputLayout::compute(total_patches, cu_seqlens.len(), imgs.len(), false);
         assert_eq!(layout_no_pos.pos_embed_bytes, 0);
@@ -4803,15 +4479,12 @@ mod tests {
 
     #[test]
     fn v9_vit_img_patch_offsets_and_launch_grid_helpers() {
-        // Single-frame images: `img_patch_offsets` equals `cu_seqlens`.
         let single_frame = [(1, 16, 16), (1, 20, 24)];
         assert_eq!(compute_img_patch_offsets(&single_frame), vec![0, 256, 736]);
 
-        // Multi-frame image (`t = 2`): `img_patch_offsets` has `num_imgs + 1` entries (`[0, 512, 640]`).
         let multi_frame = [(2, 16, 16), (1, 8, 16)];
         assert_eq!(compute_img_patch_offsets(&multi_frame), vec![0, 512, 640]);
 
-        // V9 TC attention Br=64 grid and vectorized uint4 bias+GELU grid.
         assert_eq!(vit_tc_attn_grid(1), (16, 1, 1));
         assert_eq!(vit_tc_attn_grid(64), (16, 1, 1));
         assert_eq!(vit_tc_attn_grid(65), (16, 2, 1));
@@ -4842,8 +4515,6 @@ mod tests {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
 
-        // A data URI whose payload is NOT a decodable image still resolves: the hash is computed
-        // over the raw bytes and no decode happens until the caller misses its L3 cache.
         let junk = b"definitely not a png".to_vec();
         let uri = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&junk));
         match resolve_image_input(&uri, &VisionUrlPolicy::default()).unwrap() {
@@ -4877,7 +4548,6 @@ mod tests {
             resolve_image_input(&format!("perence-sha256:{}zz", &hex[..62]), &policy).unwrap_err();
         assert!(bad.to_string().contains("64 hex"), "{bad}");
 
-        // The bytes-only preprocessing path cannot serve a hash-only ref.
         let err = preprocess_image_urls_parallel(&[format!("perence-sha256:{hex}")], 0).unwrap_err();
         assert!(format!("{err:#}").contains("hash-only"), "{err:#}");
     }
@@ -4921,7 +4591,6 @@ mod tests {
         let denied = resolve_image_input("https://evil.example/a.webp", &on).unwrap_err();
         assert!(denied.to_string().contains("allowlist"), "{denied}");
 
-        // Empty allowlist means any https host once the flag is on; plain http stays rejected.
         let any = VisionUrlPolicy::from_env_values(Some("1"), None);
         assert!(any.https_host_allowed("https://anything.example/x.png"));
         let http = resolve_image_input("http://anything.example/x.png", &any).unwrap_err();
@@ -4933,7 +4602,6 @@ mod tests {
 
     #[test]
     fn default_max_pixels_caps_photo_at_1024_tokens() {
-        // Same min/max derivation `preprocess_image_bytes` uses when the caller passes 0.
         let (h, w) = smart_resize(
             3024,
             4032,
@@ -4949,8 +4617,6 @@ mod tests {
 
     #[test]
     fn image_url_accepts_https_scheme() {
-        // The allowlist rejects the host, so no fetch happens; the error proves the `https://`
-        // scheme itself was accepted and the request moved past scheme validation.
         let policy = VisionUrlPolicy::from_env_values(Some("1"), Some("media.example"));
         let err = resolve_image_input("https://not-allowed.example/photo.webp", &policy)
             .unwrap_err()
@@ -4980,7 +4646,6 @@ mod tests {
 
         assert_eq!(f32_to_bf16(1.0), 0x3f80);
         assert_eq!(bf16_to_f32(0x3f80), 1.0);
-        // Round-to-nearest-even on exact ties, round-up above the tie.
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8000)), 0x3f80);
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f81_8000)), 0x3f82);
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8001)), 0x3f81);
@@ -5016,12 +4681,10 @@ mod tests {
             "FP8 E4M3 per-tensor reconstruction error too large: {max_err}"
         );
 
-        // Zero tensor must produce a finite non-zero fallback scale and zero codes.
         let (zeros, z_scale) = quantize_bf16_to_fp8_e4m3_per_tensor(&[0u16; 16]);
         assert_eq!(zeros, vec![0u8; 16]);
         assert!(z_scale > 0.0 && z_scale.is_finite());
 
-        // cuBLASLt FP8 GEMM alignment gate (m, n, k multiples of 16).
         assert!(vit_fp8_gemm_shape_supported(3456, 256, 1152));
         assert!(vit_fp8_gemm_shape_supported(2048, 64, 4608));
         assert!(!vit_fp8_gemm_shape_supported(3456, 20, 1152));
@@ -5030,15 +4693,11 @@ mod tests {
 
     #[test]
     fn pro6000_lever5_nvjpeg_and_gpu_resize_norm_patchify_parity() {
-        // 1. JPEG SOI magic detection vs PNG / WebP / empty.
         assert!(is_jpeg_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]));
         assert!(!is_jpeg_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A]));
         assert!(!is_jpeg_bytes(&[]));
         assert!(!is_jpeg_bytes(&[0xFF, 0xD8]));
 
-        // 2. Identity 256x256 image (`256*256 = 65,536 = VIT_DEFAULT_MIN_PIXELS`):
-        // GPU Catmull-Rom resize+norm+patchify CPU reference must match `preprocess_image_bytes`
-        // bit-for-bit (`<= 1e-6`).
         let mut img256 = image::RgbImage::new(256, 256);
         for y in 0..256u32 {
             for x in 0..256u32 {
@@ -5074,7 +4733,6 @@ mod tests {
             "256x256 identity patchify max_err={max_err256}"
         );
 
-        // 2b. Upscaled 64x64 -> 256x256 image: Catmull-Rom reference stays within 0.5 pixel (<0.01).
         let mut img64 = image::RgbImage::new(64, 64);
         for y in 0..64u32 {
             for x in 0..64u32 {
@@ -5110,8 +4768,6 @@ mod tests {
             "64x64->256x256 upscale patchify max_err={max_err64}"
         );
 
-        // 3. Native 1080p (`1920x1080` -> `1920x1088` aligned = 2,088,960 pixels = 2,040 visual tokens)
-        // smooth gradient: GPU Catmull-Rom kernel reference matches CPU `FilterType::CatmullRom`.
         let max_1080p = 1920u64 * 1088u64;
         let mut img_hd = image::RgbImage::new(1920, 1080);
         for y in 0..1080u32 {

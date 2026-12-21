@@ -110,7 +110,6 @@ fn tdd_fp8_kv_head_quantize_dequantize_zero_clipping_and_near_bf16_parity() {
     let mut restored = vec![0.0f32; FULL_HEAD_DIM];
     dequantize_kv_head_from_fp8(&fp8_bytes, scale, &mut restored).unwrap();
 
-    // FP8 E4M3 has 3 mantissa bits (~6.25% max relative step on single values, tight RMSE).
     let mut mse = 0.0f64;
     let mut energy = 0.0f64;
     for (&orig, &rec) in head.iter().zip(restored.iter()) {
@@ -125,7 +124,6 @@ fn tdd_fp8_kv_head_quantize_dequantize_zero_clipping_and_near_bf16_parity() {
     let rel_rmse = (mse / energy).sqrt();
     assert!(rel_rmse < 0.03, "FP8 KV relative RMSE too high: {rel_rmse}");
 
-    // Edge case: all-zero head must produce finite scale=1.0 and all-zero dequant output.
     let zeros = vec![0.0f32; FULL_HEAD_DIM];
     let mut z_fp8 = vec![0xFFu8; FULL_HEAD_DIM];
     let z_scale = quantize_kv_head_to_fp8(&zeros, &mut z_fp8).unwrap();
@@ -139,7 +137,7 @@ fn tdd_fp8_kv_head_quantize_dequantize_zero_clipping_and_near_bf16_parity() {
 fn tdd_fp8_kv_causal_and_splitk_decode_attention_match_bf16_reference() {
     let seq_len = 96;
     let start_pos = 92;
-    let num_tokens = 4; // causal prefill/verify chunk over positions 92..96
+    let num_tokens = 4;
     let params = Fp8KvAttnParams::qwen4(start_pos, num_tokens);
     assert_eq!(params.num_q_heads, NUM_ATTENTION_HEADS);
     assert_eq!(params.num_kv_heads, NUM_KV_HEADS);
@@ -171,7 +169,6 @@ fn tdd_fp8_kv_causal_and_splitk_decode_attention_match_bf16_reference() {
         }
     }
 
-    // BF16 exact causal reference for accuracy comparison.
     let k_bf16: Vec<bf16> = k_f32.iter().map(|&x| bf16::from_f32(x)).collect();
     let v_bf16: Vec<bf16> = v_f32.iter().map(|&x| bf16::from_f32(x)).collect();
     let gqa_group = NUM_ATTENTION_HEADS / NUM_KV_HEADS;
@@ -222,10 +219,8 @@ fn tdd_fp8_kv_causal_and_splitk_decode_attention_match_bf16_reference() {
     };
     fp8_kv_causal_attention(&params, &mut io).unwrap();
 
-    // Near-BF16 accuracy: max abs error tight across all heads and dims.
     assert_allclose(&fp8_out, &bf16_ref, 2.5e-2, 5e-2, "fp8_kv_causal_vs_bf16");
 
-    // Verify Split-KV online-softmax merge across num_splits=1, 4, 8, 16 matches single-pass FP8 identically.
     for num_splits in [1usize, 4, 8, 16] {
         let mut split_out = vec![0.0f32; num_tokens * NUM_ATTENTION_HEADS * FULL_HEAD_DIM];
         let mut split_io = Fp8KvAttnIo {
@@ -250,13 +245,11 @@ fn tdd_fp8_kv_causal_and_splitk_decode_attention_match_bf16_reference() {
 
 #[test]
 fn tdd_splitk_nvfp4_gemv_and_lmhead_parity() {
-    // Test Split-K NVFP4 GEMV across typical Qwen4 projection shapes and lm_head slice (K = 2048).
     let n = 512;
-    let k = HIDDEN_SIZE; // 2048
+    let k = HIDDEN_SIZE;
     let mut w_f32 = deterministic_vec(n * k, 307, 0.5);
     let x = deterministic_vec(k, 311, 0.8);
 
-    // Align one vocabulary row with x to model a realistic winning lm_head token logit.
     let target_tok = 317usize;
     for (c, &xv) in x.iter().enumerate() {
         w_f32[target_tok * k + c] += 0.08 * xv;
@@ -264,11 +257,9 @@ fn tdd_splitk_nvfp4_gemv_and_lmhead_parity() {
 
     let w_q = Nvfp4Matrix::quantize(n, k, &w_f32).unwrap();
 
-    // Reference single-pass NVFP4 GEMV.
     let mut ref_nvfp4 = vec![0.0f32; n];
     nvfp4_gemv(&x, &w_q.as_view(), &mut ref_nvfp4).unwrap();
 
-    // Exact FP32 reference over original weights AND exact dequantized-weight matmul.
     let mut fp32_ref = vec![0.0f32; n];
     let mut dequant_ref = vec![0.0f32; n];
     let groups = k / NVFP4_GROUP_SIZE;
@@ -294,7 +285,6 @@ fn tdd_splitk_nvfp4_gemv_and_lmhead_parity() {
     }
     assert_allclose(&ref_nvfp4, &dequant_ref, 1e-4, 1e-5, "nvfp4_gemv_exact_dequant");
 
-    // Verify NVFP4 argmax matches FP32 argmax (critical for NVFP4 lm_head greedy decode parity!).
     let argmax_fp32 = fp32_ref
         .iter()
         .enumerate()
@@ -313,7 +303,6 @@ fn tdd_splitk_nvfp4_gemv_and_lmhead_parity() {
         "NVFP4 lm_head argmax diverged from FP32 reference"
     );
 
-    // Verify cosine similarity between NVFP4 GEMV and original FP32 GEMV > 0.99.
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
@@ -325,7 +314,6 @@ fn tdd_splitk_nvfp4_gemv_and_lmhead_parity() {
     let cosine = dot / (na.sqrt() * nb.sqrt());
     assert!(cosine > 0.99, "NVFP4 GEMV cosine similarity too low: {cosine}");
 
-    // Verify Split-K = 1, 2, 4, 8 match single-pass NVFP4 GEMV to FP32 summation precision!
     for split_k in [1usize, 2, 4, 8] {
         let mut out_split = vec![0.0f32; n];
         nvfp4_gemv_splitk(&x, &w_q.as_view(), split_k, &mut out_split).unwrap();
@@ -341,8 +329,6 @@ fn tdd_splitk_nvfp4_gemv_and_lmhead_parity() {
 
 #[test]
 fn tdd_vit_2d_rope_bf16_tiled_flash_attn_matches_f32_ref_across_multi_image() {
-    // 2 images with non-tile-multiple token counts (45 + 37 = 82) testing BLOCK_K=32 tiling
-    // AND strict cross-image isolation across cu_seqlens boundaries.
     let cu_seqlens = vec![0usize, 45, 82];
     let n = *cu_seqlens.last().unwrap();
     let params = Vit2dRopeAttnParams::qwen3_vl(n);
@@ -371,7 +357,6 @@ fn tdd_vit_2d_rope_bf16_tiled_flash_attn_matches_f32_ref_across_multi_image() {
     )
     .unwrap();
 
-    // Must achieve < 1e-2 BF16 parity against exact FP32 reference!
     let mut max_err = 0.0f32;
     for (&a, &e) in out_bf16.iter().zip(out_f32.iter()) {
         max_err = max_err.max((a - e).abs());
@@ -381,7 +366,6 @@ fn tdd_vit_2d_rope_bf16_tiled_flash_attn_matches_f32_ref_across_multi_image() {
         "BF16 tiled ViT 2D-RoPE FlashAttention max abs error {max_err} >= 1e-2"
     );
 
-    // Cross-image isolation test: mutating image 1's QKV must NOT change image 0's output.
     let mut qkv_perturbed = qkv.clone();
     let stride = 3 * params.num_heads * params.head_dim;
     for val in &mut qkv_perturbed[45 * stride..] {
@@ -407,7 +391,6 @@ fn tdd_vit_2d_rope_bf16_tiled_flash_attn_matches_f32_ref_across_multi_image() {
 
 #[test]
 fn tdd_engram_fp8_dequant_and_swizzled_nvfp4_activation_quantization() {
-    // 1. Engram FP8-to-F32 dequantization.
     let raw = deterministic_vec(2 * HIDDEN_SIZE, 503, 12.0);
     let weight_scale = 0.125f32;
     let fp8_rows: Vec<u8> = raw
@@ -424,7 +407,6 @@ fn tdd_engram_fp8_dequant_and_swizzled_nvfp4_activation_quantization() {
         );
     }
 
-    // 2. cuBLASLt 128x4 swizzled scale bijection check across padded dimensions.
     let rows_pad = 256usize;
     let k_blocks_pad = 8usize;
     let mut seen = HashSet::new();
@@ -440,9 +422,8 @@ fn tdd_engram_fp8_dequant_and_swizzled_nvfp4_activation_quantization() {
     }
     assert_eq!(seen.len(), rows_pad * k_blocks_pad);
 
-    // 3. F32 -> NVFP4 block-16 packed + 128x4 swizzled scales roundtrip verification.
-    let b = 37usize; // intentionally non-multiple of 128
-    let k = 80usize; // 5 block-16 groups -> intentionally non-multiple of 4 (padded to 8)
+    let b = 37usize;
+    let k = 80usize;
     let act = deterministic_vec(b * k, 509, 2.5);
     let tensor_scale = 0.02f32;
     let quant = quantize_f32_to_nvfp4_block16_swizzled(b, k, &act, tensor_scale).unwrap();
@@ -452,7 +433,6 @@ fn tdd_engram_fp8_dequant_and_swizzled_nvfp4_activation_quantization() {
     assert_eq!(quant.packed_data.len(), b * (k / 2));
     assert_eq!(quant.swizzled_scales.len(), 128 * 8);
 
-    // Verify padding slots in swizzled_scales are zeroed.
     for r in 0..quant.padded_rows {
         for kb in 0..quant.padded_k_blocks {
             if r >= b || kb >= (k / NVFP4_GROUP_SIZE) {
@@ -465,7 +445,6 @@ fn tdd_engram_fp8_dequant_and_swizzled_nvfp4_activation_quantization() {
         }
     }
 
-    // Verify dequantizing packed_data with swizzled_scales reconstructs activations accurately.
     let mut mse = 0.0f64;
     let mut energy = 0.0f64;
     for r in 0..b {
@@ -496,7 +475,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
     let manifest_src = std::fs::read_to_string(&sm120_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", sm120_path.display()));
 
-    // Manifest must cleanly #include every cohesive sm120 domain header.
     for hdr in common::SM120_DOMAIN_HEADERS {
         assert!(
             manifest_src.contains(&format!("#include \"{hdr}\"")),
@@ -506,7 +484,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
 
     let all_src = common::load_all_sm120_sources();
 
-    // Must contain sm_120a / Blackwell arch guard and hardware intrinsics.
     assert!(
         all_src.contains("__CUDA_ARCH__ >= 1200") || all_src.contains("__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200"),
         "sm120 headers must include __CUDA_ARCH__ >= 1200 guard"
@@ -526,7 +503,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
 
     let sm120_syms = extract_global_kernel_names(&all_src);
 
-    // Verify ZERO duplicate kernel symbols across all domain headers combined!
     let mut seen = HashSet::new();
     for sym in &sm120_syms {
         assert!(
@@ -535,7 +511,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
         );
     }
 
-    // Every required surviving sm_120a core kernel must be exported by qwen4_sm120.cu's domain headers.
     let required = [
         "moe_nvfp4_down_reduce_b1_sm120",
         "full_attn_prep_mrope_kv_fp8_d256",
@@ -567,7 +542,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
         );
     }
 
-    // Basic structural syntax sanity check: balanced braces, parens, and #if/#endif per file.
     for rel in std::iter::once("qwen4_sm120.cu").chain(common::SM120_DOMAIN_HEADERS.iter().copied()) {
         let src = std::fs::read_to_string(kernel_file_path(rel)).unwrap();
         let mut brace_depth = 0i32;
@@ -620,8 +594,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
 
 #[test]
 fn tdd_fp8_kv_subnormal_head_never_produces_nan_or_overflow() {
-    // A KV head containing a tiny subnormal float alongside zeros must NOT overflow
-    // `448.0 / max_abs` into `+inf` and turn zeros into `0.0 * inf = NaN` (FP8 0x7F)!
     let mut head = vec![0.0f32; FULL_HEAD_DIM];
     head[0] = 1e-38f32;
     head[17] = -1e-39f32;
@@ -640,7 +612,6 @@ fn tdd_fp8_kv_subnormal_head_never_produces_nan_or_overflow() {
         assert_eq!(v, 0.0, "subnormal-only head must safely quantize to 0.0 at idx {i}, got {v}");
     }
 
-    // Also verify `start_pos + num_tokens` usize overflow returns a clean error instead of panicking.
     let overflow_params = Fp8KvAttnParams::qwen4(usize::MAX, 1);
     let q = vec![0.0f32; NUM_ATTENTION_HEADS * FULL_HEAD_DIM];
     let k_fp8 = vec![0u8; NUM_KV_HEADS * FULL_HEAD_DIM];
@@ -665,8 +636,6 @@ fn tdd_fp8_kv_subnormal_head_never_produces_nan_or_overflow() {
 
 #[test]
 fn tdd_swizzled_nvfp4_activation_subnormal_scale_never_corrupts_zeros_to_max() {
-    // Subnormal `tensor_scale * fp8_scale` must NOT overflow `1.0 / eff_scale` to `+inf`
-    // and turn 0.0 activations into `0.0 * inf = NaN -> nibble 7 (+6.0)`!
     let b = 2usize;
     let k = 32usize;
     let mut act = vec![0.0f32; b * k];
@@ -679,12 +648,9 @@ fn tdd_swizzled_nvfp4_activation_subnormal_scale_never_corrupts_zeros_to_max() {
         assert_eq!(hi, 0.0, "packed byte {idx} hi nibble corrupted to {hi}");
     }
 
-    // Non-finite tensor_scale must be rejected cleanly.
     assert!(quantize_f32_to_nvfp4_block16_swizzled(b, k, &act, f32::NAN).is_err());
     assert!(quantize_f32_to_nvfp4_block16_swizzled(b, k, &act, f32::INFINITY).is_err());
 
-    // Cross-check cublaslt_nvfp4_scale_swizzle_offset against flat_image 128x4 formula across
-    // multiple row tiles and non-multiple-of-4 k_blocks.
     let rows = 300usize;
     let k_blocks = 13usize;
     let padded_cols = k_blocks.div_ceil(4) * 4;
@@ -709,7 +675,6 @@ fn tdd_swizzled_nvfp4_activation_subnormal_scale_never_corrupts_zeros_to_max() {
 
 #[test]
 fn tdd_l2_persistence_window_zero_bytes_forces_zero_hit_ratio() {
-    // CUDA Driver API requires `hit_ratio == 0.0` whenever `num_bytes == 0` in CUaccessPolicyWindow.
     let w_zero_req = L2PersistenceWindow::for_limit(0x1000, 0, 64 * 1024 * 1024, 1.0);
     assert_eq!(w_zero_req.num_bytes, 0);
     assert_eq!(w_zero_req.hit_ratio, 0.0);
@@ -723,25 +688,19 @@ fn tdd_l2_persistence_window_zero_bytes_forces_zero_hit_ratio() {
     assert_eq!(w_clamped.hit_ratio, 0.0);
 }
 
-
 #[test]
 fn tdd_gpu_argmax_batch_vocab_two_stage_matches_exact_cpu_and_ties() {
-    // Test both non-multiple-of-4 vocab size and realistic multi-row B=4 speculative batch.
     let vocab_size = 4_099usize;
     let batch_size = 4usize;
     let mut logits = deterministic_vec(batch_size * vocab_size, 701, 5.0);
 
-    // Row 0: clear unique winner near the end (inside non-float4 tail!).
     logits[vocab_size - 1] = 42.5;
-    // Row 1: exact tie at two indices across different Stage-1 blocks -> lowest index MUST win!
     logits[vocab_size + 137] = 19.25;
     logits[vocab_size + 2_891] = 19.25;
-    // Row 2: all strongly negative logits (below -1e30f!) -> must still pick the true max!
     for v in &mut logits[2 * vocab_size..3 * vocab_size] {
         *v = -1.0e32 - v.abs();
     }
     logits[2 * vocab_size + 777] = -5.0e31;
-    // Row 3: winner at index 0.
     logits[3 * vocab_size] = 99.0;
 
     for num_blocks in [1usize, 16, 128] {
@@ -751,7 +710,6 @@ fn tdd_gpu_argmax_batch_vocab_two_stage_matches_exact_cpu_and_ties() {
         assert_eq!(vals, vec![42.5, 19.25, -5.0e31, 99.0]);
     }
 
-    // Invalid shapes must error cleanly.
     assert!(gpu_argmax_batch_vocab_ref(&logits, 0, batch_size, 128).is_err());
     assert!(gpu_argmax_batch_vocab_ref(&logits, vocab_size, batch_size, 0).is_err());
     assert!(gpu_argmax_batch_vocab_ref(&logits[..10], vocab_size, batch_size, 128).is_err());
@@ -759,37 +717,32 @@ fn tdd_gpu_argmax_batch_vocab_two_stage_matches_exact_cpu_and_ties() {
 
 #[test]
 fn tdd_gpu_mtp_greedy_verify_all_accept_partial_reject_and_zero_drafts() {
-    // 1. All 3 drafts accepted -> emits all 3 drafts + bonus token (num_accepted = 4).
     let (acc, n) = gpu_mtp_greedy_verify_ref(&[10, 20, 30, 40], &[10, 20, 30]).unwrap();
     assert_eq!(n, 4);
     assert_eq!(acc, vec![10, 20, 30, 40]);
 
-    // 2. First draft mismatches -> emits only target's correction token (num_accepted = 1).
     let (acc, n) = gpu_mtp_greedy_verify_ref(&[99, 20, 30, 40], &[10, 20, 30]).unwrap();
     assert_eq!(n, 1);
     assert_eq!(acc, vec![99]);
 
-    // 3. Middle draft (idx 2) mismatches -> emits drafts[0..2] + target[2] (num_accepted = 3).
     let (acc, n) = gpu_mtp_greedy_verify_ref(&[10, 20, 777, 40], &[10, 20, 30]).unwrap();
     assert_eq!(n, 3);
     assert_eq!(acc, vec![10, 20, 777]);
 
-    // 4. Zero drafts (k_drafts = 0) -> emits target[0] (num_accepted = 1).
     let (acc, n) = gpu_mtp_greedy_verify_ref(&[555], &[]).unwrap();
     assert_eq!(n, 1);
     assert_eq!(acc, vec![555]);
 
-    // 5. Length mismatch must return Err.
     assert!(gpu_mtp_greedy_verify_ref(&[10, 20], &[10, 20]).is_err());
 }
 
 #[test]
 fn tdd_fused_linear_attn_prefill_sm120_bit_exact_vs_bf16_state_step_and_rmsnorm_gate() {
     let b = 6usize;
-    let nk = LINEAR_NUM_KEY_HEADS; // 16
-    let nv = LINEAR_NUM_VALUE_HEADS; // 32
-    let dk = LINEAR_KEY_HEAD_DIM; // 128
-    let dv = LINEAR_VALUE_HEAD_DIM; // 128
+    let nk = LINEAR_NUM_KEY_HEADS;
+    let nv = LINEAR_NUM_VALUE_HEADS;
+    let dk = LINEAR_KEY_HEAD_DIM;
+    let dv = LINEAR_VALUE_HEAD_DIM;
 
     let qkv = deterministic_vec(b * 8192, 801, 0.8);
     let z = deterministic_vec(b * 4096, 809, 1.2);
@@ -812,7 +765,6 @@ fn tdd_fused_linear_attn_prefill_sm120_bit_exact_vs_bf16_state_step_and_rmsnorm_
         .map(bf16::from_f32)
         .collect();
 
-    // 1. Run sm_120a tiled prefill reference (8 column tiles of 16 dv columns per head, 256 blocks).
     let mut sm120_state = init_state.clone();
     let mut sm120_raw_out = vec![0.0f32; b * nv * dv];
     let mut sm120_io = GdnSm120PrefillIo {
@@ -826,8 +778,6 @@ fn tdd_fused_linear_attn_prefill_sm120_bit_exact_vs_bf16_state_step_and_rmsnorm_
     };
     fused_linear_attn_prefill_sm120_d128_ref(b, &mut sm120_io).unwrap();
 
-    // 2. Prepare exact normalized inputs for `fused_linear_attn_step_bf16_state` and verify
-    //    BIT-EXACT parity on BOTH `raw_out` and final `ssm_state`!
     let mut q_norm = vec![0.0f32; b * nk * dk];
     let mut k_norm = vec![0.0f32; b * nk * dk];
     let mut v_all = vec![0.0f32; b * nv * dv];
@@ -877,7 +827,6 @@ fn tdd_fused_linear_attn_prefill_sm120_bit_exact_vs_bf16_state_step_and_rmsnorm_
     };
     fused_linear_attn_step_bf16_state(&params, &mut io).unwrap();
 
-    // Exact parity (tolerance solely for `(s_new * (q_i * scale))` vs `scale * sum(s_new * q_i)`).
     assert_allclose(
         &sm120_raw_out,
         &ref_raw_out,
@@ -890,8 +839,6 @@ fn tdd_fused_linear_attn_prefill_sm120_bit_exact_vs_bf16_state_step_and_rmsnorm_
         "sm120 prefill final BF16 state must be BIT-EXACT vs fused_linear_attn_step_bf16_state"
     );
 
-    // 3. Verify `gdn_rmsnorm_silu_gate_d128_ref` matches `fused_linear_attn_smem_d128` line 673
-    //    exact formula: `y * rsqrt(mean(y^2) + 1e-6) * norm_w * sigmoid(z)` (non-shifted norm_w!).
     let mut gated_out = vec![0.0f32; b * nv * dv];
     gdn_rmsnorm_silu_gate_d128_ref(&sm120_raw_out, &z, &norm_w, &mut gated_out, b).unwrap();
 
@@ -916,30 +863,24 @@ fn tdd_fused_linear_attn_prefill_sm120_bit_exact_vs_bf16_state_step_and_rmsnorm_
         "gdn_rmsnorm_gate_vs_sm121_exact",
     );
 
-    // Also verify in-place execution (raw_out aliases out) matches out-of-place bit-for-bit.
     let mut inplace_out = sm120_raw_out.clone();
     gdn_rmsnorm_silu_gate_d128_ref(&sm120_raw_out, &z, &norm_w, &mut inplace_out, b).unwrap();
     assert_eq!(inplace_out, gated_out);
 
-    // Keep q_scale referenced to verify exact 1/sqrt(128) constant.
     assert!((q_scale - params.scale).abs() < 1e-7);
 }
-
 
 #[test]
 fn tdd_moe_router_top8_256_fast_matches_sm121_softmax_top8_renorm_and_ties() {
     let b = 4usize;
     let mut logits = deterministic_vec(b * 256, 901, 3.0);
 
-    // Row 0: clear unique top-8.
     for k in 0..8 {
         logits[k * 29 + 3] = 10.0 - (k as f32) * 0.25;
     }
-    // Row 1: exact ties across multiple warps -> lowest expert index must win first!
     logits[256 + 17] = 12.0;
     logits[256 + 145] = 12.0;
     logits[256 + 210] = 12.0;
-    // Row 2: strongly negative logits (tests max subtraction numerical stability).
     for v in &mut logits[512..768] {
         *v = -1000.0 - v.abs();
     }
@@ -948,7 +889,6 @@ fn tdd_moe_router_top8_256_fast_matches_sm121_softmax_top8_renorm_and_ties() {
 
     let (fast_ids, fast_w) = moe_router_top8_256_fast_ref(&logits, b).unwrap();
 
-    // Exact naive reference mirroring `moe_router_top8_256` in `qwen4_sm121.cu` lines 841-903.
     let mut ref_ids = vec![0i32; b * 8];
     let mut ref_w = vec![0.0f32; b * 8];
     for row in 0..b {
@@ -992,23 +932,19 @@ fn tdd_moe_router_top8_256_fast_matches_sm121_softmax_top8_renorm_and_ties() {
     assert_eq!(fast_ids, ref_ids, "moe_router_top8_256_fast IDs diverged");
     assert_allclose(&fast_w, &ref_w, 1e-6, 1e-6, "moe_router_top8_256_fast_weights");
 
-    // Verify tie ordering on row 1 explicitly: 17 < 145 < 210.
     assert_eq!(&fast_ids[8..11], &[17, 145, 210]);
 
-    // Verify top-8 weights sum to 1.0 per token.
     for row in 0..b {
         let s: f32 = fast_w[row * 8..(row + 1) * 8].iter().sum();
         assert!((s - 1.0).abs() < 1e-5, "row {row} weights sum={s} != 1.0");
     }
 
-    // Invalid shape must error cleanly.
     assert!(moe_router_top8_256_fast_ref(&logits[..100], 1).is_err());
 }
 
 #[test]
 fn tdd_fused_hc_norm_down_nvfp4_b1_matches_grouped_gemma_rmsnorm_and_raw_nvfp4_down() {
     let streams = deterministic_vec(8192, 911, 1.5);
-    // Deliberately make each stream's Gemma RMSNorm weight distinct (hc_norm_w is [4, 2048]!).
     let mut norm_w_f32 = deterministic_vec(8192, 919, 0.4);
     for s in 0..4 {
         for i in 0..2048 {
@@ -1033,8 +969,6 @@ fn tdd_fused_hc_norm_down_nvfp4_b1_matches_grouped_gemma_rmsnorm_and_raw_nvfp4_d
     )
     .unwrap();
 
-    // Exact reference: grouped_gemma_rmsnorm_8192 (per-stream w[s*2048 + i] with 1.0 + w)
-    // followed by raw nvfp4_gemv (NO silu(v*0.25) since fused_hc_up_mix applies it!).
     let mut ref_normed = vec![0.0f32; 8192];
     for s in 0..4 {
         let base = s * 2048;
@@ -1049,7 +983,6 @@ fn tdd_fused_hc_norm_down_nvfp4_b1_matches_grouped_gemma_rmsnorm_and_raw_nvfp4_d
     nvfp4_gemv(&ref_normed, &down_q.as_view(), &mut ref_low).unwrap();
 
     assert_allclose(&fused_normed, &ref_normed, 1e-6, 1e-6, "hc_normed_exact");
-    // FP16 SMEM activation staging introduces ~1e-3 relative tolerance vs FP32 dot product.
     assert_allclose(&fused_low, &ref_low, 5e-2, 2e-2, "hc_low_raw_dot_vs_nvfp4_gemv");
 }
 
@@ -1067,9 +1000,6 @@ fn tdd_fused_hc_inject_combine_bf16_b1_matches_splitk32_with_quarter_scale() {
     fused_hc_inject_combine_bf16_b1_ref(&inject_w, &hc_normed, &block_out, &mut fused_streams)
         .unwrap();
 
-    // Exact reference matching `hc_inject_splitk32_bf16` + `fused_hc_combine_from_splitk32_4x2048`:
-    //   scale[s] = 2.0 * sigmoid(dot(inject_w[s], hc_normed) * 0.25)
-    //   hc_streams[s, col] += scale[s] * block_out[col]
     let mut ref_streams = init_streams;
     for s in 0..4 {
         let mut dot = 0.0f32;
@@ -1093,13 +1023,11 @@ fn tdd_fused_hc_inject_combine_bf16_b1_matches_splitk32_with_quarter_scale() {
 
 #[test]
 fn tdd_gemv_nvfp4_fp16x_b4_and_fused_shared_down_gated_parity() {
-    // 1. Batched FP16-activation NVFP4 GEMV (B = 1, 2, 3, 4) for MTP verify & lm_head.
     let n = 384usize;
-    let k = HIDDEN_SIZE; // 2048
+    let k = HIDDEN_SIZE;
     let mut w_f32 = deterministic_vec(n * k, 967, 0.4);
     let x_b4 = deterministic_vec(4 * k, 971, 0.8);
 
-    // Plant distinct argmax winners for each batch slot b = 0..4.
     let winners = [19usize, 113, 251, 377];
     for (b_idx, &row) in winners.iter().enumerate() {
         for c in 0..k {
@@ -1144,7 +1072,6 @@ fn tdd_gemv_nvfp4_fp16x_b4_and_fused_shared_down_gated_parity() {
         );
     }
 
-    // 2. Fused shared expert down_proj [2048, 512] NVFP4 * sigmoid(dot(gate_w [2048], x_in [2048])).
     let down_f32 = deterministic_vec(2048 * 512, 977, 0.3);
     let down_q = Nvfp4Matrix::quantize(2048, 512, &down_f32).unwrap();
     let gate_w: Vec<bf16> = deterministic_vec(2048, 983, 0.1)
@@ -1152,7 +1079,6 @@ fn tdd_gemv_nvfp4_fp16x_b4_and_fused_shared_down_gated_parity() {
         .map(bf16::from_f32)
         .collect();
     let x_in = deterministic_vec(2048, 991, 1.0);
-    // Include a large SwiGLU activation spike (> 65504 FP16 max) to verify zero overflow!
     let mut mid_in = deterministic_vec(512, 997, 1.2);
     mid_in[73] = 75_000.0;
 
@@ -1182,7 +1108,6 @@ fn tdd_gemv_nvfp4_fp16x_b4_and_fused_shared_down_gated_parity() {
     assert_allclose(&fused_out, &ref_out, 1e-3, 1e-4, "fused_shared_down_gated_nvfp4_b1");
 }
 
-
 #[test]
 fn tdd_fused_hc_batched_b4_norm_down_up_mix_and_inject_combine_parity() {
     let b = 4usize;
@@ -1195,7 +1120,6 @@ fn tdd_fused_hc_batched_b4_norm_down_up_mix_and_inject_combine_parity() {
     let down_f32 = deterministic_vec(256 * 8192, 1019, 0.3);
     let down_q = Nvfp4Matrix::quantize(256, 8192, &down_f32).unwrap();
 
-    // 1. Batched fused_hc_norm_down_nvfp4 (B=4) must match per-token B=1 bit-for-bit!
     let mut batched_normed = vec![0.0f32; b * 8192];
     let mut batched_low = vec![0.0f32; b * 256];
     fused_hc_norm_down_nvfp4_batched_ref(
@@ -1232,7 +1156,6 @@ fn tdd_fused_hc_batched_b4_norm_down_up_mix_and_inject_combine_parity() {
         );
     }
 
-    // 2. Batched fused_hc_up_mix_nvfp4_batched_sm120 (B=4) matches silu(x_low*0.25) -> nvfp4_gemv -> 0.25 * sum_s(sigmoid * normed)!
     let up_f32 = deterministic_vec(8192 * 256, 1021, 0.35);
     let up_q = Nvfp4Matrix::quantize(8192, 256, &up_f32).unwrap();
     let mut up_mix_out = vec![0.0f32; b * 2048];
@@ -1273,7 +1196,6 @@ fn tdd_fused_hc_batched_b4_norm_down_up_mix_and_inject_combine_parity() {
         "fused_hc_up_mix_nvfp4_batched_b4",
     );
 
-    // 3. Batched fused_hc_inject_combine (BF16 & FP8, B=4) matches per-token exact formula!
     let block_out = deterministic_vec(b * 2048, 1031, 0.9);
     let inject_bf16: Vec<bf16> = deterministic_vec(4 * 8192, 1033, 0.08)
         .into_iter()
@@ -1345,7 +1267,7 @@ fn tdd_fused_hc_batched_b4_norm_down_up_mix_and_inject_combine_parity() {
 
 #[test]
 fn tdd_v4_fused_gdn_in_proj_4way_and_qkv_3way_parity_b1_to_b4() {
-    let k = 64usize; // multiple of 32 for fast unit testing while matching NVFP4 block-16 & BF16 uint4
+    let k = 64usize;
     let n_qkv = 128usize;
     let n_z = 64usize;
     let n_a = 32usize;
@@ -1374,7 +1296,6 @@ fn tdd_v4_fused_gdn_in_proj_4way_and_qkv_3way_parity_b1_to_b4() {
     for batch in [1usize, 2, 3, 4] {
         let x = &x_all[..batch * k];
 
-        // 1. 4-way fused GDN input projection (NVFP4 qkv, NVFP4 z, BF16 a, BF16 b).
         let mut y_qkv = vec![0.0f32; batch * n_qkv];
         let mut y_z = vec![0.0f32; batch * n_z];
         let mut y_a = vec![0.0f32; batch * n_a];
@@ -1426,7 +1347,6 @@ fn tdd_v4_fused_gdn_in_proj_4way_and_qkv_3way_parity_b1_to_b4() {
         assert_allclose(&y_a, &ref_a, 1e-6, 1e-6, &format!("4way_gdn_a_b{batch}"));
         assert_allclose(&y_b, &ref_b, 1e-6, 1e-6, &format!("4way_gdn_b_b{batch}"));
 
-        // 2. 3-way fused Full Attention QKV projection.
         let mut y_q = vec![0.0f32; batch * n_q];
         let mut y_k = vec![0.0f32; batch * n_k];
         let mut y_v = vec![0.0f32; batch * n_v];
@@ -1471,7 +1391,6 @@ fn tdd_v4_dual_fp16_outputs_hc_up_mix_and_gdn_rmsnorm_gate_b1_to_b4() {
         .collect();
 
     for batch in [1usize, 2, 3, 4] {
-        // 1. fused_hc_up_mix_nvfp4_batched_fp16_sm120 dual output.
         let mut out_f32 = vec![0.0f32; batch * HIDDEN_SIZE];
         let mut out_fp16 = vec![f16::ZERO; batch * HIDDEN_SIZE];
         fused_hc_up_mix_nvfp4_batched_fp16_ref(
@@ -1497,7 +1416,6 @@ fn tdd_v4_dual_fp16_outputs_hc_up_mix_and_gdn_rmsnorm_gate_b1_to_b4() {
         let expected_fp16: Vec<f16> = ref_f32.iter().map(|&v| f16::from_f32(v)).collect();
         assert_eq!(out_fp16, expected_fp16, "HC up_mix dual FP16 mismatch at B={batch}");
 
-        // Nullable out_fp16 == None must also work cleanly.
         let mut out_f32_only = vec![0.0f32; batch * HIDDEN_SIZE];
         fused_hc_up_mix_nvfp4_batched_fp16_ref(
             &up_q.as_view(),
@@ -1510,7 +1428,6 @@ fn tdd_v4_dual_fp16_outputs_hc_up_mix_and_gdn_rmsnorm_gate_b1_to_b4() {
         .unwrap();
         assert_eq!(out_f32_only, ref_f32);
 
-        // 2. gdn_rmsnorm_silu_gate_fp16_d128 dual output.
         let elems = batch * nv * dv;
         let mut gdn_f32 = vec![0.0f32; elems];
         let mut gdn_fp16 = vec![f16::ZERO; elems];
@@ -1541,7 +1458,6 @@ fn tdd_v4_dual_fp16_outputs_hc_up_mix_and_gdn_rmsnorm_gate_b1_to_b4() {
 
 #[test]
 fn tdd_v4_batched_shared_expert_and_direct_moe_b1_to_b4() {
-    // 1. Batched shared expert gate+up+SwiGLU (FP16x) and down+gate across B = 1..=4.
     let mid_dim = 512usize;
     let gate_q =
         Nvfp4Matrix::quantize(mid_dim, HIDDEN_SIZE, &deterministic_vec(mid_dim * HIDDEN_SIZE, 1301, 0.3))
@@ -1587,7 +1503,6 @@ fn tdd_v4_batched_shared_expert_and_direct_moe_b1_to_b4() {
             &format!("shared_gate_up_swiglu_fp16x_b{batch}"),
         );
 
-        // Inject > 65504 spike in token (batch - 1) to verify batched down_gated never overflows FP16.
         let mut mid_spiked = mid.clone();
         mid_spiked[(batch - 1) * mid_dim + 17] = 72_000.0;
 
@@ -1620,8 +1535,6 @@ fn tdd_v4_batched_shared_expert_and_direct_moe_b1_to_b4() {
         }
     }
 
-    // 2. Direct zero-grouping / zero-atomic MoE (FP16x gate+up+SwiGLU + down_reduce) across B = 1..=4.
-    //    Use 12 distinct experts (with deliberate overlap across tokens to test shared-expert routing!).
     let num_experts = 12usize;
     let mut gate_u8 = Vec::with_capacity(num_experts * mid_dim * (HIDDEN_SIZE / 2));
     let mut gate_sc = Vec::with_capacity(num_experts * mid_dim * (HIDDEN_SIZE / NVFP4_GROUP_SIZE));
@@ -1677,17 +1590,16 @@ fn tdd_v4_batched_shared_expert_and_direct_moe_b1_to_b4() {
     };
 
     let topk_ids_all: Vec<i32> = vec![
-        0, 1, 2, 3, 4, 5, 6, 7, // tok 0
-        0, 2, 4, 6, 8, 9, 10, 11, // tok 1 (overlaps 0,2,4,6 with tok 0)
-        1, 3, 5, 7, 8, 9, 10, 11, // tok 2
-        0, 1, 8, 9, 2, 3, 10, 11, // tok 3
+        0, 1, 2, 3, 4, 5, 6, 7,
+        0, 2, 4, 6, 8, 9, 10, 11,
+        1, 3, 5, 7, 8, 9, 10, 11,
+        0, 1, 8, 9, 2, 3, 10, 11,
     ];
     let topk_w_all: Vec<f32> = (0..32).map(|i| 0.05 + (i % 8) as f32 * 0.02).collect();
     let sh_out_all = deterministic_vec(4 * HIDDEN_SIZE, 1701, 0.7);
     let sh_gate_all = [0.4f32, -0.7, 1.2, 0.0];
 
     for batch in [1usize, 2, 3, 4] {
-        // Test BOTH pre-gated (shared_gate = None) and fused-gate (shared_gate = Some) modes!
         for use_gate in [false, true] {
             let mut block_out = vec![0.0f32; batch * HIDDEN_SIZE];
             let mut io = MoeNvfp4DirectIo {
@@ -1700,7 +1612,6 @@ fn tdd_v4_batched_shared_expert_and_direct_moe_b1_to_b4() {
             };
             moe_nvfp4_direct_batched_ref(&weights, batch, &mut io).unwrap();
 
-            // Must match running B=1 independently for each token BIT-FOR-BIT!
             for tok in 0..batch {
                 let mut ref_tok = vec![0.0f32; HIDDEN_SIZE];
                 let mut tok_io = MoeNvfp4DirectIo {
@@ -1726,12 +1637,11 @@ fn tdd_v4_batched_shared_expert_and_direct_moe_b1_to_b4() {
     }
 }
 
-
 #[test]
 fn tdd_v6_moe_prelude_2launch_mega_fusion_parity_b1_to_b4() {
     let num_experts = 256usize;
     let mid_dim = 512usize;
-    let k = HIDDEN_SIZE; // 2048
+    let k = HIDDEN_SIZE;
 
     let router_w: Vec<bf16> = deterministic_vec(num_experts * k, 1801, 0.15)
         .into_iter()
@@ -1752,7 +1662,6 @@ fn tdd_v6_moe_prelude_2launch_mega_fusion_parity_b1_to_b4() {
     for batch in [1usize, 2, 3, 4] {
         let x = &x_all[..batch * k];
 
-        // Launch 1: fused_router_and_shared_gate_up_sm120
         let mut router_logits = vec![0.0f32; batch * num_experts];
         let mut sh_mid = vec![0.0f32; batch * mid_dim];
         let weights = RouterSharedGateUpWeights {
@@ -1766,7 +1675,6 @@ fn tdd_v6_moe_prelude_2launch_mega_fusion_parity_b1_to_b4() {
         };
         fused_router_and_shared_gate_up_sm120_ref(&weights, x, batch, &mut out1).unwrap();
 
-        // Exact reference for BF16 router_gate + FP16x shared_gate_up_swiglu.
         let mut ref_logits = vec![0.0f32; batch * num_experts];
         for tok in 0..batch {
             let x_tok = &x[tok * k..(tok + 1) * k];
@@ -1797,11 +1705,9 @@ fn tdd_v6_moe_prelude_2launch_mega_fusion_parity_b1_to_b4() {
         );
         assert_eq!(sh_mid, ref_mid, "v6_sh_mid mismatch at B={batch}");
 
-        // Inject > 65504 SwiGLU spike to verify Launch 2 preserves F32 SMEM immunity.
         let mut sh_mid_spiked = sh_mid.clone();
         sh_mid_spiked[(batch - 1) * mid_dim + 19] = 75_000.0;
 
-        // Launch 2: fused_top8_and_shared_down_sm120
         let mut topk_ids = vec![0i32; batch * 8];
         let mut topk_weights = vec![0.0f32; batch * 8];
         let mut shared_out = vec![0.0f32; batch * k];
@@ -1845,7 +1751,7 @@ fn tdd_v6_moe_prelude_2launch_mega_fusion_parity_b1_to_b4() {
 #[test]
 fn tdd_v6_hc_inject_and_norm_down_bf16_and_fp8_parity_b1_to_b4() {
     let eps = 1e-6f32;
-    let total_dim = 4 * HIDDEN_SIZE; // 8192
+    let total_dim = 4 * HIDDEN_SIZE;
     let low_rank = 256usize;
 
     let streams_all = deterministic_vec(4 * total_dim, 1901, 1.3);
@@ -1885,7 +1791,6 @@ fn tdd_v6_hc_inject_and_norm_down_bf16_and_fp8_parity_b1_to_b4() {
             eps,
         };
 
-        // 1. BF16 fused_hc_inject_and_norm_down_bf16_sm120
         let mut out_streams = vec![0.0f32; batch * total_dim];
         let mut out_normed = vec![0.0f32; batch * total_dim];
         let mut out_low = vec![0.0f32; batch * low_rank];
@@ -1923,7 +1828,6 @@ fn tdd_v6_hc_inject_and_norm_down_bf16_and_fp8_parity_b1_to_b4() {
         assert_eq!(out_normed, ref_normed, "v6 hc bf16 normed B={batch}");
         assert_eq!(out_low, ref_low, "v6 hc bf16 low B={batch}");
 
-        // 2. FP8 fused_hc_inject_and_norm_down_fp8_sm120
         let mut out_streams_fp8 = vec![0.0f32; batch * total_dim];
         let mut out_normed_fp8 = vec![0.0f32; batch * total_dim];
         let mut out_low_fp8 = vec![0.0f32; batch * low_rank];
@@ -1970,7 +1874,6 @@ fn tdd_v6_hc_inject_and_norm_down_bf16_and_fp8_parity_b1_to_b4() {
     }
 }
 
-
 #[test]
 fn tdd_v7_backend_lazy_cublaslt_and_rtld_lazy_invariants() {
     let backend_src = std::fs::read_to_string(
@@ -1980,7 +1883,6 @@ fn tdd_v7_backend_lazy_cublaslt_and_rtld_lazy_invariants() {
     )
     .unwrap();
 
-    // 1. open_any_library must use RTLD_LAZY | RTLD_LOCAL (not RTLD_NOW) to avoid ~150+ ms boot stall.
     assert!(
         backend_src.contains("libc::RTLD_LAZY | libc::RTLD_LOCAL"),
         "backend.rs must open shared libraries with RTLD_LAZY | RTLD_LOCAL"
@@ -1990,13 +1892,11 @@ fn tdd_v7_backend_lazy_cublaslt_and_rtld_lazy_invariants() {
         "backend.rs must not use eager RTLD_NOW"
     );
 
-    // 2. CudaBackend must store `cublas_lt: OnceLock<Option<CublasLtApi>>`.
     assert!(
         backend_src.contains("cublas_lt: OnceLock<Option<CublasLtApi>>"),
         "CudaBackend must store cublas_lt in std::sync::OnceLock<Option<CublasLtApi>>"
     );
 
-    // 3. CudaBackend::new must NOT eagerly load CublasLtApi; cublaslt_handle must lazily init it.
     let new_start = backend_src
         .find("pub fn new(device_ordinal: i32) -> Result<Self>")
         .expect("CudaBackend::new present");
@@ -2031,7 +1931,7 @@ fn tdd_v7_backend_lazy_cublaslt_and_rtld_lazy_invariants() {
 #[test]
 fn tdd_v7_hc_inject_rmsnorm_fp16_bf16_and_fp8_parity_b1_to_b8() {
     let eps = 1e-6f32;
-    let total_dim = 4 * HIDDEN_SIZE; // 8192
+    let total_dim = 4 * HIDDEN_SIZE;
 
     let streams_all = deterministic_vec(8 * total_dim, 2101, 1.25);
     let prev_normed_all = deterministic_vec(8 * total_dim, 2111, 1.05);
@@ -2068,7 +1968,6 @@ fn tdd_v7_hc_inject_rmsnorm_fp16_bf16_and_fp8_parity_b1_to_b8() {
             eps,
         };
 
-        // 1. BF16 variant
         let mut streams_bf16 = streams_in.to_vec();
         let mut next_normed = vec![0.0f32; batch * total_dim];
         let mut next_normed_fp16 = vec![f16::ZERO; batch * total_dim];
@@ -2107,7 +2006,6 @@ fn tdd_v7_hc_inject_rmsnorm_fp16_bf16_and_fp8_parity_b1_to_b8() {
         assert_eq!(next_normed, ref_normed, "v7 hc_inject_rmsnorm bf16 normed B={batch}");
         assert_eq!(next_normed_fp16, ref_fp16, "v7 hc_inject_rmsnorm bf16 fp16 B={batch}");
 
-        // 2. FP8 variant
         let mut streams_fp8 = streams_in.to_vec();
         let mut next_normed_fp8 = vec![0.0f32; batch * total_dim];
         let mut next_normed_fp16_fp8 = vec![f16::ZERO; batch * total_dim];
@@ -2156,11 +2054,10 @@ fn tdd_v7_hc_inject_rmsnorm_fp16_bf16_and_fp8_parity_b1_to_b8() {
 
 #[test]
 fn tdd_v7_linear_attn_verify_ckpt_zero_rollback_b1_to_b8() {
-    let nv = LINEAR_NUM_VALUE_HEADS; // 32
-    let dk = LINEAR_KEY_HEAD_DIM; // 128
-    let dv = LINEAR_VALUE_HEAD_DIM; // 128
-    let layer_state_elems = nv * dk * dv; // 524,288
-    // Simulate multi-layer checkpoint stride (layer_off + gap > layer_state_elems).
+    let nv = LINEAR_NUM_VALUE_HEADS;
+    let dk = LINEAR_KEY_HEAD_DIM;
+    let dv = LINEAR_VALUE_HEAD_DIM;
+    let layer_state_elems = nv * dk * dv;
     let slot_stride_elems = layer_state_elems + 1024;
 
     let qkv_all = deterministic_vec(8 * 8192, 2203, 0.7);
@@ -2197,7 +2094,6 @@ fn tdd_v7_linear_attn_verify_ckpt_zero_rollback_b1_to_b8() {
         fused_linear_attn_verify_ckpt_sm120_d128_ref(batch, slot_stride_elems, &mut ckpt_io)
             .unwrap();
 
-        // Must match fused_linear_attn_prefill_sm120_d128_ref bit-for-bit on raw_out & final ssm_state!
         let mut ref_state = init_state.clone();
         let mut ref_out = vec![0.0f32; batch * nv * dv];
         let mut ref_io = GdnSm120PrefillIo {
@@ -2213,7 +2109,6 @@ fn tdd_v7_linear_attn_verify_ckpt_zero_rollback_b1_to_b8() {
         assert_allclose(&raw_out, &ref_out, 1e-5, 1e-5, &format!("v7_gdn_verify_raw_out_b{batch}"));
         assert_eq!(ssm_state, ref_state, "v7_gdn_verify_final_state B={batch}");
 
-        // Every intermediate checkpoint slot `t < batch - 1` must match running prefix `t + 1` bit-for-bit!
         for t in 0..num_ckpts {
             let mut prefix_state = init_state.clone();
             let mut prefix_out = vec![0.0f32; (t + 1) * nv * dv];
@@ -2235,7 +2130,6 @@ fn tdd_v7_linear_attn_verify_ckpt_zero_rollback_b1_to_b8() {
                 "v7_gdn_verify_ckpt slot {t} diverged from exact prefix {} (B={batch})",
                 t + 1
             );
-            // Padding region after layer_state_elems in slot must remain untouched sentinel.
             assert!(
                 ckpt_buf[t * slot_stride_elems + layer_state_elems..(t + 1) * slot_stride_elems]
                     .iter()
@@ -2248,9 +2142,8 @@ fn tdd_v7_linear_attn_verify_ckpt_zero_rollback_b1_to_b8() {
 
 #[test]
 fn tdd_v7_gemv_b1_to_b8_hc_up_mix_v7_and_shortlist_lmhead_argmax() {
-    // 1. gemv_nvfp4_fp16x_b8_ref across B = 1..=8 (K=2048 and K=8192 small-N hc.down shape).
     let n = 64usize;
-    let k = HIDDEN_SIZE; // 2048
+    let k = HIDDEN_SIZE;
     let w_q = Nvfp4Matrix::quantize(n, k, &deterministic_vec(n * k, 2309, 0.4)).unwrap();
     let x_all = deterministic_vec(8 * k, 2311, 0.9);
     for batch in [1usize, 2, 3, 4, 5, 6, 7, 8] {
@@ -2261,7 +2154,6 @@ fn tdd_v7_gemv_b1_to_b8_hc_up_mix_v7_and_shortlist_lmhead_argmax() {
         assert_eq!(out_b8, out_ref, "gemv_nvfp4_fp16x_b8 mismatch at B={batch}");
     }
 
-    // 2. fused_hc_up_mix_nvfp4_v7_ref (FP16 s_low_h staging) across B = 1..=8.
     let up_q = Nvfp4Matrix::quantize(
         4 * HIDDEN_SIZE,
         256,
@@ -2299,7 +2191,6 @@ fn tdd_v7_gemv_b1_to_b8_hc_up_mix_v7_and_shortlist_lmhead_argmax() {
         assert_eq!(v7_fp16, expected_fp16, "v7_hc_up_mix_fp16 B={batch}");
     }
 
-    // 3. L2-resident shortlist lm_head + fused Stage-1 argmax (persistent 256 blocks -> Stage-2 reduce).
     let vocab_n = 1024usize;
     let mut lm_w = deterministic_vec(vocab_n * k, 2347, 0.4);
     let x_b1 = deterministic_vec(k, 2351, 0.8);
@@ -2321,7 +2212,6 @@ fn tdd_v7_gemv_b1_to_b8_hc_up_mix_v7_and_shortlist_lmhead_argmax() {
     assert_eq!(p_ids.len(), 256);
     assert_eq!(best_id, winner_vocab_id as i32);
 
-    // Cross-check against full FP16x GEMV restricted to shortlist_ids.
     let mut full_logits = vec![0.0f32; vocab_n];
     gemv_nvfp4_fp16x_b4_ref(&lm_q.as_view(), &x_b1, 1, &mut full_logits).unwrap();
     let mut exp_best_v = f32::NEG_INFINITY;
@@ -2339,8 +2229,7 @@ fn tdd_v7_gemv_b1_to_b8_hc_up_mix_v7_and_shortlist_lmhead_argmax() {
 
 #[test]
 fn tdd_v7_gdn_in_proj_4way_conv_splitkv_fp16_and_padded_nvfp4_quant_b1_to_b8() {
-    // 1. fused_gdn_in_proj_4way_conv_ref across B = 1..=8 with conv1d + SiLU + zero-rollback conv_ckpt.
-    let k = HIDDEN_SIZE; // 2048
+    let k = HIDDEN_SIZE;
     let n_qkv = 64usize;
     let n_z = 32usize;
     let n_a = 8usize;
@@ -2392,7 +2281,6 @@ fn tdd_v7_gdn_in_proj_4way_conv_splitkv_fp16_and_padded_nvfp4_quant_b1_to_b8() {
         };
         fused_gdn_in_proj_4way_conv_ref(&weights, &x_all[..batch * k], batch, &mut io).unwrap();
 
-        // Separate reference: fused_gdn_in_proj_4way_ref + depthwise conv1d + SiLU.
         let mut ref_qkv = vec![0.0f32; batch * n_qkv];
         let mut ref_z = vec![0.0f32; batch * n_z];
         let mut ref_a = vec![0.0f32; batch * n_a];
@@ -2437,7 +2325,6 @@ fn tdd_v7_gdn_in_proj_4way_conv_splitkv_fp16_and_padded_nvfp4_quant_b1_to_b8() {
         assert_eq!(conv_state, ref_state, "gdn_4way_conv final state mismatch B={batch}");
     }
 
-    // 2. Multi-split FP8 Full-Attn (B = 1..=8, dual F32 + FP16 output).
     let seq_len = 80usize;
     let k_f32 = deterministic_vec(seq_len * NUM_KV_HEADS * FULL_HEAD_DIM, 2503, 0.8);
     let v_f32 = deterministic_vec(seq_len * NUM_KV_HEADS * FULL_HEAD_DIM, 2521, 0.8);
@@ -2500,9 +2387,8 @@ fn tdd_v7_gdn_in_proj_4way_conv_splitkv_fp16_and_padded_nvfp4_quant_b1_to_b8() {
         }
     }
 
-    // 3. quantize_f32_to_nvfp4_block16_swizzled_padded zero-pads rows B..M_padded cleanly!
     let b = 21usize;
-    let m_padded = 32usize; // bucketed b_gemm % 16 == 0
+    let m_padded = 32usize;
     let k_q = 96usize;
     let act = deterministic_vec(b * k_q, 2551, 2.0);
     let ts = 0.02f32;
@@ -2516,15 +2402,6 @@ fn tdd_v7_gdn_in_proj_4way_conv_splitkv_fp16_and_padded_nvfp4_quant_b1_to_b8() {
     );
     assert_eq!(padded.swizzled_scales, unpadded.swizzled_scales);
 }
-
-
-// ============================================================================
-// V8 TDD TESTS: Router WAR Fix, 2D HC Inject+RMSNorm, GPU PLE Splice,
-// Single-W-Read B=5..8 GDN/QKV, W512 GDN Verify, SMEM X_fp16 & BF16-LUT MoE,
-// L2 Persist Helper, Persistent Top-K LM-Head & Lossless Stochastic Verify
-// ============================================================================
-
-
 
 #[test]
 fn tdd_v8_splice_ple_conv_state_after_reject_bit_exact_and_aliasing() {
@@ -2857,18 +2734,9 @@ fn tdd_v8_topk_softmax_filter_and_stochastic_verify_exact_lossless() {
     }
 }
 
-
-// ============================================================================
-// V9 TDD TESTS: Blackwell PTX 8.7+ Cache Policies & LDG.256, 170-SM Top-K,
-// Full-Attn Bank Conflict & Duplicate PDL Fix, Single-Graph Multi-Step MTP,
-// Ping-Pong S_A/S_B + Compact ReplaySSM, Vectorized hc.down & Packed __hfma2,
-// PinnedMappedBuffer + Async Memset + Stream/Event Backend Helpers
-// ============================================================================
-
 #[test]
 fn tdd_v9_mtp_advance_embed_norm_fc_add_cpu_ref_parity() {
-    // 1. Test `mtp_advance_ctrl_ref` across 3 chained MTP steps.
-    let mut ctrl = [10i32, 100, 100]; // [tok, rope_pos, kv_pos]
+    let mut ctrl = [10i32, 100, 100];
     let mut draft_tokens = [-1i32; 3];
     let mut draft_ids = vec![-1i32; 3 * 32];
     let mut draft_probs = vec![0.0f32; 3 * 32];
@@ -2904,7 +2772,6 @@ fn tdd_v9_mtp_advance_embed_norm_fc_add_cpu_ref_parity() {
     }
     assert_eq!(ctrl, [502, 104, 104]);
 
-    // 2. Test `fused_mtp_embed_and_norm_fp16_ref` + `fused_mtp_fc_add_hc_ref` for sync_b = 1, 4.
     let vocab = 32usize;
     let embed_f32 = deterministic_vec(vocab * HIDDEN_SIZE, 9001, 0.8);
     let embed_bf16: Vec<bf16> = embed_f32.iter().map(|&v| bf16::from_f32(v)).collect();
@@ -2958,7 +2825,6 @@ fn tdd_v9_mtp_advance_embed_norm_fc_add_cpu_ref_parity() {
         )
         .unwrap();
 
-        // Independent step-by-step reference: embed -> gemma rmsnorm -> fp16 -> nvfp4_gemv + broadcast add.
         for (b, &tok_id) in tok_ids.iter().enumerate().take(sync_b) {
             let tok = tok_id as usize;
             let emb_row: Vec<f32> = embed_bf16[tok * HIDDEN_SIZE..(tok + 1) * HIDDEN_SIZE]
@@ -3041,7 +2907,6 @@ fn tdd_v9_gdn_pingpong_and_replay_all30_exact_state_parity() {
             .collect();
         ssm_live_pool.extend_from_slice(&ssm_init);
 
-        // Reference checkpointing verify kernel.
         let mut ssm_ref_final = ssm_init.clone();
         let mut raw_out_ref = vec![0.0f32; batch * 4096];
         let mut ckpts_ref = vec![bf16::ZERO; max_log_steps * ssm_elems];
@@ -3057,7 +2922,6 @@ fn tdd_v9_gdn_pingpong_and_replay_all30_exact_state_parity() {
         };
         fused_linear_attn_verify_ckpt_sm120_d128_ref(batch, ssm_elems, &mut ckpt_io).unwrap();
 
-        // New V9 ping-pong kernel: S_live untouched, writes final state to S_alt + compact logs.
         let mut raw_out_pp = vec![0.0f32; batch * 4096];
         let ssm_in_slice = &ssm_live_pool[layer * ssm_elems..(layer + 1) * ssm_elems];
         let ssm_out_slice = &mut ssm_alt_pool[layer * ssm_elems..(layer + 1) * ssm_elems];
@@ -3080,20 +2944,17 @@ fn tdd_v9_gdn_pingpong_and_replay_all30_exact_state_parity() {
         };
         fused_linear_attn_verify_pingpong_sm120_d128_ref(batch, &mut pp_io).unwrap();
 
-        // Final output and final state must match checkpoint reference bit-for-bit!
         assert_allclose(&raw_out_pp, &raw_out_ref, 1e-5, 1e-5, "pingpong_raw_out");
         assert_eq!(
             ssm_out_slice,
             ssm_ref_final.as_slice(),
             "pingpong final S_alt must match verify_ckpt final state bit-for-bit"
         );
-        // S_live must remain completely untouched!
         assert_eq!(ssm_in_slice, ssm_init.as_slice());
 
         ckpt_ref_pools.push(ckpts_ref);
     }
 
-    // Verify `gdn_replay_all30_sm120_ref` reconstructs every early-rejection state `adv = 0..batch-1`!
     for adv in 0..batch {
         let mut replayed_pool = vec![bf16::ZERO; num_layers * ssm_elems];
         gdn_replay_all30_sm120_ref(
@@ -3124,7 +2985,6 @@ fn tdd_v9_gdn_pingpong_and_replay_all30_exact_state_parity() {
                 .iter()
                 .map(|v| v.to_f32())
                 .collect();
-            // Compact BF16 (k_norm, v) log matches full BF16 checkpoint within BF16 rounding tolerance.
             assert_allclose(
                 &got,
                 &exp,
@@ -3136,17 +2996,8 @@ fn tdd_v9_gdn_pingpong_and_replay_all30_exact_state_parity() {
     }
 }
 
-
-// ============================================================================
-// V10 TDD TESTS: Sub-Millisecond Decode Kernels (Hoisted hc_up_mix + Fast B=1..2
-// hc.down, Streaming L2-Safe MoE + Grouped B=2..8, Zero-Shuffle Direct-Fill Top-K
-// + Fast B=1..2 lm_head + 32B Dual Shortlist, Fast B=1 MTP + Real PDL Hoisting)
-// ============================================================================
-
 #[test]
 fn tdd_v10_zero_shuffle_direct_fill_topk_and_bitonic_merge_exact_parity() {
-    // Exact bit-for-bit Rust simulation of the V10 CUDA zero-shuffle direct-fill warp Top-K
-    // + 32-lane descending bitonic sort + warp-0 sorted-cursor merge across 4 and 8 warps!
     let run_block_topk = |rows: &[(f32, i32)], num_warps: usize, top_k: usize| -> (Vec<(f32, i32)>, usize) {
         let eff_k = top_k.min(32);
         let mut shuffle_rounds = 0usize;
@@ -3203,7 +3054,6 @@ fn tdd_v10_zero_shuffle_direct_fill_topk_and_bitonic_merge_exact_parity() {
             }
         }
 
-        // Per-warp 32-lane descending bitonic sort (exact CUDA network).
         for w in 0..num_warps {
             if eff_k > 1 {
                 let mut k = 2usize;
@@ -3238,7 +3088,6 @@ fn tdd_v10_zero_shuffle_direct_fill_topk_and_bitonic_merge_exact_parity() {
             }
         }
 
-        // Warp-0 O(eff_k) sorted-cursor merge.
         let mut cur = vec![0usize; num_warps];
         let mut out = Vec::with_capacity(top_k);
         for _ in 0..eff_k {
@@ -3267,7 +3116,6 @@ fn tdd_v10_zero_shuffle_direct_fill_topk_and_bitonic_merge_exact_parity() {
         (out, shuffle_rounds)
     };
 
-    // 1. Shortlist regime: 24 rows/warp (< 32 = eff_k) across 8 warps -> ZERO shuffle rounds!
     let shortlist_vals = deterministic_vec(192, 10001, 12.0);
     let shortlist_rows: Vec<(f32, i32)> = shortlist_vals
         .iter()
@@ -3283,7 +3131,6 @@ fn tdd_v10_zero_shuffle_direct_fill_topk_and_bitonic_merge_exact_parity() {
     exp_short.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     assert_eq!(&got_short[..32], &exp_short[..32]);
 
-    // 2. Full-vocab regime: 184 rows/warp (> 32) across 8 warps & 4 warps, top_k = 1, 5, 16, 32.
     let full_vals = deterministic_vec(1472, 10007, 15.0);
     let full_rows: Vec<(f32, i32)> = full_vals
         .iter()
@@ -3304,7 +3151,6 @@ fn tdd_v10_zero_shuffle_direct_fill_topk_and_bitonic_merge_exact_parity() {
             if top_k == 1 {
                 assert_eq!(shuf, 0, "Greedy top_k=1 must execute ZERO Top-K shuffles");
             } else {
-                // Direct-fill + threshold filter must cut shuffles dramatically (<35% of rows).
                 assert!(
                     shuf * 3 < full_rows.len(),
                     "Expected <33% shuffle rate for top_k={top_k}, got {shuf}/{}",
@@ -3314,27 +3160,14 @@ fn tdd_v10_zero_shuffle_direct_fill_topk_and_bitonic_merge_exact_parity() {
         }
     }
 
-    // 3. Constant-logit & NaN edge case: constant logits must trigger ONLY 1 cur_min init per warp,
-    //    and NaNs must never corrupt valid entries.
     let mut const_rows: Vec<(f32, i32)> = (0..512).map(|i| (0.0f32, i)).collect();
     const_rows[300] = (f32::NAN, 300);
     const_rows[400] = (4.25f32, 400);
     let (got_edge, shuf_edge) = run_block_topk(&const_rows, 8, 32);
     assert_eq!(got_edge[0], (4.25f32, 400));
     assert!(got_edge.iter().all(|(v, _)| !v.is_nan()));
-    // 8 warps * 1 init + 1 genuine insertion (4.25) = 9 shuffle rounds total out of 512 rows!
     assert_eq!(shuf_edge, 9);
 }
-
-
-// ============================================================================
-// V11 TDD TESTS: Blackwell Surgical Decode Kernels
-//   1. SMEM-staged b1/b2 GEMV, 4-way GDN conv, and 3-way QKV (eliminates L1/L2 replays)
-//   2. Zero-s_x / zero-s_w single-pass small_n_b2 & small_n_b4 (eliminates 8 K-loop barriers)
-//   3. Dedicated B=1..=4 gemv_nvfp4_lmhead_topk_b4_sm120 (scalar regs, 0 spills)
-//   4. Fused gdn_rmsnorm_silu_gate + gdn_out_proj b1..b4 (eliminates 30 launches + FP16 round-trip)
-//   5. 4 KiB SMEM-staged moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120 for B=1..=8
-// ============================================================================
 
 #[test]
 fn tdd_v11_fused_gdn_norm_gate_out_proj_and_small_n_exact_numerical_parity() {
@@ -3342,8 +3175,6 @@ fn tdd_v11_fused_gdn_norm_gate_out_proj_and_small_n_exact_numerical_parity() {
         ((i & !7) << 2) | (c << 3) | ((i & 7) ^ (c << 1) ^ ((i >> 3) & 1))
     };
 
-    // 1. Verify smem_x_swiz_u4_sm120 is a bijection over 0..256 AND the 16-head producer mapping
-    //    `u = h_local * 16 + (lane >> 1)` + `lane & 1` matches chunk `(c, q)` consumer mapping bit-for-bit!
     let mut seen_slots = HashSet::new();
     for u in 0..256usize {
         let s = smem_swiz(u >> 2, u & 3);
@@ -3352,11 +3183,8 @@ fn tdd_v11_fused_gdn_norm_gate_out_proj_and_small_n_exact_numerical_parity() {
     }
     assert_eq!(seen_slots.len(), 256);
 
-    // 2. Exact numerical match between:
-    //    (a) gdn_rmsnorm_silu_gate_fp16_d128_ref + gemv_nvfp4_fp16x_b4_ref
-    //    (b) Tile-by-tile (k0 = 0, 2048) swizzled-SMEM fused_gdn_norm_gate_out_proj simulation
     let n = 32usize;
-    let k = 4096usize; // 32 heads x 128
+    let k = 4096usize;
     let w_f32 = deterministic_vec(n * k, 11001, 0.45);
     let w_q = Nvfp4Matrix::quantize(n, k, &w_f32).unwrap();
     let norm_w: Vec<bf16> = deterministic_vec(128, 11003, 1.5)
@@ -3383,12 +3211,10 @@ fn tdd_v11_fused_gdn_norm_gate_out_proj_and_small_n_exact_numerical_parity() {
         let mut ref_out = vec![0.0f32; b * n];
         gemv_nvfp4_fp16x_b4_ref(&w_q.as_view(), &norm_f32, b, &mut ref_out).unwrap();
 
-        // Simulate fused kernel tile-by-tile with swizzled SMEM `s_x[b][256]` (each slot = 8 f16).
         let mut fused_out = vec![0.0f32; b * n];
         let mut s_x = vec![vec![[f16::ZERO; 8]; 256]; b];
 
         for k0 in (0..k).step_by(2048) {
-            // Producer: 4 warps x 4 iterations = 16 heads of 128 elements per tile.
             for (bi, s_x_bi) in s_x.iter_mut().enumerate().take(b) {
                 for h_local in 0..16usize {
                     let h_base = bi * k + k0 + h_local * 128;
@@ -3411,7 +3237,6 @@ fn tdd_v11_fused_gdn_norm_gate_out_proj_and_small_n_exact_numerical_parity() {
                     }
                 }
             }
-            // Consumer: NVFP4 dot product reading swizzled `s_x[bi][smem_swiz(chunk, q)]`.
             let vec_base = k0 / 32;
             for row in 0..n {
                 for chunk in 0..64usize {
@@ -3472,7 +3297,6 @@ fn tdd_v11_fused_gdn_norm_gate_out_proj_and_small_n_exact_numerical_parity() {
         );
     }
 
-    // 3. Verify zero-s_x single-pass small_n addressing for K = 2048, 8192, and 16384 at B = 1..=4.
     for k_small in [2048usize, 8192usize] {
         let n_small = 16usize;
         let w_f = deterministic_vec(n_small * k_small, 11101 + k_small as u64, 0.4);
@@ -3535,26 +3359,9 @@ fn tdd_v11_fused_gdn_norm_gate_out_proj_and_small_n_exact_numerical_parity() {
     }
 }
 
-
-// ============================================================================
-// V12 TDD TESTS: Blackwell L2-Normal MoE + 3x-Occupancy (510-Partial) lm_head
-//   A. L1::no_allocate.L2::evict_normal.L2::256B helpers for batched MoE
-//      (keeps duplicate intra-layer experts alive across B>1 inside the 36 MiB
-//      non-pinned L2 partition while hardware-pinned 60 MiB SSM stays untouched)
-//   B. 8-thread-per-expert 32B-aligned moe_nvfp4_down_reduce_l2_batched_sm120
-//   C. O(1)-per-iter multi-slot cursor merge in gpu_topk_softmax_filter_reduce
-//      for num_partials <= 1024 (covering num_partials = 510 at 3 blocks/SM)
-//   D. Zero-stack, zero-spill scalar-register gemv_nvfp4_lmhead_topk_batched_sm120
-//      for B = 1..=8 + verified B = 1..=8 multi-tile gemv_nvfp4_fp16x_small_n_b4_sm120
-// ============================================================================
-
 #[test]
 fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
-    // 1. Simulate 8-thread-per-expert 32B-aligned moe_nvfp4_down_reduce_l2_batched_sm120
-    //    (quad = lane >> 3 in 0..3, qlane = lane & 7 in 0..7, pair = 0..1, h = 0..1)
-    //    and verify bit-exact FP32 parity against moe_nvfp4_direct_batched_ref for B = 1, 2, 4, 8
-    //    with duplicate intra-layer experts shared across sibling tokens!
-    let hidden = HIDDEN_SIZE; // 2048
+    let hidden = HIDDEN_SIZE;
     let inter = 512usize;
     let num_experts = 16usize;
 
@@ -3608,7 +3415,6 @@ fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
         let x = deterministic_vec(b * hidden, 12100 + b as u64, 0.8);
         let shared_out = deterministic_vec(b * hidden, 12200 + b as u64, 0.5);
         let shared_gate = deterministic_vec(b, 12300 + b as u64, 1.5);
-        // Deliberately heavy intra-layer expert duplication across sibling tokens!
         let mut topk_ids = Vec::with_capacity(b * 8);
         let mut topk_weights = Vec::with_capacity(b * 8);
         for tok in 0..b {
@@ -3646,7 +3452,6 @@ fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
             }
         }
 
-        // Simulate 8-thread-per-expert 32B down_reduce kernel mapping (2 pairs x 4 quads x 8 qlanes).
         let mut sim_out = vec![0.0f32; b * hidden];
         for tok in 0..b {
             let sg = 1.0f32 / (1.0f32 + (-shared_gate[tok]).exp());
@@ -3704,8 +3509,6 @@ fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
                 sim_out[tok * hidden + row] = sg.mul_add(shared_out[tok * hidden + row], sum);
             }
         }
-        // Simulate legacy 16-thread-per-expert 16B down_reduce kernel mapping (4 pairs x 2 halves x 16 hlanes)
-        // to prove our V12 8-thread 32B mapping is mathematically identical to 1e-5 FP32 sum order!
         let mut legacy_bf16_out = vec![0.0f32; b * hidden];
         for tok in 0..b {
             let sg = 1.0f32 / (1.0f32 + (-shared_gate[tok]).exp());
@@ -3773,22 +3576,16 @@ fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
         );
     }
 
-    // 2. Simulate multi-slot O(1) cursor merge in gpu_topk_softmax_filter_reduce for
-    //    num_partials in {170, 256, 257, 510, 512, 680, 1024} (including exact tie-breaking
-    //    and sparse/padded partial lists!) and verify exact parity vs gpu_topk_softmax_filter_reduce_ref!
     let partial_top_k = 32usize;
     let neg_inf = f32::NEG_INFINITY;
     for num_partials in [170usize, 256, 257, 510, 512, 680, 1024] {
         let mut p_vals = vec![neg_inf; num_partials * partial_top_k];
         let mut p_ids = vec![-1i32; num_partials * partial_top_k];
-        // Populate sorted descending disjoint partial lists, including exact value ties across
-        // different partial blocks to stress deterministic smaller-ID tie-breaking!
         for p in 0..num_partials {
             let valid_len = if p % 37 == 0 { 0 } else if p % 13 == 0 { 5 } else { partial_top_k };
             let mut entries: Vec<(f32, i32)> = (0..valid_len)
                 .map(|j| {
                     let id = (p * partial_top_k + j) as i32;
-                    // Inject deliberate ties on every 11th id.
                     let val = if id % 11 == 0 {
                         9.5f32
                     } else {
@@ -3826,7 +3623,6 @@ fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
             )
             .unwrap();
 
-            // Simulate the 4-slot-per-thread (256 threads -> up to 1024 partials) cursor merge.
             let mut cur = vec![[0usize; 4]; 256];
             let mut val = vec![[neg_inf; 4]; 256];
             let mut id = vec![[i32::MAX; 4]; 256];
@@ -3892,7 +3688,6 @@ fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
                 }
             }
 
-            // Every surviving ID in ref_res must exactly match merged_i[0..ref_res.lens[0]].
             let out_len = ref_res.lens[0] as usize;
             assert!(out_len >= 1 && out_len <= eff_iters);
             assert_eq!(
@@ -3903,7 +3698,6 @@ fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
         }
     }
 
-    // 3. Verify gemv_nvfp4_fp16x_small_n_b4_sm120 multi-tile (b0 += 4) addressing for B = 5..=8!
     let k_small = 2048usize;
     let n_small = 16usize;
     let w_f = deterministic_vec(n_small * k_small, 12401, 0.4);
@@ -3961,12 +3755,6 @@ fn tdd_v12_l2_normal_moe_down_8thread_and_510_partial_topk_numerical_parity() {
         assert_allclose(&sim_y, &ref_y, 1e-4, 1e-4, &format!("v12_small_n_b4_tiled_b{b}"));
     }
 }
-
-
-// ============================================================================
-// V13 (Wave 1A): weight-resident batched hc_down, staged / expert-major MoE, fused T=0.2
-// stochastic reduce+verify, %globaltimer telemetry, multi-slot continuous-batching decode.
-// ============================================================================
 
 fn v13_body_of(src: &str, sig: &str) -> String {
     let start = src
@@ -4053,8 +3841,6 @@ impl V13MoeExperts {
     }
 }
 
-/// Deterministic `[B, 8]` router selections over `num_experts` with heavy cross-token duplication
-/// and no duplicate expert inside a single token (matches real top-8 routing).
 fn v13_topk_ids(batch: usize, num_experts: usize, seed: u64) -> Vec<i32> {
     let mut ids = Vec::with_capacity(batch * 8);
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -4110,12 +3896,10 @@ fn tdd_v13_hc_norm_down_batched_weight_resident_matches_per_token_ref_b1_to_b16(
             &mut low_ref,
         )
         .unwrap();
-        // Weight residency only changes WHEN weights are read, never the per-token arithmetic.
         assert_eq!(normed_v13, normed_ref, "v13 hc_normed diverged at B={batch}");
         assert_eq!(low_v13, low_ref, "v13 hc_low diverged at B={batch}");
     }
 
-    // B must be in 1..=64 (the kernel guards `B > 64`).
     let mut n = vec![0.0f32; 65 * 8192];
     let mut l = vec![0.0f32; 65 * 256];
     let s65 = deterministic_vec(65 * 8192, 13_004, 1.0);
@@ -4146,10 +3930,8 @@ fn tdd_v13_moe_build_expert_groups_deterministic_unique_list_b1_to_b16() {
         assert_eq!(g.active_experts.len(), 128);
         assert_eq!(g.group_offsets.len(), 129);
         assert_eq!(g.group_entries.len(), 128);
-        // Unique experts in ascending order, padded with -1.
         assert_eq!(&g.active_experts[..g.num_active], &uniq[..]);
         assert!(g.active_experts[g.num_active..].iter().all(|&e| e == -1));
-        // Offsets are a prefix sum; padding offsets equal total entries.
         let total = (batch * 8) as i32;
         assert_eq!(g.group_offsets[0], 0);
         assert!(g.group_offsets[g.num_active..].iter().all(|&o| o == total));
@@ -4162,14 +3944,11 @@ fn tdd_v13_moe_build_expert_groups_deterministic_unique_list_b1_to_b16() {
                 .filter(|&(_, &x)| x == e)
                 .map(|(i, _)| i as i32)
                 .collect();
-            // Entries for each expert are the flat `tok * 8 + slot` indices in ascending order.
             assert_eq!(&g.group_entries[s..t], &expect[..], "group {gi} (expert {e}) B={batch}");
         }
         assert!(g.group_entries[batch * 8..].iter().all(|&x| x == -1));
     }
 
-    // The expert-group builder keeps its own 16-token cap: `moe_build_expert_groups_v13_sm120`
-    // stages `B * 8 <= 128` entries in `s_ids[128]`, independent of the 64-slot decode cap.
     assert_eq!(fused_ops::MOE_V13_MAX_BATCH, 16);
     assert_eq!(fused_ops::MOE_V13_MAX_ENTRIES, 128);
     assert!(fused_ops::moe_build_expert_groups_v13_ref(&[0; 16 * 8], 16).is_ok());
@@ -4194,7 +3973,6 @@ fn tdd_v13_moe_expert_major_gate_up_down_and_staged_down_match_direct_ref_b1_to_
         let sh_out = &sh_out_all[..batch * HIDDEN_SIZE];
         let sh_gate = &sh_gate_all[..batch];
 
-        // Baseline: token-major direct MoE (gate_up + down + shared) reference.
         let mut direct = vec![0.0f32; batch * HIDDEN_SIZE];
         let mut io = MoeNvfp4DirectIo {
             topk_ids: &ids,
@@ -4206,7 +3984,6 @@ fn tdd_v13_moe_expert_major_gate_up_down_and_staged_down_match_direct_ref_b1_to_
         };
         moe_nvfp4_direct_batched_ref(&w, batch, &mut io).unwrap();
 
-        // V13 expert-major: builder -> gate_up (weights read once per unique expert) -> down -> f32 reduce.
         let groups = fused_ops::moe_build_expert_groups_v13_ref(&ids, batch).unwrap();
         let mut mid = vec![bf16::ZERO; batch * 8 * 512];
         fused_ops::moe_nvfp4_gate_up_swiglu_expert_major_v13_ref(&w, &groups, x, batch, &mut mid)
@@ -4227,7 +4004,6 @@ fn tdd_v13_moe_expert_major_gate_up_down_and_staged_down_match_direct_ref_b1_to_
         .unwrap();
         assert_allclose(&em_out, &direct, 2e-5, 2e-5, &format!("v13_expert_major_moe_b{batch}"));
 
-        // V13 staged (SMEM mid, 1 warp per expert slot, 16-lane xor reduce) down_reduce.
         let mut staged = vec![0.0f32; batch * HIDDEN_SIZE];
         let mut sio = fused_ops::MoeDownReduceStagedV13Io {
             topk_ids: &ids,
@@ -4248,7 +4024,6 @@ fn tdd_v13_fused_stoch_reduce_verify_t0p2_matches_filter_then_verify_and_telemet
     let partial_top_k = 32usize;
     for k_drafts in [0usize, 1, 3, 7] {
         let b = k_drafts + 1;
-        // Disjoint per-partial vocab ranges with strictly descending values inside each list.
         let mut vals = Vec::with_capacity(b * num_partials * partial_top_k);
         let mut ids = Vec::with_capacity(b * num_partials * partial_top_k);
         for t in 0..b {
@@ -4274,7 +4049,6 @@ fn tdd_v13_fused_stoch_reduce_verify_t0p2_matches_filter_then_verify_and_telemet
             &vals, &ids, b, num_partials, partial_top_k, &params,
         )
         .unwrap();
-        // Drafts: accept the target's top-1 for the first half, then a low-prob token.
         let drafts: Vec<i32> = (0..k_drafts)
             .map(|j| if j < k_drafts / 2 + 1 { target.ids[j * 32] } else { target.ids[j * 32 + 3] })
             .collect();
@@ -4311,7 +4085,6 @@ fn tdd_v13_fused_stoch_reduce_verify_t0p2_matches_filter_then_verify_and_telemet
         assert_eq!(fused.target, target, "fused target distribution k={k_drafts}");
         assert_eq!(fused.top1_prob.len(), b);
 
-        // Telemetry: exact T=0.2 softmax over the merged top-32 BEFORE top-p filtering.
         for t in 0..b {
             let base = t * num_partials * partial_top_k;
             let mut c: Vec<f32> = vals[base..base + num_partials * partial_top_k].to_vec();
@@ -4329,7 +4102,6 @@ fn tdd_v13_fused_stoch_reduce_verify_t0p2_matches_filter_then_verify_and_telemet
         }
     }
 
-    // Greedy (T = 0) telemetry is a point mass.
     let vals = vec![3.0f32, 2.0, 1.0, 0.5];
     let ids = vec![10i32, 11, 12, 13];
     let greedy = TopKFilterParams {
@@ -4346,7 +4118,6 @@ fn tdd_v13_fused_stoch_reduce_verify_t0p2_matches_filter_then_verify_and_telemet
         .unwrap();
     assert_eq!(g.accepted, vec![10]);
     assert_eq!((g.top1_prob[0], g.margin[0], g.entropy_top32[0]), (1.0, 1.0, 0.0));
-    // B = k_drafts + 1 must be <= 8.
     let v9 = vec![1.0f32; 9 * 4];
     let i9 = vec![1i32; 9 * 4];
     assert!(
@@ -4384,7 +4155,6 @@ fn tdd_v13_paged_fp8_multi_slot_decode_attention_matches_contiguous_causal_ref()
             let seq_lens: Vec<i32> = (0..num_slots)
                 .map(|c| (1 + (c * 37 + 11) % (page_size * max_pages - 1)) as i32)
                 .collect();
-            // Scrambled physical pages (each slot gets distinct pages).
             let mut page_table = vec![0i32; num_slots * max_pages];
             for (i, p) in page_table.iter_mut().enumerate() {
                 *p = ((i * 7 + 3) % num_pages) as i32;
@@ -4462,7 +4232,6 @@ fn tdd_v13_paged_fp8_multi_slot_decode_attention_matches_contiguous_causal_ref()
         }
     }
 
-    // Rejects C > 64 (the 64-slot CUDA guard), unsupported page size, and out-of-range page ids.
     assert_eq!(fused_ops::V13_MAX_DECODE_BATCH, 64);
     let bad = fused_ops::PagedFp8MultiSlotV13Params { num_slots: 65, page_size: 16, max_pages_per_seq: 1, scale: 1.0 };
     let mut o = vec![0.0f32; 65 * nq * hd];
@@ -4505,8 +4274,6 @@ fn tdd_v13_gdn_multi_slot_decode_matches_independent_per_slot_conv_and_deltanet_
             .map(|&v| bf16::from_f32(v))
             .collect();
         let mut ssm_pool = init_state.clone();
-        // Prefill hand-off: every slot starts from a non-zero `[8192, 3]` shift-register conv state
-        // `[x(-3), x(-2), x(-1)]`, exactly what the single-stream prefill leaves in `conv_state`.
         let init_conv = deterministic_vec(pool * QKV * 3, 13_520 + num_slots as u64, 0.7);
         let mut conv_pool = init_conv.clone();
         let mut ref_states: Vec<Vec<bf16>> = slot_ids
@@ -4515,7 +4282,6 @@ fn tdd_v13_gdn_multi_slot_decode_matches_independent_per_slot_conv_and_deltanet_
             .collect();
         let mut ref_hist: Vec<Vec<f32>> = vec![Vec::new(); num_slots];
 
-        // 5 decode steps: the first 3 still read prefilled conv history.
         for step in 0..5u64 {
             let qkv_raw = deterministic_vec(num_slots * QKV, 13_600 + step * 31 + num_slots as u64, 1.1);
             let a_proj = deterministic_vec(num_slots * 32, 13_700 + step, 1.0);
@@ -4579,14 +4345,12 @@ fn tdd_v13_gdn_multi_slot_decode_matches_independent_per_slot_conv_and_deltanet_
                     &ref_states[c][..],
                     "gdn multi-slot ssm_state slot={c} C={num_slots} step={step}"
                 );
-                // Conv state stays in the single-stream `[8192, 3]` layout: `[x(t-2), x(t-1), x(t)]`.
                 for ch in [0usize, 2047, 2048, 4095, 4096, 8191] {
                     let st = &conv_pool[(s * QKV + ch) * 3..(s * QKV + ch) * 3 + 3];
                     assert_eq!(st, &[hist(2, ch), hist(1, ch), xr[ch]], "conv layout slot={c} ch={ch} step={step}");
                 }
             }
         }
-        // Pool slots NOT referenced by slot_ids must be untouched.
         for s in 0..pool {
             if !slot_ids.contains(&s) {
                 assert_eq!(&ssm_pool[s * head_elems..(s + 1) * head_elems], &init_state[s * head_elems..(s + 1) * head_elems]);
@@ -4595,8 +4359,6 @@ fn tdd_v13_gdn_multi_slot_decode_matches_independent_per_slot_conv_and_deltanet_
         }
     }
 
-    // A slot's multi-slot conv update equals the single-stream `fused_gdn_in_proj_4way_conv_ref`
-    // shift register for the same raw inputs (same `[8192, 3]` layout, zero conversion on hand-off).
     {
         let x_seq = deterministic_vec(3 * QKV, 13_900, 0.9);
         let mut multi_conv = vec![0.0f32; QKV * 3];
@@ -4617,7 +4379,6 @@ fn tdd_v13_gdn_multi_slot_decode_matches_independent_per_slot_conv_and_deltanet_
         assert_eq!(multi_conv, expected, "multi-slot conv must equal the single-stream shift register");
     }
 
-    // Duplicate slot ids would race inside a single launch -> rejected; old 4-entry ring sizes too.
     let mut ssm = vec![bf16::ZERO; 2 * head_elems];
     let mut conv = vec![0.0f32; 2 * QKV * 3];
     let z = vec![0.0f32; 2 * QKV];
@@ -4636,7 +4397,6 @@ fn tdd_v13_gdn_multi_slot_decode_matches_independent_per_slot_conv_and_deltanet_
     assert!(fused_ops::gdn_decode_multi_slot_v13_ref(2, &mut io).is_err());
 }
 
-/// Independent per-token Q/K GemmaRMSNorm + interleaved 3D mRoPE (theta = 1e7, rotary_dim = 64).
 fn v13_norm_rope_head(x: &[f32], w: &[bf16], q_scale: f32, pos: [i32; 3]) -> Vec<f32> {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / 256.0;
     let r = (1.0 / (ms + 1e-6).sqrt()) * q_scale;
@@ -4666,13 +4426,11 @@ fn tdd_v13_paged_kv_prep_multi_slot_scatter_matches_per_slot_norm_rope_fp8_c1_c8
     for num_slots in [1usize, 8, 16] {
         let max_pages = 5usize;
         let num_pages = num_slots * max_pages + 2;
-        // Current-token rows hit page offsets 0, 15 and the middle, across page boundaries.
         let seq_lens: Vec<i32> = (0..num_slots)
             .map(|c| [1, 16, 17, 32, 40, 80, 49, 65][c % 8])
             .collect();
         let mut page_table = vec![0i32; num_slots * max_pages];
         for (i, p) in page_table.iter_mut().enumerate() {
-            // 11 is coprime with every `num_pages` here (7, 42, 82): distinct, scrambled pages.
             *p = ((i * 11 + 3) % num_pages) as i32;
         }
         let pos: Vec<[i32; 3]> = (0..num_slots)
@@ -4748,7 +4506,6 @@ fn tdd_v13_paged_kv_prep_multi_slot_scatter_matches_per_slot_norm_rope_fp8_c1_c8
                 }
             }
         }
-        // Every other page row is untouched: no stray scatter writes.
         for row in 0..rows {
             if written_rows.contains(&row) {
                 continue;
@@ -4760,8 +4517,6 @@ fn tdd_v13_paged_kv_prep_multi_slot_scatter_matches_per_slot_norm_rope_fp8_c1_c8
         }
     }
 
-    // Rejections: C > 16, unsupported page size, empty sequence, page id out of range,
-    // sequence beyond its page table, and two slots scattering into the same page row.
     let z = vec![0.0f32; 17 * nq * 2 * hd];
     let mut qo = vec![0.0f32; 17 * nq * hd];
     let mut go = vec![0.0f32; 17 * nq * hd];
@@ -4801,14 +4556,6 @@ fn tdd_v13_paged_kv_prep_multi_slot_scatter_matches_per_slot_norm_rope_fp8_c1_c8
     assert!(run(2, 16, &[1, 1], &[3, 3]).is_err());
 }
 
-
-// ============================================================================
-// V14 (Wave 3A-1-Decode): mega-fused sm_120a decode kernels.
-//   1. hc inject + per-stream RMSNorm + weight-resident NVFP4 hc.down (replaces 2 launches/layer).
-//   2. GDN ping-pong verify + per-head RMSNorm + sigmoid(z) gate (replaces 2 launches/layer).
-//   3. Routed top-8 down_reduce + gated shared-expert down in one accumulator (replaces 2).
-// ============================================================================
-
 #[test]
 fn tdd_v14_hc_inject_norm_down_matches_inject_rmsnorm_then_norm_down_b1_to_b8() {
     const TOTAL: usize = 4 * HIDDEN_SIZE;
@@ -4846,7 +4593,6 @@ fn tdd_v14_hc_inject_norm_down_matches_inject_rmsnorm_then_norm_down_b1_to_b8() 
         };
         fused_ops::fused_hc_inject_norm_down_v14_ref(&inject_w, &input, batch, &mut out).unwrap();
 
-        // Baseline: the 2 launches it replaces (V7 inject+rmsnorm in-place, then V13 norm+down).
         let mut streams = streams_all[..batch * TOTAL].to_vec();
         let mut normed = vec![0.0f32; batch * TOTAL];
         let mut normed_h = vec![f16::ZERO; batch * TOTAL];
@@ -4874,11 +4620,9 @@ fn tdd_v14_hc_inject_norm_down_matches_inject_rmsnorm_then_norm_down_b1_to_b8() 
         assert_eq!(normed_v14, normed13, "v14 normed != v13 norm_down normed at B={batch}");
         assert_eq!(normed_h_v14, normed_h, "v14 next_hc_normed_fp16 diverged at B={batch}");
         assert_eq!(low_v14, low13, "v14 hc_low diverged at B={batch}");
-        // Out-of-place: the input streams are never modified.
         assert_eq!(input.hc_streams_in, &streams_all[..batch * TOTAL]);
     }
 
-    // B must be in 1..=8.
     for bad in [0usize, 9] {
         let input = HcInjectNormDownIn {
             prev_hc_normed: &[],
@@ -4945,7 +4689,6 @@ fn tdd_v14_gdn_verify_pingpong_rmsnorm_gate_matches_pingpong_then_gate_b1_to_b8(
             fused_ops::fused_gdn_verify_pingpong_rmsnorm_gate_v14_ref(batch, &mut io, &mut gate).unwrap();
         }
 
-        // Baseline: the 2 launches it replaces.
         let mut ssm = vec![bf16::ZERO; state_elems];
         let mut raw = vec![0.0f32; n];
         let mut kv = vec![bf16::ZERO; log_steps * 48 * 128];
@@ -4978,7 +4721,6 @@ fn tdd_v14_gdn_verify_pingpong_rmsnorm_gate_matches_pingpong_then_gate_b1_to_b8(
         assert!(out_v14.iter().all(|v| v.is_finite()));
     }
 
-    // B must be in 1..=8.
     let mut ssm = vec![bf16::ZERO; state_elems];
     let qkv9 = deterministic_vec(9 * 8192, 1, 0.5);
     let ab9 = deterministic_vec(9 * NV, 2, 0.5);
@@ -5039,7 +4781,6 @@ fn tdd_v14_moe_down_shared_reduce_matches_staged_down_plus_gated_shared_b1_to_b1
             fused_ops::moe_nvfp4_down_shared_reduce_v14_ref(&w, &shared_down.as_view(), batch, &mut io)
                 .unwrap();
 
-            // Baseline: shared expert down (ungated F32 GEMV) then V13 staged routed down + gated shared.
             let mut sh_out = vec![0.0f32; batch * HIDDEN_SIZE];
             for b in 0..batch {
                 nvfp4_gemv(
@@ -5069,7 +4810,6 @@ fn tdd_v14_moe_down_shared_reduce_matches_staged_down_plus_gated_shared_b1_to_b1
         }
     }
 
-    // B must be in 1..=64 (one block row per token); expert ids in range.
     let mut out = vec![0.0f32; 65 * HIDDEN_SIZE];
     let ids65 = vec![0i32; 65 * 8];
     let tw65 = vec![0.1f32; 65 * 8];
@@ -5097,11 +4837,6 @@ fn tdd_v14_moe_down_shared_reduce_matches_staged_down_plus_gated_shared_b1_to_b1
     assert!(fused_ops::moe_nvfp4_down_shared_reduce_v14_ref(&w, &shared_down.as_view(), 1, &mut io).is_err());
 }
 
-
-// ============================================================================
-// V14.1: K=8192 weight-resident small-N GEMV, gated MoE shared down, multi-slot PLE
-// ============================================================================
-
 #[test]
 fn tdd_v14_1_small_n_k8192_b8_gemv_matches_fp16x_b8_ref() {
     const K: usize = 8192;
@@ -5117,7 +4852,6 @@ fn tdd_v14_1_small_n_k8192_b8_gemv_matches_fp16x_b8_ref() {
         assert!(v14.iter().all(|v| v.is_finite()));
     }
 
-    // B must be in 1..=8 and K must be exactly 8192.
     let x9 = vec![0.0f32; 9 * K];
     let mut y9 = vec![0.0f32; 9 * N];
     assert!(fused_ops::gemv_nvfp4_fp16x_small_n_k8192_b8_v14_ref(&w.as_view(), &x9, 9, &mut y9).is_err());
@@ -5150,7 +4884,6 @@ fn tdd_v14_1_moe_down_shared_gated_reduce_matches_gate_gemv_plus_v14_b1_b4_b8() 
     let x_all = deterministic_vec(8 * HIDDEN_SIZE, 14_124, 1.1);
     let tw_all: Vec<f32> = (0..8 * 8).map(|i| 0.03 + (i % 8) as f32 * 0.017).collect();
 
-    // Normal SwiGLU values and spikes far above the FP16 max (65504): the F32 shared path must not clip.
     let sh_normal = deterministic_vec(8 * MID, 14_125, 1.7);
     let sh_spiky: Vec<f32> = sh_normal
         .iter()
@@ -5167,7 +4900,6 @@ fn tdd_v14_1_moe_down_shared_gated_reduce_matches_gate_gemv_plus_v14_b1_b4_b8() 
             let sh_mid = &sh_mid_all[..batch * MID];
             let x_in = &x_all[..batch * HIDDEN_SIZE];
 
-            // Baseline gate logits: dot(shared_gate_w, x_in[tok]) in F64.
             let logits: Vec<f32> = (0..batch)
                 .map(|tok| {
                     gate_w
@@ -5222,7 +4954,6 @@ fn tdd_v14_1_moe_down_shared_gated_reduce_matches_gate_gemv_plus_v14_b1_b4_b8() 
         }
     }
 
-    // B must be in 1..=16 and gate shapes must match.
     let ids = v13_topk_ids(1, experts.num_experts, 1);
     let mut out = vec![0.0f32; HIDDEN_SIZE];
     let mut io = fused_ops::MoeDownSharedGatedReduceV14Io {
@@ -5295,13 +5026,11 @@ fn tdd_v14_1_ple_layer1_multi_slot_matches_single_slot_per_slot_across_rotations
         eps: 1e-6,
     };
 
-    // Per-slot token streams: slot s sees STEPS tokens.
     let hc_in: Vec<Vec<f32>> = (0..SLOTS).map(|s| deterministic_vec(STEPS * TOTAL, 14_140 + s as u64, 1.2)).collect();
     let k_in: Vec<Vec<f32>> = (0..SLOTS).map(|s| deterministic_vec(STEPS * TOTAL, 14_150 + s as u64, 0.8)).collect();
     let v_in: Vec<Vec<f32>> = (0..SLOTS).map(|s| deterministic_vec(STEPS * HIDDEN_SIZE, 14_160 + s as u64, 0.7)).collect();
     let init_state: Vec<Vec<f32>> = (0..SLOTS).map(|s| deterministic_vec(TOTAL * 9, 14_170 + s as u64, 0.5)).collect();
 
-    // Reference: each slot alone through the exact single-slot kernel (B = STEPS).
     let mut ref_hc = hc_in.clone();
     let mut ref_state = init_state.clone();
     for s in 0..SLOTS {
@@ -5309,7 +5038,6 @@ fn tdd_v14_1_ple_layer1_multi_slot_matches_single_slot_per_slot_across_rotations
             .unwrap();
     }
 
-    // Single-slot reference agrees with an independent F64 implementation.
     {
         let mut hc = hc_in[0][..TOTAL].to_vec();
         let mut st = init_state[0].clone();
@@ -5322,7 +5050,6 @@ fn tdd_v14_1_ple_layer1_multi_slot_matches_single_slot_per_slot_across_rotations
         assert_allclose(&st_r, &st, 1e-4, 1e-4, "v14_1_ple_exact_ref_vs_f64_state");
     }
 
-    // Multi-slot: each step packs a rotating subset of slots into rows (slot -> row changes every step).
     let mut hc_out: Vec<Vec<f32>> = hc_in.clone();
     let mut states = init_state.clone();
     for step in 0..STEPS {
@@ -5337,7 +5064,6 @@ fn tdd_v14_1_ple_layer1_multi_slot_matches_single_slot_per_slot_across_rotations
             v_rows[row * HIDDEN_SIZE..(row + 1) * HIDDEN_SIZE]
                 .copy_from_slice(&v_in[s][step * HIDDEN_SIZE..(step + 1) * HIDDEN_SIZE]);
         }
-        // Each row's conv state is the slot's own buffer (the device kernel gets `conv_state_ptrs[row]`).
         let mut slot_refs: Vec<Option<&mut Vec<f32>>> = states.iter_mut().map(Some).collect();
         let mut row_states: Vec<&mut [f32]> =
             order.iter().map(|&s| slot_refs[s].take().unwrap().as_mut_slice()).collect();
@@ -5352,7 +5078,6 @@ fn tdd_v14_1_ple_layer1_multi_slot_matches_single_slot_per_slot_across_rotations
         assert_eq!(states[s], ref_state[s], "multi-slot conv_state diverged for slot {s}");
     }
 
-    // C must match the number of conv states and be >= 1.
     let mut hc1 = vec![0.0f32; TOTAL];
     let mut st1 = vec![0.0f32; TOTAL * 9];
     let mut one: Vec<&mut [f32]> = vec![st1.as_mut_slice()];
@@ -5368,13 +5093,6 @@ fn tdd_v14_1_ple_layer1_multi_slot_matches_single_slot_per_slot_across_rotations
     let mut none: Vec<&mut [f32]> = Vec::new();
     assert!(fused_ops::fused_ple_engram_layer1_multi_slot_v14_ref(&w, &mut [], &[], &[], &mut none, 0).is_err());
 }
-
-
-// ============================================================================
-// V15 (Wave 5A): DFlash2 draft GPU kernels + B = 8 expert-major MoE (8 rows / block,
-// chunk-of-4 token reuse).
-// ============================================================================
-
 
 fn v15_bf16_vec(len: usize, seed: u64, scale: f32) -> Vec<bf16> {
     deterministic_vec(len, seed, scale).into_iter().map(bf16::from_f32).collect()
@@ -5394,9 +5112,6 @@ fn tdd_v15_dflash2_grouped_conv_ref_sides_and_block_boundary_mask() {
         let mut out = vec![0.0f32; batch * H];
         fused_ops::dflash2_grouped_conv_ref(&x, &coeffs, &base, batch, side, block_size, &mut out).unwrap();
 
-        // Independent prepare/finish formulation: per-token effective depthwise kernel
-        // `k_eff[t][h] = base[side][t][h] + coeffs[b][side][t][h / 16]`, then a causal 2-tap
-        // conv that never crosses a block boundary.
         for b in 0..batch {
             let k_eff = |t: usize, h: usize| {
                 base[(side * 2 + t) * H + h].to_f32() + coeffs[((b * 2 + side) * 2 + t) * 128 + h / 16].to_f32()
@@ -5410,7 +5125,6 @@ fn tdd_v15_dflash2_grouped_conv_ref_sides_and_block_boundary_mask() {
                 assert!((got - want).abs() <= 1e-5 * (1.0 + want.abs()), "side {side} b {b} h {h}: {got} vs {want}");
             }
         }
-        // Block starts (`pos_in_blk == 0`) mask tap 1 exactly: only tap 0 contributes.
         for b in (0..batch).step_by(block_size) {
             for h in [0usize, 15, 16, 1023, H - 1] {
                 let t0 = (base[side * 2 * H + h].to_f32() + coeffs[((b * 2 + side) * 2) * 128 + h / 16].to_f32())
@@ -5428,9 +5142,6 @@ fn tdd_v15_dflash2_grouped_conv_ref_sides_and_block_boundary_mask() {
     assert!(fused_ops::dflash2_grouped_conv_ref(&x[..H], &coeffs, &base, batch, 0, block_size, &mut out).is_err());
 }
 
-/// Builds the BF16 draft KV ring for positions `0..prefix` in chunks of `chunk` tokens through
-/// `dflash2_kv_ring_write_ref`, and returns the ring plus the linear (unwrapped) history of the
-/// normed + roped K and raw V for an independent naive attention.
 fn v15_build_ring(
     prefix: usize,
     chunk: usize,
@@ -5465,7 +5176,6 @@ fn v15_build_ring(
     (k_ring, v_ring, k_lin, v_lin)
 }
 
-
 #[test]
 fn tdd_v15_dflash2_sliding_attn_ref_ring_wrap_causal_mask_and_splitkv_parity() {
     const QKV: usize = 2560;
@@ -5474,12 +5184,10 @@ fn tdd_v15_dflash2_sliding_attn_ref_ring_wrap_causal_mask_and_splitkv_parity() {
     let k_norm_w = v15_bf16_vec(128, 15_102, 0.5).into_iter().map(|w| bf16::from_f32(1.0 + w.to_f32())).collect::<Vec<_>>();
     let batch = 8;
 
-    // prefix > 2048 so the ring has wrapped: slot `p & 2047` holds the newest position.
     for (prefix, chunk) in [(2085usize, 9usize), (300, 8), (0, 1)] {
         let (k_ring, v_ring, k_lin, v_lin) = v15_build_ring(prefix, chunk, &k_norm_w, rope, 15_103 + prefix as u64);
         let qkv_blk = v15_bf16_vec(batch * QKV, 15_104 + prefix as u64, 1.0);
 
-        // Block Q and K after RMSNorm + NeoX RoPE at `prefix + b`, rounded to BF16 (in-place kernel).
         let mut q_blk = vec![0.0f32; batch * 16 * 128];
         let mut k_blk = vec![0.0f32; batch * 2 * 128];
         for b in 0..batch {
@@ -5552,8 +5260,6 @@ fn tdd_v15_dflash2_sliding_attn_ref_ring_wrap_causal_mask_and_splitkv_parity() {
             }
         }
 
-        // Causal mask inside the 8-token block: perturbing tokens kb > qb must leave row qb intact,
-        // while the non-causal path sees the change.
         let mut perturbed = qkv_blk.clone();
         for kb in 4..batch {
             for i in 2048..QKV {
@@ -5567,11 +5273,9 @@ fn tdd_v15_dflash2_sliding_attn_ref_ring_wrap_causal_mask_and_splitkv_parity() {
         let base_n = run(false, 2, &qkv_blk);
         let pert_n = run(false, 2, &perturbed);
         assert_ne!(&base_n[..16 * 128], &pert_n[..16 * 128], "non-causal row 0 attends the whole block");
-        // Last row: causal and non-causal attend the same keys.
         assert_allclose(&base_c[7 * 16 * 128..], &base_n[7 * 16 * 128..], 1e-6, 1e-6, "v15_last_row_causal_eq_noncausal");
     }
 
-    // Ring slot `p & 2047` holds the newest K: position 2084 overwrote slot 36 (position 36).
     let (k_ring, _, k_lin, _) = v15_build_ring(2085, 64, &k_norm_w, rope, 15_199);
     assert_eq!(&k_ring[(36 * 2) * 128..(37 * 2) * 128], &k_lin[(2084 * 2) * 128..(2085 * 2) * 128]);
     assert_eq!(&k_ring[(37 * 2) * 128..(38 * 2) * 128], &k_lin[(37 * 2) * 128..(38 * 2) * 128]);
@@ -5589,7 +5293,6 @@ fn tdd_v15_dflash2_head_norm_rope_ref_is_neox_full_rotary_with_direct_weight() {
     let rope = fused_ops::DFlash2RopeParams { eps: 1e-6, rope_theta: 10_000.0 };
     let w = v15_bf16_vec(128, 15_201, 0.9);
     let x = deterministic_vec(128, 15_202, 2.0);
-    // pos 0: pure RMSNorm with `weight[d]` (not `1 + weight[d]`).
     let mut h0 = x.clone();
     fused_ops::dflash2_head_norm_rope_ref(&mut h0, &w, 0, rope).unwrap();
     let ms = x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / 128.0;
@@ -5598,7 +5301,6 @@ fn tdd_v15_dflash2_head_norm_rope_ref_is_neox_full_rotary_with_direct_weight() {
     for d in 0..128 {
         assert!((f64::from(h0[d]) - normed[d]).abs() < 1e-5, "pos 0 d {d}");
     }
-    // pos 37: NeoX rotation of pairs (d, d + 64) with inv_freq = theta^(-2 d / 128).
     let mut h = x.clone();
     fused_ops::dflash2_head_norm_rope_ref(&mut h, &w, 37, rope).unwrap();
     for d in 0..64 {
@@ -5660,8 +5362,6 @@ impl V15SelectorCase {
         }
     }
 
-    /// Full `[STEPS, TOPK, TOPK]` lattice (`build_lattice`): `lat[s][i][j]` scores candidate `j`
-    /// of step `s` after candidate `i` of step `s - 1` (step 0 rows all use the anchor).
     fn lattice(&self, anchor: i32) -> Vec<f32> {
         let (k, r) = (Self::TOPK, Self::RANK);
         let mut lat = vec![0.0f32; Self::STEPS * k * k];
@@ -5679,7 +5379,6 @@ impl V15SelectorCase {
         lat
     }
 
-    /// `sample_path` over the full lattice: same greedy argmax / softmax + Philox draw.
     fn sample_path(&self, lat: &[f32], inv_temp: f32, rng: [u32; 4]) -> (Vec<i32>, Vec<f32>) {
         let k = Self::TOPK;
         let greedy = inv_temp <= 0.0 || rng[3] == 1;
@@ -5736,8 +5435,8 @@ fn tdd_v15_dflash2_candidate_selector_walk_matches_full_lattice_greedy_and_t0_2(
     let (k, stride) = (V15SelectorCase::TOPK, V15SelectorCase::STRIDE);
     for (inv_temp, rng) in [
         (0.0f32, [11u32, 22, 33, 0]),
-        (5.0, [11, 22, 33, 1]), // rng[3] == 1 forces greedy
-        (5.0, [11, 22, 33, 0]), // T = 0.2
+        (5.0, [11, 22, 33, 1]),
+        (5.0, [11, 22, 33, 0]),
         (5.0, [0xDEAD_BEEF, 7, 1_000, 0]),
         (5.0, [1, 2, 3, 0]),
     ] {
@@ -5784,8 +5483,6 @@ fn tdd_v15_dflash2_selector_recovers_log_probs_from_topk_softmax_probs() {
         "dflash2_candidate_selector_walk_v15_sm120 must take log of top-K softmax probabilities so unary scale matches codebook dot"
     );
 
-    // Numerical invariance: converting raw unary logits to T=1 top-32 softmax probs and taking ln(p)
-    // shifts every candidate in a row by -logZ, leaving argmax and T=0.2 transition probs identical.
     let case = V15SelectorCase::new(15_309);
     let anchor = 77;
     let stride = V15SelectorCase::STRIDE;
@@ -5816,7 +5513,6 @@ fn tdd_v15_moe_expert_major_chunk4_gate_up_and_8row_down_match_v13_for_shared_ex
     let experts = V13MoeExperts::new(16, 15_401);
     let w = experts.view();
     for n in [1usize, 3, 4, 5, 8] {
-        // `n` tokens all route slot 0 to expert 0; their other 7 slots are distinct experts 1..16.
         let batch = n;
         let mut ids = Vec::with_capacity(batch * 8);
         for t in 0..batch {
@@ -5853,11 +5549,6 @@ fn tdd_v15_moe_expert_major_chunk4_gate_up_and_8row_down_match_v13_for_shared_ex
     let x = vec![0.0f32; HIDDEN_SIZE];
     assert!(fused_ops::moe_expert_major_v15_parity_ref(&w, &groups, &x[..10], &[0.1; 8], 1, &mut mid, &mut slot).is_err());
 }
-
-// ============================================================================
-// V16 (Wave 6A): DFlash2 FP8 GEMV, B = 8 shortlist lm_head Top-K, BF16-slot expert-major MoE.
-// ============================================================================
-
 
 fn v16_rel_l2(actual: &[f32], expected: &[f32]) -> f32 {
     let num: f32 = actual.iter().zip(expected).map(|(a, e)| (a - e) * (a - e)).sum();
@@ -5896,13 +5587,11 @@ fn tdd_v16_dflash2_fp8_rowwise_gemv_matches_bf16_gemv_and_residual_semantics() {
             let err = v16_rel_l2(&y_f, &expect);
             assert!(err < 0.03, "fp8 gemv n={n} k={k} b={batch}: relative error {err} >= 3%");
 
-            // add_residual = 1 on zeros equals the plain store bit-for-bit.
             let res_shape = fused_ops::DFlash2GemvFp8Params { add_residual: true, ..shape };
             let mut y_zero = vec![bf16::ZERO; batch * n];
             fused_ops::dflash2_gemv_fp8_b8_ref(&w_fp8, &row_scale, &x, &mut y_zero, &res_shape).unwrap();
             assert_eq!(y_zero, y, "add_residual on zeros must equal the plain store");
 
-            // add_residual = 1 adds the FP32 (unrounded) value to the residual and rounds ONCE to BF16.
             let resid = v15_bf16_vec(batch * n, 16_200 + batch as u64, 2.0);
             let mut y_res = resid.clone();
             fused_ops::dflash2_gemv_fp8_b8_ref(&w_fp8, &row_scale, &x, &mut y_res, &res_shape).unwrap();
@@ -5995,7 +5684,6 @@ fn tdd_v16_moe_bf16slot_8slot_shared_reduce_matches_f32_slot_reduce() {
             fused_ops::moe_bf16slot_reduce_ref(&slot_bf, &shared, sg, batch, &mut got).unwrap();
             assert_allclose(&got, &want, 1e-2, 0.0, &format!("bf16slot_reduce_b{batch}_gate{}", sg.is_some()));
 
-            // Exact semantics: FP32 sum of the BF16 slots in fixed slot order, then fma with the gate.
             let slot_rt: Vec<f32> = slot_bf.iter().map(|v| v.to_f32()).collect();
             let mut exact = vec![0.0f32; batch * HIDDEN_SIZE];
             fused_ops::moe_reduce_8slots_shared_f32_v13_ref(&slot_rt, &shared, sg, batch, &mut exact).unwrap();
@@ -6006,20 +5694,11 @@ fn tdd_v16_moe_bf16slot_8slot_shared_reduce_matches_f32_slot_reduce() {
     assert!(fused_ops::moe_bf16slot_reduce_ref(&[bf16::ZERO; 10], &[0.0; HIDDEN_SIZE], None, 1, &mut out).is_err());
 }
 
-// ============================================================================
-// V17 (Wave 7A): Tensor Core `mma.sync.aligned.m16n8k16` GEMVs for B = 1..=8.
-// ============================================================================
-
 fn v17_byte_perm(x: u32, y: u32, s: u32) -> u32 {
     let bytes = [x, x >> 8, x >> 16, x >> 24, y, y >> 8, y >> 16, y >> 24];
     (0..4).fold(0u32, |out, i| out | ((bytes[((s >> (4 * i)) & 7) as usize] & 0xFF) << (8 * i)))
 }
 
-/// Row-major `[16, 16] x [16, 8]` product of one `m16n8k16` from per-lane fragments, placed by
-/// the PTX ISA layout (`groupID = lane >> 2`, `tid = lane & 3`):
-/// `a0 = (g, 2t..2t+1)`, `a1 = (g + 8, 2t..)`, `a2 = (g, 2t + 8..)`, `a3 = (g + 8, 2t + 8..)`,
-/// `b0 = (k = 2t..2t+1, n = g)`, `b1 = (k = 2t + 8.., n = g)`. Returns `D[16][8]` in f64 and
-/// asserts every A/B element is supplied exactly once.
 fn v17_mma_from_fragments(a: &[[[f64; 2]; 4]; 32], b: &[[[f64; 2]; 2]; 32]) -> [[f64; 8]; 16] {
     let mut am = [[None::<f64>; 16]; 16];
     let mut bm = [[None::<f64>; 8]; 16];
@@ -6047,8 +5726,6 @@ fn v17_mma_from_fragments(a: &[[[f64; 2]; 4]; 32], b: &[[[f64; 2]; 2]; 32]) -> [
 
 #[test]
 fn tdd_v17_nvfp4_m16n8k16_lane_fragments_reproduce_each_scale_group_exactly() {
-    // One 64-wide chunk (4 block-16 groups) of 16 rows against 8 tokens, mirroring
-    // `nvfp4_tc_load_chunk_v17_sm120` + `nvfp4_tc_accum_v17_sm120` lane by lane.
     let mut w_bytes = [[0u8; 32]; 16];
     for (r, row) in w_bytes.iter_mut().enumerate() {
         for (i, b) in row.iter_mut().enumerate() {
@@ -6060,7 +5737,6 @@ fn tdd_v17_nvfp4_m16n8k16_lane_fragments_reproduce_each_scale_group_exactly() {
     let fp4 = |nib: u8| decode_nvfp4_e2m1(nib) as f64;
     let u32_at = |row: &[u8; 32], off: usize| u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
 
-    // Per lane: (span0, span1) u32 loads of row g and row g + 8.
     let loads: Vec<[u32; 4]> = (0..32)
         .map(|lane| {
             let (g, t) = (lane >> 2, lane & 3);
@@ -6099,8 +5775,6 @@ fn tdd_v17_nvfp4_m16n8k16_lane_fragments_reproduce_each_scale_group_exactly() {
         }
         group_d.push(d);
     }
-    // d0, d1 sit on row g and d2, d3 on row g + 8, so one scale per row half is exact.
-    // `tc_tile_store_f32_v17_sm120`: thread (l = tid >> 2, j = tid & 3) owns (r, col) once each.
     let mut seen = HashSet::new();
     for tid in 0..128usize {
         let (l, jj) = (tid >> 2, tid & 3);
@@ -6110,7 +5784,6 @@ fn tdd_v17_nvfp4_m16n8k16_lane_fragments_reproduce_each_scale_group_exactly() {
         let (g, t) = (l >> 2, l & 3);
         assert_eq!(r, g + if jj >= 2 { 8 } else { 0 });
         assert_eq!(col, 2 * t + (jj & 1));
-        // Lane l's j-th D register (d0, d1 = row g; d2, d3 = row g + 8) is element (r, col).
         for d in &group_d {
             let lane_reg = [d[g][2 * t], d[g][2 * t + 1], d[g + 8][2 * t], d[g + 8][2 * t + 1]];
             assert_eq!(lane_reg[jj], d[r][col]);
@@ -6121,9 +5794,6 @@ fn tdd_v17_nvfp4_m16n8k16_lane_fragments_reproduce_each_scale_group_exactly() {
 
 #[test]
 fn tdd_v17_fp8_bf16_m16n8k16_lane_fragments_reproduce_each_64_chunk_exactly() {
-    // `dflash2_gemv_fp8_tc_b8_v17_sm120`: lane t loads W[row][16 t .. 16 t + 16) of a 64-wide
-    // chunk; MMA j uses bytes 4j..4j+3 (a0 = k 16t+4j..+1, a2 = k 16t+4j+2..+3) and the BF16
-    // X[g][16t+4j .. +4] pairs as b0 / b1. Per-row scaling makes any K permutation exact.
     let w = v15_bf16_vec(16 * 64, 17_101, 0.2);
     let (w_fp8, _sc) = fused_ops::quantize_bf16_to_fp8_e4m3_rowwise_ref(&w, 16, 64).unwrap();
     let x = v15_bf16_vec(8 * 64, 17_102, 3.0);
@@ -6173,7 +5843,6 @@ fn tdd_v17_gemv_nvfp4_tc_ref_matches_exact_group_math_for_odd_and_full_batches()
             gemv_nvfp4_fp16x_b8_ref(&view, &x, batch, &mut chain).unwrap();
             for b in 0..batch {
                 for r in 0..n {
-                    // f64 exact value of the block-16 FP32-scaled math on FP16 activations.
                     let (mut exact, mut mag) = (0.0f64, 0.0f64);
                     for g in 0..k / 16 {
                         let sc = decode_fp8_e4m3(view.block_scales[r * (k / 16) + g]) as f64;
@@ -6189,7 +5858,6 @@ fn tdd_v17_gemv_nvfp4_tc_ref_matches_exact_group_math_for_odd_and_full_batches()
                     let ts = view.tensor_scale as f64;
                     let got = y[b * n + r] as f64;
                     assert!((got - exact * ts).abs() <= 1e-6 * mag * ts + 1e-30, "b={b} r={r}: tc {got} vs exact {}", exact * ts);
-                    // The FP16 half2 chain is strictly less accurate; both agree loosely.
                     let ch = chain[b * n + r] as f64;
                     assert!((ch - got).abs() <= 4e-3 * mag * ts + 1e-6, "b={b} r={r}: chain {ch} vs tc {got}");
                 }
@@ -6243,7 +5911,6 @@ fn tdd_v17_gdn_in_proj_conv_tc_ref_keeps_conv_state_ckpt_and_ab_semantics() {
             fused_ops::fused_gdn_in_proj_4way_conv_tc_b8_v17_ref(&weights, &x, batch, &mut io).unwrap();
 
             assert_eq!(y_z, z_tc, "b={batch}: z is the V17 Tensor Core projection");
-            // a / b: the exact F32 BF16 dot products of the existing 4-way reference.
             let (mut ra, mut rb, mut rq, mut rz) =
                 (vec![0.0f32; batch * n_a], vec![0.0f32; batch * n_b], vec![0.0f32; batch * n_qkv], vec![0.0f32; batch * n_z]);
             let mut ref_out = GdnInProj4WayOut { y_qkv: &mut rq, y_z: &mut rz, y_a: &mut ra, y_b: &mut rb };
@@ -6268,7 +5935,6 @@ fn tdd_v17_gdn_in_proj_conv_tc_ref_keeps_conv_state_ckpt_and_ab_semantics() {
                 assert_eq!(&state[ch * 3..ch * 3 + 3], &[s0, s1, s2], "b={batch} ch={ch}: conv_state rolled");
             }
 
-            // Loose parity with the V7 FP16-chain conv reference.
             let mut state2 = init_state.clone();
             let (mut q2, mut z2, mut a2, mut b2) =
                 (vec![0.0f32; batch * n_qkv], vec![0.0f32; batch * n_z], vec![0.0f32; batch * n_a], vec![0.0f32; batch * n_b]);
@@ -6381,7 +6047,7 @@ fn tdd_v17_top8_and_shared_down_ref_router_parity_and_overflow_safe_sh_mid() {
     let gate_w = v15_bf16_vec(HIDDEN_SIZE, 18_301, 0.02);
     for batch in [1usize, 3, 5, 8] {
         let mut logits = deterministic_vec(batch * 256, 18_400 + batch as u64, 4.0);
-        logits[3] = logits[200]; // exact tie: lowest index must win
+        logits[3] = logits[200];
         let x_in = deterministic_vec(batch * HIDDEN_SIZE, 18_500 + batch as u64, 1.0);
         for spike in [None, Some(1.0e5f32)] {
             let mut sh_mid = deterministic_vec(batch * 512, 18_600 + batch as u64, 30.0);
@@ -6400,7 +6066,6 @@ fn tdd_v17_top8_and_shared_down_ref_router_parity_and_overflow_safe_sh_mid() {
             assert_eq!((&ids, &wts), (&rid, &rw), "b={batch}: router identical to V7");
             assert!(out.iter().all(|v| v.is_finite()), "b={batch} spike={spike:?}: finite shared_out");
 
-            // FP32-activation reference (no FP16 staging at all).
             let mut want = vec![0.0f32; batch * HIDDEN_SIZE];
             fused_ops::fused_shared_down_gated_nvfp4_batched_ref(&down.as_view(), &gate_w, &x_in, &sh_mid, batch, &mut want).unwrap();
             let err = v16_rel_l2(&out, &want);
@@ -6415,12 +6080,6 @@ fn tdd_v17_top8_and_shared_down_ref_router_parity_and_overflow_safe_sh_mid() {
     );
     assert!(r.is_err(), "B = 9 rejected");
 }
-
-// ============================================================================
-// V18 (Wave 8A): split-K hc.down, hc.up mix, router + shared gate/up + gate scalar,
-// top-8 + shared down on the gate scalar, DFlash2 BF16 GEMV and lm_head Top-K on m16n8k16.
-// ============================================================================
-
 
 #[test]
 fn tdd_v18_hc_down_splitk_ref_matches_exact_group_math_and_split_order() {
@@ -6453,7 +6112,6 @@ fn tdd_v18_hc_down_splitk_ref_matches_exact_group_math_and_split_order() {
                 let old = y17[b * n + r] as f64;
                 assert!((old - got).abs() <= 4e-3 * mag * ts + 1e-6, "b={b} r={r}: v17 chain {old} vs split-K {got}");
 
-                // Model of the kernel's order: split s = V17 tile over [1024 s, 1024 s + 1024).
                 let mut total = 0.0f32;
                 for s in 0..8 {
                     let mut warp_acc = [0.0f32; 4];
@@ -6499,7 +6157,6 @@ fn tdd_v18_hc_up_mix_tc_ref_matches_v7_stream_mix_semantics() {
         fused_hc_up_mix_nvfp4_v7_ref(&view, &x_low, &normed, batch, &mut v7, None).unwrap();
         assert_allclose(&out, &v7, 2e-3, 2e-3, &format!("hc_up_mix_v18_vs_v7_b{batch}"));
 
-        // f64 model: 0.25 * sum_s sigmoid(ts * dot_s) * normed_s on the FP16-staged silu(0.25 x_low).
         for b in 0..batch {
             let x_h: Vec<f64> = (0..256)
                 .map(|i| {
@@ -6559,7 +6216,6 @@ fn tdd_v18_router_shared_gate_up_tc_ref_matches_fp32_router_and_v17_shared_exper
         fused_ops::fused_router_and_shared_gate_up_tc_b8_v18_ref(&weights, &sh_gate_w, &x, batch, &mut out, &mut scalar).unwrap();
 
         for b in 0..batch {
-            // Router: hi/lo BF16 split on the Tensor Core tracks the FP32 dot to ~2^-16.
             for e in 0..256 {
                 let (mut exact, mut mag) = (0.0f64, 0.0f64);
                 for i in 0..k {
@@ -6575,7 +6231,6 @@ fn tdd_v18_router_shared_gate_up_tc_ref_matches_fp32_router_and_v17_shared_exper
             assert!((scalar[b] as f64 - want).abs() <= 1e-6, "b={b}: sh_gate_scalar {} vs {want}", scalar[b]);
         }
 
-        // Shared expert: silu(g) * u of the V17 Tensor Core projections.
         let (mut g, mut u) = (vec![0.0f32; batch * n_sh], vec![0.0f32; batch * n_sh]);
         fused_ops::gemv_nvfp4_tc_b8_v17_ref(&gate_q.as_view(), &x, batch, &mut g).unwrap();
         fused_ops::gemv_nvfp4_tc_b8_v17_ref(&up_q.as_view(), &x, batch, &mut u).unwrap();
@@ -6583,7 +6238,6 @@ fn tdd_v18_router_shared_gate_up_tc_ref_matches_fp32_router_and_v17_shared_exper
             assert_eq!(sh_mid[i], g[i] / (1.0 + (-g[i]).exp()) * u[i], "sh_mid idx {i}");
         }
 
-        // Loose parity with the V6 FP32-router / FP16-chain reference.
         let (mut l6, mut m6) = (vec![0.0f32; batch * 256], vec![0.0f32; batch * n_sh]);
         let mut out6 = RouterSharedGateUpOut { router_logits: &mut l6, sh_mid: &mut m6 };
         fused_router_and_shared_gate_up_sm120_ref(&weights, &x, batch, &mut out6).unwrap();
@@ -6682,14 +6336,12 @@ fn tdd_v18_dflash2_bf16_tc_ref_matches_exact_dot_and_residual_semantics() {
     assert!(fused_ops::dflash2_gemv_bf16_tc_b8_v18_ref(&w, &x, &mut y, &bad_k).is_err(), "K % 64 != 0 rejected");
 }
 
-/// Global descending Top-`k` (ties: lowest id) of `(logit, id)` candidates.
 fn v18_global_topk(mut c: Vec<(f32, i32)>, k: usize) -> Vec<(f32, i32)> {
     c.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     c.truncate(k);
     c
 }
 
-/// `partials = (partial_vals, partial_ids)`, `shape = (batch, num_partials, top_k)`.
 fn v18_check_partials(
     (vals, ids): (&[f32], &[i32]),
     logits: &[f32],
@@ -6717,7 +6369,6 @@ fn v18_check_partials(
                 }
             }
         }
-        // Stage 2 over all partials recovers the global Top-K.
         let all: Vec<(f32, i32)> = (0..n).map(|r| (logits[b * n + r], r as i32)).collect();
         let pool: HashSet<i32> = block_entries_union(&block_entries, num_partials);
         let global = v18_global_topk(all.into_iter().filter(|(_, r)| pool.contains(r)).collect(), eff_k);
@@ -6756,7 +6407,6 @@ fn tdd_v18_lmhead_topk_tc_ref_partial_layout_and_global_topk() {
 fn tdd_v18_shortlist_lmhead_topk_tc_ref_partial_tiles_and_global_ids() {
     let (vocab, k) = (400usize, 128usize);
     let lm = Nvfp4Matrix::quantize(vocab, k, &deterministic_vec(vocab * k, 20_500, 0.08)).unwrap();
-    // 77 shortlist entries (last tile partial), non-monotonic global ids.
     let shortlist: Vec<i32> = (0..77).map(|i| ((i * 151 + 13) % vocab) as i32).collect();
     let num_partials = 3usize;
     for batch in [1usize, 5, 8] {
@@ -6781,9 +6431,6 @@ fn tdd_v18_shortlist_lmhead_topk_tc_ref_partial_tiles_and_global_ids() {
 
 #[test]
 fn tdd_v18_bf16_m16n8k16_lane_fragments_reproduce_each_64_chunk_exactly() {
-    // `dflash2_gemv_bf16_tc_b8_v18_sm120` / the V18 router: lane t loads BF16 W[row][16t .. 16t + 16)
-    // as 8 u32 q[0..8] (q[i] = k 16t + 2i, +1); MMA j uses a0 / a1 = q[2j] (rows g / g + 8),
-    // a2 / a3 = q[2j + 1], b0 = X[g][16t + 4j ..+2), b1 = X[g][16t + 4j + 2 ..+2).
     let w = v15_bf16_vec(16 * 64, 18_701, 0.2);
     let x = v15_bf16_vec(8 * 64, 18_702, 3.0);
     let wv = |r: usize, k: usize| w[r * 64 + k].to_f64();
@@ -6816,9 +6463,6 @@ fn tdd_v18_bf16_m16n8k16_lane_fragments_reproduce_each_64_chunk_exactly() {
 
 #[test]
 fn tdd_v18_hc_up_smem_stride_272_is_bank_conflict_free() {
-    // `nvfp4_tc_accum_v17_sm120` on `s_low[8][272]`: lane (g, t) loads 8 bytes at halves
-    // g * stride + 16 j + {0, 8, 4, 12}[t]. A 64-bit LDS is served per half-warp (16 lanes x 2
-    // words), so each half-warp's 32 words must fall in 32 distinct banks.
     for stride in [272usize, 264] {
         let mut conflict = false;
         for half in 0..2 {
@@ -6834,13 +6478,6 @@ fn tdd_v18_hc_up_smem_stride_272_is_bank_conflict_free() {
     }
 }
 
-// ============================================================================
-// V19 (Wave 9A): router + expert groups + shared down, atomic MoE down, GDN a / b on the BF16
-// hi/lo Tensor Core, lm_head fast stochastic Top-K, DFlash2 NVFP4 Tensor Core linears and the
-// fused DFlash2 grouped conv + RMSNorm.
-// ============================================================================
-
-/// Parameter declarations of `void {name}(...)`, comments stripped, whitespace collapsed.
 fn v19_kernel_params(src: &str, name: &str) -> Vec<String> {
     let sig = format!("void {name}(");
     let at = src.find(&sig).unwrap_or_else(|| panic!("missing kernel {name}"));
@@ -6856,7 +6493,6 @@ fn v19_kernel_params(src: &str, name: &str) -> Vec<String> {
         .filter(|p| !p.is_empty())
         .collect()
 }
-
 
 #[test]
 fn tdd_v19_top8_groups_ref_is_v18_router_plus_v13_group_map() {
@@ -6910,20 +6546,17 @@ fn tdd_v19_moe_down_atomic_ref_matches_v16_bf16slot_plus_8slot_reduce() {
         fused_ops::moe_nvfp4_gate_up_swiglu_expert_major_v13_ref(&w, &groups, &x, batch, &mut mid).unwrap();
         let shared = deterministic_vec(batch * HIDDEN_SIZE, 29_500 + batch as u64, 0.5);
 
-        // v16 path: BF16 slots, then the fixed-order 8-slot + shared reducer (gate already applied).
         let mut slot = vec![0.0f32; batch * 8 * HIDDEN_SIZE];
         fused_ops::moe_nvfp4_down_reduce_expert_major_v13_ref(&w, &groups, &tw, &mid, batch, &mut slot).unwrap();
         let slot_bf: Vec<bf16> = slot.iter().map(|&v| bf16::from_f32(v)).collect();
         let mut want = vec![0.0f32; batch * HIDDEN_SIZE];
         fused_ops::moe_bf16slot_reduce_ref(&slot_bf, &shared, None, batch, &mut want).unwrap();
 
-        // v19 path: FP32 contributions added onto the pre-seeded shared output.
         let mut got = shared.clone();
         fused_ops::moe_nvfp4_down_atomic_v19_ref(&w, &groups, &tw, &mid, batch, &mut got).unwrap();
         let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert_allclose(&got, &want, 4e-3 * scale, 0.0, &format!("v19_down_atomic_b{batch}"));
 
-        // Exact semantics: shared + sum of the unrounded FP32 slot contributions of each token.
         for tok in 0..batch {
             for row in (0..HIDDEN_SIZE).step_by(97) {
                 let mut s = shared[tok * HIDDEN_SIZE + row];
@@ -6992,7 +6625,6 @@ fn tdd_v19_gdn_in_proj_conv_ref_ab_hilo_within_2e5_and_qkv_z_conv_unchanged() {
             let max_y = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let max_err = got.iter().zip(want.iter()).fold(0.0f32, |m, (g, w)| m.max((g - w).abs()));
             assert!(max_err <= 2e-5 * max_y, "b={batch} {label}: hi/lo BF16 TC error {max_err} vs max |y| {max_y}");
-            // A single BF16 rounding of X would be ~2^-9 relative: the lo half must matter.
             let single: Vec<f32> = (0..want.len())
                 .map(|i| {
                     let (bi, r) = (i / (want.len() / batch), i % (want.len() / batch));
@@ -7014,7 +6646,6 @@ fn tdd_v19_lmhead_topk_fast_ref_8warp_partials_equal_direct_block_sort() {
         for batch in [1usize, 5, 8] {
             let mut x = deterministic_vec(batch * k, 30_000 + batch as u64, 1.5);
             if batch > 1 {
-                // Token 1 duplicates token 0: identical logits exercise the lowest-id tie rule.
                 let (t0, rest) = x.split_at_mut(k);
                 rest[..k].copy_from_slice(t0);
             }
@@ -7025,7 +6656,6 @@ fn tdd_v19_lmhead_topk_fast_ref_8warp_partials_equal_direct_block_sort() {
             }
             for top_k in [1usize, 7, 32, 40] {
                 let (vals, ids) = fused_ops::gemv_nvfp4_lmhead_topk_fast_v19_ref(&lm, &x, batch, top_k, num_partials).unwrap();
-                // Block blk, warp w owns rows blk * 8 + w + j * 8 * num_partials.
                 let entries = |blk: usize| -> Vec<i32> {
                     (0..vocab).filter(|r| (r / 8) % num_partials == blk).map(|r| r as i32).collect()
                 };
@@ -7079,7 +6709,6 @@ fn tdd_v19_dflash2_nvfp4_tc_ref_matches_exact_dequant_dot_and_residual_semantics
                 "b={batch} i={i}: {got} vs {want_bf}"
             );
         }
-        // add_residual: Y = bf16(Y + val) in FP32.
         let base = v15_bf16_vec(batch * n, 30_300 + batch as u64, 2.0);
         let mut yr = base.clone();
         fused_ops::dflash2_gemv_nvfp4_tc_b8_v19_ref(&w.as_view(), &x, &mut yr, batch, true).unwrap();
@@ -7163,7 +6792,6 @@ fn tdd_v19_dflash2_conv_rmsnorm_ref_equals_conv_bf16_then_rmsnorm_with_residual_
             .unwrap();
             assert_eq!(got_none, got, "residual_out = null leaves out unchanged");
 
-            // Math check of the RMSNorm reference against FP64.
             for b in 0..batch {
                 let r: Vec<f64> = (0..H)
                     .map(|h| f64::from(conv_bf[b * H + h].to_f32()) + res.map_or(0.0, |rr| f64::from(rr[b * H + h].to_f32())))
@@ -7176,7 +6804,6 @@ fn tdd_v19_dflash2_conv_rmsnorm_ref_equals_conv_bf16_then_rmsnorm_with_residual_
                 }
             }
         }
-        // Block starts (b % block_size == 0) drop tap 1.
         for b in (0..batch).filter(|b| b % block_size == 0) {
             let h = 37usize;
             let k0 = base_kernel[2 * H + h].to_f32() + coeffs[((b * 2 + 1) * 2) * 128 + h / 16].to_f32();
@@ -7189,11 +6816,6 @@ fn tdd_v19_dflash2_conv_rmsnorm_ref_equals_conv_bf16_then_rmsnorm_with_residual_
     );
     assert!(r.is_err(), "block_size = 0 rejected");
 }
-
-// ============================================================================
-// V20 (Wave 10A): parallel router blocks + arrival-counter group build, and the GQA 8:1
-// m16n8k16 Tensor Core FlashDecoding full attention (drop-in ABI of the V7-P5 batched kernel).
-// ============================================================================
 
 #[test]
 fn tdd_v20_qwen4_sm120_kernels_exported_with_frozen_abi() {
@@ -7209,7 +6831,6 @@ fn tdd_v20_qwen4_sm120_kernels_exported_with_frozen_abi() {
         );
     }
 
-    // Kernel 1: 15-arg parallel router + expert-major groups + shared down ABI.
     let want_router: Vec<String> = [
         "const float* __restrict__ router_logits",
         "int32_t* __restrict__ topk_ids",
@@ -7234,13 +6855,11 @@ fn tdd_v20_qwen4_sm120_kernels_exported_with_frozen_abi() {
     assert_eq!(router.len(), 15, "v20 router: 15 args");
     assert_eq!(router, want_router, "v20 router 15-arg ABI");
 
-    // Kernel 2: exactly the 13-arg ABI of fused_full_attn_decode_fp8_d256_batched_devpos.
     let attn = v19_kernel_params(&src, "full_attn_decode_fp8_tc_b8_v20_sm120");
     let v7 = v19_kernel_params(&src, "fused_full_attn_decode_fp8_d256_batched_devpos");
     assert_eq!(attn.len(), 13, "v20 attention: 13 args");
     assert_eq!(attn, v7, "v20 attention is a drop-in ABI match for the V7-P5 batched kernel");
 
-    // V19 and V20 kernels are all present in the split sm120 domain headers.
     assert!(src.contains("void dflash2_grouped_conv_rmsnorm_v19_sm120("));
     for name in ["fused_top8_groups_and_shared_down_v20_sm120", "full_attn_decode_fp8_tc_b8_v20_sm120"] {
         assert!(src.contains(&format!("void {name}(")), "{name} missing from sm120 headers");
@@ -7282,7 +6901,6 @@ fn tdd_v20_qwen4_sm120_kernels_exported_with_frozen_abi() {
         "const int kp_end = (int)(((int64_t)max_kv_len * (split_id + 1)) / num_splits);",
         "(qmax > 16384.0f) ? (qmax / 16384.0f) : 1.0f",
         "kp_base += 16",
-        // Fragment gathers (mirrored by tdd_v20_mma_fragment_gathers_reproduce_qk_and_pv_tiles).
         "s_kv[(g + 8) * V20_KV_STRIDE + kb + 2 * t]",
         "s_kv[(nt * 8 + g) * V20_KV_STRIDE + kb + 2 * t]",
         "s_p[(g + 8) * V20_P_STRIDE + 2 * t + 8]",
@@ -7309,7 +6927,6 @@ fn v20_bank(word: usize) -> usize {
 
 #[test]
 fn tdd_v20_smem_strides_264_and_24_are_bank_conflict_free_for_fragment_gathers() {
-    // 32-bit gathers row r = g (+ 8), col 2t: word = (r * stride + col) / 2.
     for (stride, label) in [(264usize, "kv / q stride 264"), (24usize, "p stride 24")] {
         for base in [0usize, 16, 48] {
             let banks: HashSet<usize> =
@@ -7317,7 +6934,6 @@ fn tdd_v20_smem_strides_264_and_24_are_bank_conflict_free_for_fragment_gathers()
             assert_eq!(banks.len(), 32, "{label} base {base}: 32 lanes hit 32 distinct banks");
         }
     }
-    // PV B 16-bit gathers s_kv[(2t) * 264 + n], n = col0 + g: lanes sharing a word broadcast.
     for col0 in [0usize, 8, 64, 200] {
         let mut words: Vec<usize> = (0..32).map(|l| ((2 * (l & 3)) * 264 + col0 + (l >> 2)) / 2).collect();
         words.sort_unstable();
@@ -7345,7 +6961,6 @@ fn tdd_v20_mma_fragment_gathers_reproduce_qk_and_pv_tiles() {
     let s_p = to_h(deterministic_vec(16 * P, 31_002, 1.0));
 
     for w in 0..4usize {
-        // QK^T: A = s_q rows (k = d), B = K^T (col-major: b(k, n) = s_kv[n][k]).
         let mut acc = [[[0.0f32; 4]; 32]; 2];
         for ks in 0..4usize {
             let kb = w * 64 + ks * 16;
@@ -7387,7 +7002,6 @@ fn tdd_v20_mma_fragment_gathers_reproduce_qk_and_pv_tiles() {
             }
         }
 
-        // P . V: A = s_p (k = j), B(k = j, n = d) = s_kv[j][d].
         for nt in 0..8usize {
             let mut a = [[0u32; 4]; 32];
             let mut b = [[0u32; 2]; 32];
@@ -7425,7 +7039,6 @@ fn tdd_v20_mma_fragment_gathers_reproduce_qk_and_pv_tiles() {
 fn tdd_v20_top8_groups_ref_equals_v19_and_arrival_counter_self_resets_across_layers() {
     let down = Nvfp4Matrix::quantize(HIDDEN_SIZE, 512, &deterministic_vec(HIDDEN_SIZE * 512, 31_100, 0.05)).unwrap();
     let mut router_done = 0u32;
-    // 40 layers with varying B: the counter is back at 0 after every launch (graph replay safe).
     for layer in 0..40usize {
         let batch = [1usize, 5, 8, 3, 6][layer % 5];
         let mut logits = deterministic_vec(batch * 256, 31_200 + layer as u64, 4.0);
@@ -7458,7 +7071,6 @@ fn tdd_v20_top8_groups_ref_equals_v19_and_arrival_counter_self_resets_across_lay
         }
     }
 
-    // Any arrival order: exactly the last arriving block builds the groups, counter returns to 0.
     for batch in 1..=8usize {
         for rot in 0..batch {
             let order: Vec<usize> = (0..batch).map(|i| (i * 3 + rot) % batch).collect();
@@ -7475,7 +7087,6 @@ fn tdd_v20_top8_groups_ref_equals_v19_and_arrival_counter_self_resets_across_lay
         }
     }
 
-    // A stale counter (missed reset) would skip or misplace the group build: rejected.
     let mut stale = 3u32;
     assert!(fused_ops::router_arrival_v20_ref(&mut stale, 4, &[0, 1, 2, 3]).is_err(), "stale router_done rejected");
     let mut done = 0u32;
@@ -7491,8 +7102,6 @@ struct V20KvCache {
     vs: Vec<f32>,
 }
 
-/// FP8 KV cache of `valid` positions (+ `poison` trailing positions of NaN bytes / NaN scales
-/// that a correct causal kernel never touches), with per-position scales multiplied by `fk`, `fv`.
 fn v20_kv_cache(valid: usize, poison: usize, seed: u64, fk: f32, fv: f32) -> V20KvCache {
     let hd = FULL_HEAD_DIM;
     let total = valid + poison;
@@ -7620,13 +7229,6 @@ fn tdd_v20_attn_tc_ref_rejects_unsupported_geometry() {
     assert!(fused_ops::full_attn_decode_fp8_tc_b8_v20_ref(&p, 1, &mut io1, None).is_err(), "only 16 Q / 2 KV heads");
 }
 
-// ============================================================================
-// V21 (Wave 11A): target hc.down + hc.up mix in ONE launch (split-K arrival counters + a
-// 16-tile grid barrier, all 18 counters self-resetting), DFlash2 GQA 8:1 BF16 m16n8k16 sliding
-// attention, the 256-thread L2::evict_last shortlist lm_head with the V19 warp merge, and the
-// DFlash2 conv_proj GEMV + grouped conv fused through a last-block arrival counter.
-// ============================================================================
-
 fn v21_permutation(n: usize, mul: usize, add: usize) -> Vec<usize> {
     (0..n).map(|i| (i * mul + add) % n).collect()
 }
@@ -7666,8 +7268,6 @@ fn tdd_v21_hc_down_up_mix_ref_is_bit_identical_to_v18_pair_and_counters_self_res
         assert_eq!(out_h, out18_h, "layer {layer}: out_fp16 identical");
     }
 
-    // Arrival model: any finishing order of the 128 blocks; tile t is closed by the last of its 8
-    // splits (blocks t, t + 16, ..., t + 112), and the exit count resets [16] / [17].
     for (mul, add) in [(1usize, 0usize), (3, 5), (5, 77), (7, 1), (11, 127), (13, 64)] {
         let order = v21_permutation(128, mul, add);
         let mut c = [0u32; 18];
@@ -7698,8 +7298,6 @@ fn tdd_v21_hc_down_up_mix_ref_is_bit_identical_to_v18_pair_and_counters_self_res
     assert!(fused_ops::fused_hc_down_up_mix_tc_b8_v21_ref(&down.as_view(), &x9, &up.as_view(), &normed9, 9, &mut io).is_err(), "B = 9 rejected");
 }
 
-/// Raw `[B, 2560]` block QKV -> the in-place layout the V21 attention reads: Q and K heads after
-/// RMSNorm + NeoX RoPE at `prefix + b`, rounded to BF16; V untouched.
 fn v21_normed_qkv(raw: &[bf16], batch: usize, prefix: usize, q_w: &[bf16], k_w: &[bf16], rope: fused_ops::DFlash2RopeParams) -> Vec<bf16> {
     let mut out = raw.to_vec();
     for b in 0..batch {
@@ -7724,8 +7322,6 @@ fn tdd_v21_attn_sliding_tc_ref_matches_v15_across_prefix_splits_causal_and_never
     let nan = bf16::from_f32(f32::NAN);
     for prefix in [0usize, 1, 7, 16, 1024, 2046, 2047, 2048, 2050, 4096] {
         let (mut k_ring, mut v_ring, _, _) = v15_build_ring(prefix, 64, &k_w, rope, 21_403 + prefix as u64);
-        // Poison every slot no query may read: unused slots (prefix < 2048) and the slot of
-        // position prefix - 2048 (outside every window once the ring has wrapped).
         for slot in 0..2048usize {
             let unused = slot >= prefix;
             let stale = prefix >= 2048 && slot == prefix & 2047;
@@ -7751,7 +7347,6 @@ fn tdd_v21_attn_sliding_tc_ref_matches_v15_across_prefix_splits_causal_and_never
                     assert!(g.is_finite(), "{label}: out[{i}] finite (poisoned slots never read)");
                     assert!((g - w).abs() <= 6e-3 * (1.0 + w.abs()), "{label}: out[{i}] {g} vs v15 {w}");
                 }
-                // Partials use the V15 layout and re-reduce (dflash2_attn_splitkv_reduce_v15) to `out`.
                 assert_eq!(got.partial_m.len(), batch * 16 * num_splits, "{label}: partial_m layout");
                 assert_eq!(got.partial_out.len(), batch * 16 * num_splits * 128, "{label}: partial_out layout");
                 for row in 0..batch * 16 {
@@ -7787,7 +7382,6 @@ fn tdd_v21_shortlist_lmhead_fast_ref_matches_v18_topk_and_lowest_id_ties() {
     let (vocab, k) = (4096usize, 2048usize);
     let mut data = deterministic_vec(vocab * k, 21_500, 0.05);
     let x_all = deterministic_vec(8 * k, 21_501, 1.0);
-    // Rows 200, 3000 and 3001 are identical and aligned with token 0: the top logits, exactly tied.
     for row in [200usize, 3000, 3001] {
         for i in 0..k {
             data[row * k + i] = x_all[i] * 0.05;
@@ -7796,7 +7390,6 @@ fn tdd_v21_shortlist_lmhead_fast_ref_matches_v18_topk_and_lowest_id_ties() {
     let lm = Nvfp4Matrix::quantize(vocab, k, &data).unwrap();
     for (num_partials, len) in [(4usize, 1500usize), (340, 1500), (17, 4096), (510, 3001)] {
         let mut ids: Vec<i32> = (0..len).map(|i| ((i * 7 + 3) % vocab) as i32).collect();
-        // The tied rows at idx 0 (warp 0), 1 (warp 1) and 8 * num_partials (warp 0 again) of block 0.
         let spots = [0usize, 1, 8 * num_partials];
         for (spot, id) in spots.iter().zip([3000i32, 200, 3001]) {
             if *spot < len {
@@ -7852,7 +7445,6 @@ fn tdd_v21_shortlist_lmhead_fast_ref_matches_v18_topk_and_lowest_id_ties() {
                         }
                     }
                 }
-                // Token 0, block 0: the three exactly tied rows lead in id order.
                 let want_head: Vec<i32> = [200, 3000, 3001].into_iter().filter(|id| spots.iter().zip([3000, 200, 3001]).any(|(s, v)| v == *id && *s < len)).take(top_k).collect();
                 assert_eq!(&pi[..want_head.len()], &want_head[..], "{label}: tied logits ordered by lowest global id");
             }
@@ -7931,8 +7523,6 @@ fn v13_multi_slot_kernels_guard_64_not_16() {
     assert_eq!(fused_ops::V13_MAX_DECODE_BATCH, 64, "CPU references cover every slot the kernels accept");
 }
 
-/// The top-8 softmax router kernels keep the block max in a dedicated `__shared__ float s_max`
-/// (never in a reduction scratch slot that a later reduction overwrites).
 #[test]
 fn router_kernels_declare_dedicated_s_max() {
     let src = common::load_all_sm120_sources();
@@ -7955,8 +7545,6 @@ fn router_kernels_declare_dedicated_s_max() {
     assert!(smem_routers >= 3, "expected >= 3 shared-memory top-8 router kernels, got {smem_routers} from {routers:?}");
 }
 
-/// Every V25 / V26 / V27 kernel compiles for sm_120a with zero spill stores and zero spill loads.
-/// Needs `nvcc`; on hosts without it (macOS) the test prints a note and returns.
 #[test]
 fn v25_v26_v27_ptxas_zero_spill_gate() {
     let Ok(probe) = std::process::Command::new("nvcc").arg("--version").output() else {
@@ -7988,8 +7576,6 @@ fn v25_v26_v27_ptxas_zero_spill_gate() {
     );
     assert!(out.status.success(), "nvcc failed:\n{log}");
 
-    // ptxas -v: "Function properties for NAME" then
-    // "    N bytes stack frame, S bytes spill stores, L bytes spill loads".
     let lines: Vec<&str> = log.lines().collect();
     for name in &gated {
         let header = format!("Function properties for {name}");
@@ -8019,9 +7605,6 @@ fn v34_fused_hc_up_mix_applies_div4_inside_silu_not_outside() {
             .unwrap_or(cuh.len() - start);
     let body = &cuh[start..end];
 
-    // Mathematical proof of why the misplaced parenthesis is catastrophic:
-    // Qwen4 HC up-projection computes `silu(hc_low * 0.25)`, NOT `silu(hc_low) * 0.25`.
-    // At x = -4.0, `silu(-4.0 * 0.25) = -0.2689` while `silu(-4.0) * 0.25 = -0.0180` (15x error).
     let silu = |x: f32| x / (1.0 + (-x).exp());
     assert!((silu(-4.0 * 0.25) - silu(-4.0) * 0.25).abs() > 0.25);
 

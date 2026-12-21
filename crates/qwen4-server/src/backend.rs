@@ -36,7 +36,6 @@ pub enum FinishReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SampledToken {
     pub request_id: RequestId,
-    /// Single token in standard decode or 1..=block_size accepted tokens under DFlash2 verification.
     pub token_ids: Vec<TokenId>,
     pub finish_reason: Option<FinishReason>,
 }
@@ -57,7 +56,6 @@ pub struct BackendStepOutput {
     pub completed_prefills: Vec<PrefillHandoffReceipt>,
 }
 
-/// Async inference engine boundary ready for Wave 2 `qwen4-model` + `qwen4-rdma` wiring.
 pub trait InferenceBackend: Send + Sync {
     fn model_id(&self) -> &str;
 
@@ -79,7 +77,6 @@ struct MockStreamState {
     decode_cursor: usize,
 }
 
-/// Fast deterministic mock backend for end-to-end HTTP, SSE, and overlap-scheduler testing.
 pub struct MockBackend {
     model_id: String,
     scripted_chunks: Vec<String>,
@@ -144,7 +141,6 @@ impl InferenceBackend for MockBackend {
         if prompt.is_empty() {
             return Err(BackendError::Tokenize("prompt is empty".to_string()));
         }
-        // Prefix-preserving deterministic byte tokenization (1..=256) so shared prefixes map identically.
         Ok(prompt.bytes().map(|b| u32::from(b) + 1).collect())
     }
 

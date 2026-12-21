@@ -1,43 +1,23 @@
-//! Asymmetric CPU topology discovery, thread affinity isolation, and bounded P-core / E-core
-//! worker pools for unified-memory SoCs like NVIDIA GB10 (10x Cortex-X925 P-cores + 10x
-//! Cortex-A725 E-cores across two L3 clusters: Cluster 0 = 8 MiB L3, Cluster 1 = 16 MiB L3).
-//!
-//! Linux gives every new thread a copy of its creator's allowed-CPU set. When the GPU worker
-//! pins itself to the highest-L3 performance core (Cluster 1 `cpu15` on GB10), any helper or
-//! scoped worker it starts afterwards would pile onto that single core unless it restores the
-//! service's allowed CPUs via [`restore_service_cpus`] or dispatches onto [`p_core_pool`] /
-//! [`vision_ecore_pool`].
-//!
-//! [`pin_current_thread_to_cpu`] records `SERVICE_CPUS` with the pinned GPU worker core excluded
-//! (whenever the process is allowed at least two CPUs), so Tokio, vision, ECU, and scoped helpers
-//! never preempt GPU dispatch.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// CPUs a set can name: glibc's fixed 1024-bit `cpu_set_t`.
 pub const MAX_CPUS: usize = 1024;
 
-/// Maximum worker threads in the global A725 vision-preprocessing pool (prevents 32x20 = 640
-/// thread storms on concurrent multimodal bursts while saturating all 10 GB10 A725 cores).
 pub const MAX_VISION_ECORE_WORKERS: usize = 10;
 
-/// A set of CPU ids below [`MAX_CPUS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuSet {
     words: [u64; MAX_CPUS / 64],
 }
 
 impl CpuSet {
-    /// An empty CPU set.
     pub fn empty() -> Self {
         Self {
             words: [0u64; MAX_CPUS / 64],
         }
     }
 
-    /// Builds a set from an iterator of CPU ids (ignoring any id `>= MAX_CPUS`).
     pub fn from_cpus<I: IntoIterator<Item = usize>>(cpus: I) -> Self {
         let mut set = Self::empty();
         for cpu in cpus {
@@ -46,7 +26,6 @@ impl CpuSet {
         set
     }
 
-    /// The set holding only `cpu`; `None` when `cpu` is not below [`MAX_CPUS`].
     pub fn single(cpu: usize) -> Option<Self> {
         (cpu < MAX_CPUS).then(|| {
             let mut set = Self::empty();
@@ -67,14 +46,12 @@ impl CpuSet {
         }
     }
 
-    /// Returns a copy of `self` with `cpu` excluded.
     pub fn without(&self, cpu: usize) -> Self {
         let mut copy = self.clone();
         copy.remove(cpu);
         copy
     }
 
-    /// Returns the intersection of `self` and `other`.
     pub fn intersection(&self, other: &Self) -> Self {
         let mut words = [0u64; MAX_CPUS / 64];
         for (dst, (&a, &b)) in words.iter_mut().zip(self.words.iter().zip(other.words.iter())) {
@@ -95,23 +72,18 @@ impl CpuSet {
         self.words.iter().all(|&w| w == 0)
     }
 
-    /// Member CPU ids in ascending order.
     pub fn cpus(&self) -> impl Iterator<Item = usize> + '_ {
         (0..MAX_CPUS).filter(|&cpu| self.contains(cpu))
     }
 
-    /// The calling thread's allowed CPUs; `None` where the OS has no thread affinity API.
     pub fn of_current_thread() -> Option<Self> {
         #[cfg(target_os = "linux")]
         {
-            // SAFETY: `cpu_set_t` is a plain bit array, valid when zeroed.
             let mut raw: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            // SAFETY: `raw` is a writable `cpu_set_t` of the size passed; pid 0 is this thread.
             let rc = unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&raw), &mut raw) };
             (rc == 0).then(|| {
                 let mut words = [0u64; MAX_CPUS / 64];
                 for cpu in 0..MAX_CPUS {
-                    // SAFETY: `cpu < MAX_CPUS`, the bit capacity of `cpu_set_t`.
                     if unsafe { libc::CPU_ISSET(cpu, &raw) } {
                         words[cpu / 64] |= 1 << (cpu % 64);
                     }
@@ -125,21 +97,16 @@ impl CpuSet {
         }
     }
 
-    /// Confines the calling thread to this set; `false` when the OS refuses it or has no thread
-    /// affinity API.
     pub fn apply_to_current_thread(&self) -> bool {
         if self.is_empty() {
             return false;
         }
         #[cfg(target_os = "linux")]
         {
-            // SAFETY: `cpu_set_t` is a plain bit array, valid when zeroed.
             let mut raw: libc::cpu_set_t = unsafe { std::mem::zeroed() };
             for cpu in self.cpus() {
-                // SAFETY: members are below `MAX_CPUS`, the bit capacity of `cpu_set_t`.
                 unsafe { libc::CPU_SET(cpu, &mut raw) };
             }
-            // SAFETY: `raw` is a valid `cpu_set_t` of the size passed; pid 0 is this thread.
             unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&raw), &raw) == 0 }
         }
         #[cfg(not(target_os = "linux"))]
@@ -149,7 +116,6 @@ impl CpuSet {
     }
 }
 
-/// Per-CPU frequency and L3 cache metadata read from Linux sysfs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuCoreInfo {
     pub cpu: usize,
@@ -157,8 +123,6 @@ pub struct CpuCoreInfo {
     pub l3_bytes: u64,
 }
 
-/// Parses Linux sysfs cache size strings such as `"8192K"`, `"16384K"`, `"16M"`, `"1G"`, or raw
-/// byte counts.
 pub fn parse_sysfs_cache_size_bytes(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -173,27 +137,16 @@ pub fn parse_sysfs_cache_size_bytes(raw: &str) -> Option<u64> {
     digits.trim().parse::<u64>().ok()?.checked_mul(mult)
 }
 
-/// Discovered asymmetric CPU topology respecting container cpusets (`CpuSet::of_current_thread`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuTopology {
-    /// Best performance core for the single-threaded GPU dispatch worker (largest L3, highest
-    /// frequency, lowest CPU id tie-break; e.g. Cluster 1 `cpu15` with 16 MiB L3 on GB10 Spark).
     pub gpu_worker_cpu: Option<usize>,
-    /// Dedicated performance-core pool (all other P-cores, largest L3 first) for CPU prep:
-    /// grammar bitmask construction, sampling, suffix drafting, Engram CPU fallback, checksums.
     pub p_core_pool: Vec<usize>,
-    /// Efficiency-core pool (e.g. 10x Cortex-A725 on GB10, largest L3 first) for bounded image
-    /// decode / resize / patchify preprocessing so multimodal bursts never preempt X925 P-cores.
     pub e_core_pool: Vec<usize>,
-    /// Service-wide allowed CPUs excluding `gpu_worker_cpu` (when >= 2 CPUs are available).
     pub service_cpus: CpuSet,
-    /// `true` on hybrid big.LITTLE / P+E CPUs (max frequency exceeds min by >= 10%).
     pub is_hybrid: bool,
 }
 
 impl CpuTopology {
-    /// Builds a deterministic [`CpuTopology`] from per-CPU metadata and an optional container
-    /// cpuset restriction (`allowed`).
     pub fn from_core_info(cores: &[CpuCoreInfo], allowed: Option<&CpuSet>) -> Self {
         let filtered: Vec<CpuCoreInfo> = cores
             .iter()
@@ -251,8 +204,6 @@ impl CpuTopology {
             .filter(|c| c.max_khz < p_threshold)
             .collect();
 
-        // Rank by L3 cache size DESC (Cluster 1 16 MiB > Cluster 0 8 MiB), then max_khz DESC,
-        // then cpu id ASC for determinism.
         let rank = |a: &CpuCoreInfo, b: &CpuCoreInfo| {
             b.l3_bytes
                 .cmp(&a.l3_bytes)
@@ -292,36 +243,45 @@ impl CpuTopology {
         }
     }
 
-    /// Reads Linux sysfs frequency and L3 cache size files intersected with the calling thread's
-    /// container/cgroup cpuset.
+    pub fn collect_core_info_with_reader<F>(
+        allowed: Option<&CpuSet>,
+        mut read_file: F,
+    ) -> Vec<CpuCoreInfo>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut cores = Vec::new();
+        for cpu in 0..MAX_CPUS {
+            if allowed.is_some_and(|a| !a.contains(cpu)) {
+                continue;
+            }
+            let freq_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            let Some(raw_freq) = read_file(&freq_path) else {
+                continue;
+            };
+            let Ok(max_khz) = raw_freq.trim().parse::<u64>() else {
+                continue;
+            };
+            let l3_path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/size");
+            let l3_bytes = read_file(&l3_path)
+                .and_then(|s| parse_sysfs_cache_size_bytes(&s))
+                .unwrap_or(0);
+            cores.push(CpuCoreInfo {
+                cpu,
+                max_khz,
+                l3_bytes,
+            });
+        }
+        cores
+    }
+
     pub fn detect() -> Self {
         #[cfg(target_os = "linux")]
         {
             let allowed = CpuSet::of_current_thread();
-            let mut cores = Vec::new();
-            for cpu in 0..256usize {
-                if allowed.as_ref().is_some_and(|a| !a.contains(cpu)) {
-                    continue;
-                }
-                let freq_path =
-                    format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
-                let Ok(raw_freq) = std::fs::read_to_string(&freq_path) else {
-                    continue;
-                };
-                let Ok(max_khz) = raw_freq.trim().parse::<u64>() else {
-                    continue;
-                };
-                let l3_path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/size");
-                let l3_bytes = std::fs::read_to_string(&l3_path)
-                    .ok()
-                    .and_then(|s| parse_sysfs_cache_size_bytes(&s))
-                    .unwrap_or(0);
-                cores.push(CpuCoreInfo {
-                    cpu,
-                    max_khz,
-                    l3_bytes,
-                });
-            }
+            let cores = Self::collect_core_info_with_reader(allowed.as_ref(), |path| {
+                std::fs::read_to_string(path).ok()
+            });
             Self::from_core_info(&cores, allowed.as_ref())
         }
         #[cfg(not(target_os = "linux"))]
@@ -341,22 +301,14 @@ impl CpuTopology {
     }
 }
 
-/// CPUs the service's non-GPU-worker threads are allowed (excluding the pinned GPU worker core).
 static SERVICE_CPUS: OnceLock<CpuSet> = OnceLock::new();
-/// Cached host topology discovered once before any thread pins itself.
 static HOST_TOPOLOGY: OnceLock<CpuTopology> = OnceLock::new();
 
-/// Returns the process-wide discovered [`CpuTopology`].
 pub fn host_topology() -> &'static CpuTopology {
     HOST_TOPOLOGY.get_or_init(CpuTopology::detect)
 }
 
-/// Confines the calling thread to `cpu`; `false` when that is impossible here. The set the thread
-/// was allowed beforehand (with `cpu` excluded whenever at least two CPUs were allowed, so helper,
-/// Tokio, vision, and ECU threads never preempt the pinned GPU worker core) becomes `SERVICE_CPUS`
-/// for [`restore_service_cpus`]. Only the first successful pin records `SERVICE_CPUS`.
 pub fn pin_current_thread_to_cpu(cpu: usize) -> bool {
-    // Capture full process topology before narrowing affinity.
     let _ = host_topology();
     let (Some(allowed), Some(target)) = (CpuSet::of_current_thread(), CpuSet::single(cpu)) else {
         return false;
@@ -373,17 +325,12 @@ pub fn pin_current_thread_to_cpu(cpu: usize) -> bool {
     true
 }
 
-/// Gives the calling thread the service's recorded CPUs (excluding the pinned GPU worker core),
-/// so a helper or scoped worker started by a pinned thread runs across the service's remaining
-/// cores rather than fighting on its creator's single core.
 pub fn restore_service_cpus() {
     if let Some(cpus) = SERVICE_CPUS.get() {
         cpus.apply_to_current_thread();
     }
 }
 
-/// Pins the calling thread to `target_cpus`, intersected with `SERVICE_CPUS` when recorded.
-/// Falls back to [`restore_service_cpus`] when the intersection is empty.
 pub fn pin_current_thread_to_pool(target_cpus: &[usize]) {
     if target_cpus.is_empty() {
         restore_service_cpus();
@@ -411,15 +358,10 @@ struct PoolQueue {
     shutdown: bool,
 }
 
-/// Fixed-size persistent OS thread pool pinned to a specific CPU subset (`p_core_pool` or
-/// `e_core_pool`), preventing concurrent request bursts from spawning hundreds of threads and
-/// guaranteeing zero contention with the pinned GPU worker core.
 pub struct BoundedWorkerPool {
     name: &'static str,
     worker_count: usize,
-    pinned_cpus: Vec<usize>,
     queue: Arc<(Mutex<PoolQueue>, Condvar)>,
-    active_workers: Arc<AtomicUsize>,
     _threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -428,7 +370,6 @@ thread_local! {
 }
 
 impl BoundedWorkerPool {
-    /// Spawns `worker_count.max(1)` persistent threads pinned to `pinned_cpus`.
     pub fn new(name: &'static str, worker_count: usize, pinned_cpus: Vec<usize>) -> Self {
         let worker_count = worker_count.max(1);
         let queue = Arc::new((
@@ -438,11 +379,9 @@ impl BoundedWorkerPool {
             }),
             Condvar::new(),
         ));
-        let active_workers = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
             let q = Arc::clone(&queue);
-            let active = Arc::clone(&active_workers);
             let cpus = pinned_cpus.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("{name}-{idx}"))
@@ -470,9 +409,7 @@ impl BoundedWorkerPool {
                         let Some(task) = task else {
                             break;
                         };
-                        active.fetch_add(1, Ordering::Relaxed);
                         task();
-                        active.fetch_sub(1, Ordering::Relaxed);
                     }
                 })
                 .expect("spawn bounded worker pool thread");
@@ -481,9 +418,7 @@ impl BoundedWorkerPool {
         Self {
             name,
             worker_count,
-            pinned_cpus,
             queue,
-            active_workers,
             _threads: threads,
         }
     }
@@ -496,17 +431,6 @@ impl BoundedWorkerPool {
         self.worker_count
     }
 
-    pub fn pinned_cpus(&self) -> &[usize] {
-        &self.pinned_cpus
-    }
-
-    pub fn active_workers(&self) -> usize {
-        self.active_workers.load(Ordering::Relaxed)
-    }
-
-    /// Executes `f(0..len)` across the bounded worker pool, waiting until all items finish.
-    /// If invoked re-entrantly from a worker already inside a pool (or when `len <= 1`), executes
-    /// inline to prevent thread-pool deadlock.
     pub fn parallel_for<F>(&self, len: usize, f: F)
     where
         F: Fn(usize) + Sync,
@@ -538,8 +462,6 @@ impl BoundedWorkerPool {
                 let rem = Arc::clone(&remaining);
                 let panicked = Arc::clone(&panic_flag);
                 guard.tasks.push_back(Box::new(move || {
-                    // SAFETY: `parallel_for` blocks on `remaining` until every submitted task
-                    // completes before returning, so `&f` remains valid for the entire task body.
                     let f_ref: &F = unsafe { &*(f_ptr as *const F) };
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         loop {
@@ -582,8 +504,6 @@ impl BoundedWorkerPool {
         );
     }
 
-    /// Maps `0..len` in parallel across the bounded worker pool, preserving item order and
-    /// propagating the first error.
     pub fn parallel_try_map<T, E, F>(&self, len: usize, f: F) -> Result<Vec<T>, E>
     where
         T: Send,
@@ -632,9 +552,6 @@ impl Drop for BoundedWorkerPool {
 static PCORE_POOL: OnceLock<BoundedWorkerPool> = OnceLock::new();
 static VISION_ECORE_POOL: OnceLock<BoundedWorkerPool> = OnceLock::new();
 
-/// Global dedicated performance-core worker pool (e.g. Cluster 1 + Cluster 0 X925 cores on GB10,
-/// excluding the pinned GPU worker core). Safe to call from grammar bitmask builders, sampling,
-/// suffix drafting, Engram CPU fallback, and parallel checksums.
 pub fn p_core_pool() -> &'static BoundedWorkerPool {
     PCORE_POOL.get_or_init(|| {
         let topo = host_topology();
@@ -643,9 +560,6 @@ pub fn p_core_pool() -> &'static BoundedWorkerPool {
     })
 }
 
-/// Global bounded vision-preprocessing pool capped to 8..=10 efficiency-core threads (e.g. GB10's
-/// 10x Cortex-A725 cores), eliminating the 32x20 = 640-thread preprocessing storm under concurrent
-/// multimodal load while keeping X925 P-cores free for GPU dispatch and grammar/sampling.
 pub fn vision_ecore_pool() -> &'static BoundedWorkerPool {
     VISION_ECORE_POOL.get_or_init(|| {
         let topo = host_topology();
@@ -663,7 +577,6 @@ mod tests {
 
     fn gb10_spark_cores() -> Vec<CpuCoreInfo> {
         let mut cores = Vec::with_capacity(20);
-        // Cluster 0: cpu0..4 A725 (2.81 GHz, 8 MiB L3), cpu5..9 X925 (3.90 GHz, 8 MiB L3)
         for cpu in 0..5 {
             cores.push(CpuCoreInfo {
                 cpu,
@@ -678,7 +591,6 @@ mod tests {
                 l3_bytes: 8 * 1024 * 1024,
             });
         }
-        // Cluster 1: cpu10..14 A725 (2.81 GHz, 16 MiB L3), cpu15..19 X925 (3.90 GHz, 16 MiB L3)
         for cpu in 10..15 {
             cores.push(CpuCoreInfo {
                 cpu,
@@ -735,7 +647,6 @@ mod tests {
     fn gb10_topology_picks_cluster1_cpu15_excludes_it_from_service_and_splits_p_and_e_pools() {
         let topo = CpuTopology::from_core_info(&gb10_spark_cores(), None);
         assert!(topo.is_hybrid);
-        // Must pick Cluster 1 cpu15 (16 MiB L3), NOT Cluster 0 cpu5 (8 MiB L3).
         assert_eq!(topo.gpu_worker_cpu, Some(15));
         assert!(!topo.service_cpus.contains(15));
         assert_eq!(topo.service_cpus.len(), 19);
@@ -761,8 +672,6 @@ mod tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let in_flight = Arc::new(AtomicUsize::new(0));
 
-        // Simulate 16 concurrent callers each submitting 8 items (128 items total);
-        // concurrency inside the pool must never exceed 4 workers.
         std::thread::scope(|s| {
             for caller in 0..16usize {
                 let pool = Arc::clone(&pool);
@@ -790,6 +699,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cpu_topology_probe_scans_above_256_up_to_max_cpus() {
+        let cores = CpuTopology::collect_core_info_with_reader(None, |path| {
+            if path == "/sys/devices/system/cpu/cpu300/cpufreq/cpuinfo_max_freq" {
+                Some("3200000\n".to_string())
+            } else if path == "/sys/devices/system/cpu/cpu300/cache/index3/size" {
+                Some("16384K\n".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(cores.len(), 1);
+        assert_eq!(cores[0].cpu, 300);
+        assert_eq!(cores[0].max_khz, 3_200_000);
+        assert_eq!(cores[0].l3_bytes, 16 * 1024 * 1024);
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn hosts_without_thread_affinity_never_pin_or_record() {
@@ -812,7 +738,6 @@ mod tests {
             let expected_service = before.without(cpu);
             assert!(pin_current_thread_to_cpu(cpu));
             assert_eq!(CpuSet::of_current_thread(), CpuSet::single(cpu));
-            // A second pin of the pinned thread keeps the recorded service set.
             assert!(pin_current_thread_to_cpu(cpu));
             assert_eq!(SERVICE_CPUS.get(), Some(&expected_service));
             let inherited = std::thread::spawn(CpuSet::of_current_thread)

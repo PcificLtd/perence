@@ -1,12 +1,5 @@
-//! Zero-overhead NVTX3 range markers for Nsight Systems (`nsys`) and Nsight Compute (`ncu`).
-//!
-//! Implements the public NVTX3 injection handshake (`NVTX_INJECTION64_PATH` ->
-//! `InitializeInjectionNvtx2`) directly in Rust with zero external libraries or build scripts.
-//! When no profiler is attached, every range reduces to one `OnceLock` / null-pointer check.
-
 use std::ffi::CStr;
 
-/// RAII NVTX push/pop range guard. Pops automatically when dropped.
 pub struct NvtxRange {
     active: bool,
 }
@@ -20,7 +13,6 @@ impl Drop for NvtxRange {
     }
 }
 
-/// Pushes a named NVTX range for the lifetime of the returned guard.
 #[inline]
 pub fn range(name: &'static CStr) -> NvtxRange {
     let active = push(name);
@@ -42,8 +34,6 @@ mod imp {
     const NVTX_CBID_CORE_RANGE_PUSH_A: usize = 9;
     const NVTX_CBID_CORE_RANGE_POP: usize = 11;
     const NVTX_CBID_CORE2_INITIALIZE: usize = 15;
-    // Matches `NVTX_CBID_CORE_SIZE` / `NVTX_CBID_CORE2_SIZE` (= 16): tables have `SIZE + 1`
-    // entries with index 0 (`INVALID`) and index 16 (sentinel) both set to NULL.
     const TABLE_SIZE: usize = 16;
     const TABLE_ARRAY_LEN: usize = TABLE_SIZE + 1;
 
@@ -72,8 +62,6 @@ mod imp {
     }
 
     struct SyncSlotTable([*mut c_void; TABLE_ARRAY_LEN]);
-    // SAFETY: Pointers in this table point to static `AtomicPtr` slots mutated only during the
-    // single `OnceLock` initialization handshake before any thread calls `push`/`pop`.
     unsafe impl Send for SyncSlotTable {}
     unsafe impl Sync for SyncSlotTable {}
 
@@ -127,7 +115,6 @@ mod imp {
 
     fn build_slot_table(slots: &'static [AtomicPtr<c_void>; TABLE_SIZE]) -> SyncSlotTable {
         let mut ptrs = [ptr::null_mut(); TABLE_ARRAY_LEN];
-        // Index 0 (`INVALID`) and index `TABLE_SIZE` (trailing sentinel) stay NULL per `nvtxImpl.h`.
         for idx in 1..TABLE_SIZE {
             ptrs[idx] = (&slots[idx] as *const AtomicPtr<c_void>)
                 .cast_mut()
@@ -149,13 +136,11 @@ mod imp {
             _ => return 0,
         };
         if !out_table.is_null() {
-            // SAFETY: Caller provides valid out-pointer; `table` has `'static` lifetime.
             unsafe {
                 *out_table = table.0.as_ptr().cast_mut();
             }
         }
         if !out_size.is_null() {
-            // SAFETY: Caller provides valid out-pointer.
             unsafe {
                 *out_size = TABLE_SIZE as c_uint;
             }
@@ -200,7 +185,6 @@ mod imp {
         let Ok(c_path) = CString::new(path.as_bytes()) else {
             return NvtxFns { push_a: None, pop: None };
         };
-        // SAFETY: `dlopen` / `dlsym` against the profiler-provided NVTX3 injection library.
         unsafe {
             let handle = dlopen(c_path.as_ptr(), RTLD_LAZY);
             if handle.is_null() {
@@ -233,7 +217,6 @@ mod imp {
     pub fn push(name: &'static CStr) -> bool {
         let fns = NVTX_FNS.get_or_init(init_nvtx);
         if let Some(f) = fns.push_a {
-            // SAFETY: `name` is a valid `'static` NUL-terminated C string.
             unsafe {
                 f(name.as_ptr());
             }
@@ -248,7 +231,6 @@ mod imp {
         if let Some(fns) = NVTX_FNS.get()
             && let Some(f) = fns.pop
         {
-            // SAFETY: Matched with a prior `push`.
             unsafe {
                 f();
             }

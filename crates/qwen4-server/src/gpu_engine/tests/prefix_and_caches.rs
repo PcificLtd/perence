@@ -6,17 +6,14 @@ use crate::qwen4_sampler::SamplingParams;
 use qwen4_core::{HardwareProfile, KvCacheDType};
 use qwen4_weights::EngramCachePolicy;
 
-
 #[test]
 fn kv_snapshot_byte_layout_handles_bf16_and_fp8_scales() {
-    // 100 tokens: BF16 = 100 * 512 * 2 = 102,400 bytes, 0 scale bytes.
     assert_eq!(
         kv_layer_data_and_scale_bytes(100, KvCacheDType::BF16),
         (102_400, 0)
     );
     assert_eq!(kv_layer_snapshot_bytes(100, KvCacheDType::BF16), 102_400);
 
-    // 100 tokens: FP8E4M3 = 100 * 512 * 1 = 51,200 data bytes + 100 * 2 * 4 = 800 scale bytes.
     assert_eq!(
         kv_layer_data_and_scale_bytes(100, KvCacheDType::FP8E4M3),
         (51_200, 800)
@@ -66,7 +63,6 @@ fn snapshot_compatibility_enforces_mtp_last_hc_and_ple_conv_requirements() {
     let pos = [0, 1, 2, 3, 4, 5];
     let no_mm: &[i32] = &[];
 
-    // Legacy snapshot missing `mtp_last_hc` must be rejected when MTP is active.
     let legacy_no_hc = make_hdr(true, true, 0);
     assert!(!snapshot_is_compatible(
         &legacy_no_hc,
@@ -82,7 +78,6 @@ fn snapshot_compatibility_enforces_mtp_last_hc_and_ple_conv_requirements() {
             weights_fingerprint: 0,
         },
     ));
-    // But accepted when MTP is disabled.
     assert!(snapshot_is_compatible(
         &legacy_no_hc,
         &SnapshotCompatCtx {
@@ -98,7 +93,6 @@ fn snapshot_compatibility_enforces_mtp_last_hc_and_ple_conv_requirements() {
         },
     ));
 
-    // Full snapshot with 32 KiB `mtp_last_hc` and PLE conv is accepted when both are active.
     let full_hdr = make_hdr(true, true, 4 * 2048 * 4);
     assert!(snapshot_is_compatible(
         &full_hdr,
@@ -115,7 +109,6 @@ fn snapshot_compatibility_enforces_mtp_last_hc_and_ple_conv_requirements() {
         },
     ));
 
-    // Missing PLE conv must be rejected when Layer-1 PLE is active.
     let no_ple = make_hdr(true, false, 4 * 2048 * 4);
     assert!(!snapshot_is_compatible(
         &no_ple,
@@ -132,7 +125,6 @@ fn snapshot_compatibility_enforces_mtp_last_hc_and_ple_conv_requirements() {
         },
     ));
 
-    // Image slot inside frozen prefix must be rejected.
     let mm_in_prefix = [-1, -1, 0, -1, -1, -1];
     assert!(!snapshot_is_compatible(
         &full_hdr,
@@ -167,22 +159,18 @@ fn tool_restore_planner_reuses_immutable_kv_prefix_on_warm_same_tool_requests() 
         payload_checksum_fnv1a64: 0xdddd,
     };
 
-    // Cold VRAM -> full upload.
     assert_eq!(
         plan_tool_restore(None, &planner_v2, false),
         ToolRestoreMode::FullUpload
     );
-    // Same tool & checksum already in VRAM, but missing recurrent backup -> full upload.
     assert_eq!(
         plan_tool_restore(Some(&planner_v2), &planner_v2, false),
         ToolRestoreMode::FullUpload
     );
-    // Same tool & checksum already in VRAM + clean recurrent backup -> fast DtoD recurrent-only!
     assert_eq!(
         plan_tool_restore(Some(&planner_v2), &planner_v2, true),
         ToolRestoreMode::RecurrentOnlyDtod
     );
-    // Different tool -> full upload.
     assert_eq!(
         plan_tool_restore(Some(&planner_v2), &spark_v2, true),
         ToolRestoreMode::FullUpload
@@ -195,12 +183,11 @@ fn vision_batch_planner_batches_all_cache_misses_and_preserves_image_order() {
         (101u64, (1, 16, 16)),
         (202u64, (1, 16, 16)),
         (303u64, (1, 24, 24)),
-        (202u64, (1, 16, 16)), // duplicate miss within same request
+        (202u64, (1, 16, 16)),
         (404u64, (1, 16, 16)),
     ];
     let cached = [(101u64, (1, 16, 16)), (404u64, (1, 16, 16))];
 
-    // Misses are indices 1, 2, 3 (only unique uncached keys 202 and 303 need ViT encoding!).
     let plan = plan_vision_batch(&keys, |k| cached.contains(&k));
     assert_eq!(plan.unique_miss_indices, vec![1, 2]);
     assert_eq!(plan.slot_sources.len(), 5);
@@ -221,15 +208,13 @@ fn v7_vram_tool_bank_lru_tracks_multi_tool_hits_and_evicts_over_budget() {
     let k_ask = qwen4_cache::ToolStateKey::new("chat-assistant", "2.0.0");
     let k_extra = qwen4_cache::ToolStateKey::new("custom", "2.0.0");
 
-    // All 3 PERENCE tools (43 MiB each = 129 MiB <= 150 MiB) fit simultaneously!
     assert!(lru.insert(k_planner.clone(), 43).is_empty());
     assert!(lru.insert(k_safe.clone(), 43).is_empty());
     assert!(lru.insert(k_ask.clone(), 43).is_empty());
     assert_eq!(lru.used_bytes(), 129);
-    assert!(lru.touch(&k_planner)); // Planner becomes MRU; Reviewer is now LRU.
-    assert!(lru.touch(&k_ask)); // Ask becomes MRU; Reviewer stays LRU.
+    assert!(lru.touch(&k_planner));
+    assert!(lru.touch(&k_ask));
 
-    // Inserting a 4th tool (40 MiB -> 169 > 150) evicts Reviewer (LRU) while keeping Planner & Ask!
     let evicted = lru.insert(k_extra.clone(), 40);
     assert_eq!(evicted, vec![k_safe.clone()]);
     assert_eq!(lru.used_bytes(), 126);
@@ -241,7 +226,7 @@ fn v7_vram_tool_bank_lru_tracks_multi_tool_hits_and_evicts_over_budget() {
 
 #[test]
 fn v10_dual_bank_60mib_ssm_pool_and_engram_prefetch_policy() {
-    let ssm_layer_bytes = 32 * 128 * 128 * 2; // 1 MiB per linear layer
+    let ssm_layer_bytes = 32 * 128 * 128 * 2;
     let num_linear_layers = 30;
     assert_eq!(
         v10_ssm_dual_pool_total_bytes(num_linear_layers, ssm_layer_bytes),
@@ -255,7 +240,6 @@ fn v10_dual_bank_60mib_ssm_pool_and_engram_prefetch_policy() {
         v10_ssm_dual_bank_span(1, num_linear_layers, ssm_layer_bytes),
         (30 * 1024 * 1024, 30 * 1024 * 1024)
     );
-    // Bank index wraps modulo 2.
     assert_eq!(
         v10_ssm_dual_bank_span(2, num_linear_layers, ssm_layer_bytes),
         (0, 30 * 1024 * 1024)
@@ -265,7 +249,6 @@ fn v10_dual_bank_60mib_ssm_pool_and_engram_prefetch_policy() {
         (30 * 1024 * 1024, 30 * 1024 * 1024)
     );
 
-    // Skip per-step `posix_fadvise` when Engram table is retained in host DDR5 RAM.
     assert!(!should_prefetch_engram_tokens_on_fs(
         EngramCachePolicy::RetainInHostRam,
         false
@@ -280,10 +263,10 @@ fn v10_dual_bank_60mib_ssm_pool_and_engram_prefetch_policy() {
 fn tdd_serverless_prefill_ready_prewarm_and_host_ram_static_prefix_capacity() {
     use PrewarmTask::*;
     let plan = prewarm_plan();
-    assert_eq!(PREFILL_READY_PREWARM_TASKS, 2);
+    assert_eq!(PREFILL_READY_PREWARM_TASKS, 3);
     assert_eq!(
         &plan[..PREFILL_READY_PREWARM_TASKS],
-        &[StateBankUpload, CublasLtPlans]
+        &[StateBankUpload, CublasLtPlans, QsaGraphs]
     );
     assert_eq!(
         &plan[PREFILL_READY_PREWARM_TASKS..CRITICAL_PREWARM_TASKS],
@@ -291,7 +274,6 @@ fn tdd_serverless_prefill_ready_prewarm_and_host_ram_static_prefix_capacity() {
     );
 
     let gib = 1024 * 1024 * 1024u64;
-    // Discrete GPU with >= 64 GiB host RAM scales static prefix cache to 16 entries.
     assert_eq!(
         static_prefix_cache_capacity_for_host_ram(false, Some(32 * gib), Some(64 * gib)),
         16
@@ -315,7 +297,6 @@ fn tdd_multi_tenant_draft_resident_pool_isolates_tenants_and_evicts_lru_without_
     let now = std::time::Instant::now();
     let mut pool = DraftResidentPool::<String>::new(2);
 
-    // Tenant A and Tenant B type concurrently using the same local session_id ("ses_1").
     assert!(
         pool.upsert(
             Some("tenant-a"),
@@ -340,7 +321,6 @@ fn tdd_multi_tenant_draft_resident_pool_isolates_tenants_and_evicts_lru_without_
     );
     assert_eq!(pool.len(), 2);
 
-    // Strict tenant isolation: Tenant A gets state-a-v1, Tenant B gets state-b-v1, None gets None.
     assert_eq!(
         pool.lookup_longest_prefix(Some("tenant-a"), "ses_1", &[10, 20, 30, 40, 50], now),
         Some((4, &"state-a-v1".to_string()))
@@ -354,7 +334,6 @@ fn tdd_multi_tenant_draft_resident_pool_isolates_tenants_and_evicts_lru_without_
         None
     );
 
-    // Updating Tenant A in place does not evict Tenant B and refreshes Tenant A's LRU tick.
     assert!(
         pool.upsert(
             Some("tenant-a"),
@@ -368,7 +347,6 @@ fn tdd_multi_tenant_draft_resident_pool_isolates_tenants_and_evicts_lru_without_
     );
     assert_eq!(pool.len(), 2);
 
-    // Adding a 3rd session evicts LRU (Tenant B), returning it so the caller can spill it.
     let evicted = pool.upsert(
         Some("tenant-c"),
         "ses_2",
@@ -380,7 +358,6 @@ fn tdd_multi_tenant_draft_resident_pool_isolates_tenants_and_evicts_lru_without_
     assert_eq!(evicted.as_deref(), Some("state-b-v1"));
     assert_eq!(pool.len(), 2);
 
-    // Promoting Tenant A on commit returns state-a-v2 and frees the slot.
     let promoted = pool.promote_and_take(
         Some("tenant-a"),
         "ses_1",
@@ -390,7 +367,6 @@ fn tdd_multi_tenant_draft_resident_pool_isolates_tenants_and_evicts_lru_without_
     assert_eq!(promoted.as_deref(), Some("state-a-v2"));
     assert_eq!(pool.len(), 1);
 
-    // Verify page-aligned draft checkpoint threshold is 16 tokens (1 KV page), not 64.
     assert_eq!(WS_DRAFT_RADIX_CHECKPOINT_MIN_TOKENS, qwen4_core::DEFAULT_PAGE_SIZE);
 }
 
@@ -415,8 +391,6 @@ fn tdd_ws_prefill_multitenant_snapshots_compatible_under_dflash2_and_lookup_on_c
         300,
     );
 
-    // Tenant-scoped commit lookup must return the longest strict prefix for that tenant only
-    // and must never bleed across tenants even when another tenant has a longer matching prefix.
     assert_eq!(
         pool.lookup_longest_for_tenant(Some("tenant-a"), &[10, 20, 30, 40, 50, 60, 70], now),
         Some((5, &"draft-a-5".to_string()))
@@ -425,16 +399,11 @@ fn tdd_ws_prefill_multitenant_snapshots_compatible_under_dflash2_and_lookup_on_c
         pool.lookup_longest_for_tenant(Some("tenant-b"), &[10, 20, 30, 40, 50, 60, 70], now),
         Some((6, &"draft-b-6".to_string()))
     );
-    // Exact-length match is not a strict prefix (commit needs >= 1 trailing token).
     assert_eq!(
         pool.lookup_longest_for_tenant(Some("tenant-a"), &[10, 20, 30, 40, 50], now),
         None
     );
 
-    // Regression guard for live RTX 5090 multi-tenant bug: `prefill_prefix_only_ext` must check
-    // `snapshot_requires_mtp_kv(...)`, NOT raw `self.mtp.is_some() && self.config.mtp_steps > 0`,
-    // otherwise every WS snapshot captured without MTP KV is rejected whenever `MTP_STEPS > 0`
-    // alongside DFlash2.
     let src = super::GPU_ENGINE_PROD_SRC;
     let pf_start = src
         .find("pub fn prefill_prefix_only_ext(")
@@ -500,7 +469,6 @@ fn tdd_hibernate_persists_shared_tenant_prefixes_skips_run_scoped_and_reloads_co
         now,
         600,
     );
-    // Run-scoped entry MUST NOT be persisted by hibernation!
     cache.insert_with_run(
         Some("pcific"),
         Some("run-ephemeral-1"),
@@ -516,7 +484,6 @@ fn tdd_hibernate_persists_shared_tenant_prefixes_skips_run_scoped_and_reloads_co
     assert_eq!(stats.failed_states, 0);
     drop(bank);
 
-    // Simulate scale-to-zero cold boot: brand new ToolStateBank on the mounted volume.
     let mut cold_bank = ToolStateBank::open(&tmp, 64 * 1024 * 1024).expect("reopen bank");
     assert_eq!(cold_bank.preload_all(true).expect("preload"), 1);
 
@@ -527,8 +494,6 @@ fn tdd_hibernate_persists_shared_tenant_prefixes_skips_run_scoped_and_reloads_co
     assert_eq!(hit.header().weights_fingerprint, 0xCAFE_BABE_1234_5678);
     assert_eq!(hit.header().prompt_token_len, shared_tokens.len());
 
-    // Strict tenant isolation: a different tenant tool ID cannot match pcific's snapshot when
-    // looked up via `resolve_exact_tool`, and secret run-scoped tokens were never written.
     let other_tool = hibernate_tool_id_for_tenant(Some("other-tenant"));
     assert_ne!(pcific_tool, other_tool);
     assert!(
@@ -577,7 +542,6 @@ fn wave2a_zdr_session_checkpoint_writes_zero_bytes_anywhere() {
             .is_none()
     );
 
-    // ZDR also blocks the vision cache.
     let emb = qwen4_cache::ttl_session_cache::VisionEmbedding {
         grid_thw: [1, 2, 2],
         num_tokens: 1,
@@ -608,7 +572,6 @@ fn wave2a_session_checkpoint_ttl_round_trip_and_tenant_isolation() {
     assert_eq!(out, Some(PutOutcome::Stored(Tier::HostRam)));
     assert_eq!(caches.checkpoint_ram_bytes(), 256);
 
-    // Same conversation continued: the 64-token checkpoint is reused.
     let mut longer = tokens.clone();
     longer.extend(100..140);
     let hit = caches
@@ -618,7 +581,6 @@ fn wave2a_session_checkpoint_ttl_round_trip_and_tenant_isolation() {
     assert_eq!(hit.depth, 64);
     assert_eq!(&*hit.payload, &[3u8; 256][..]);
 
-    // Another tenant with the same run id and prompt never sees it.
     let b = wave2a_contract(Some("tenant-b"), Some("run-1"), false, 600);
     assert!(
         caches
@@ -626,7 +588,6 @@ fn wave2a_session_checkpoint_ttl_round_trip_and_tenant_isolation() {
             .expect("restore")
             .is_none()
     );
-    // An edit before the checkpoint depth misses.
     let mut edited = longer.clone();
     edited[3] = 999;
     assert!(
@@ -635,7 +596,6 @@ fn wave2a_session_checkpoint_ttl_round_trip_and_tenant_isolation() {
             .expect("restore")
             .is_none()
     );
-    // No run id or tenant: nothing to key a checkpoint on.
     let anon = wave2a_contract(None, None, false, 600);
     assert_eq!(
         caches
@@ -643,7 +603,6 @@ fn wave2a_session_checkpoint_ttl_round_trip_and_tenant_isolation() {
             .expect("save"),
         None
     );
-    // TTL 0 retains nothing.
     let zero = wave2a_contract(Some("tenant-a"), Some("run-2"), false, 0);
     assert_eq!(
         caches
@@ -671,7 +630,6 @@ fn wave2a_vision_hash_lookup_is_scoped_per_tenant() {
     );
     assert!(caches.lookup_vision_hash(Some("tenant-a"), &sha));
     assert!(!caches.lookup_vision_hash(Some("tenant-b"), &sha));
-    // Anonymous requests use the shared scope, which tenants never probe.
     assert!(!caches.lookup_vision_hash(None, &sha));
     assert_eq!(
         caches.put_vision(&VisionCachePolicy::for_prewarm(None), &sha, emb).expect("put"),
@@ -719,7 +677,6 @@ fn finish_session_key_inputs_mark_image_spans_and_mrope_positions() {
         Some(vec![(1, h1), (5, h2)])
     );
     assert_eq!(image_hash_positions(&[1, 2, 3], PAD, &[]), Some(Vec::new()));
-    // Hash count must match the number of `<|image_pad|>` spans or the prompt is not keyed.
     assert_eq!(image_hash_positions(&prompt, PAD, &[h1]), None);
     assert_eq!(image_hash_positions(&[1, 2], PAD, &[h1]), None);
 
@@ -767,9 +724,7 @@ fn finish_prefix_source_picks_whichever_reuses_more_tokens() {
     assert_eq!(select_prefix_source(None, Some(90), 100), PrefixSource::Session(90));
     assert_eq!(select_prefix_source(Some(40), Some(90), 100), PrefixSource::Session(90));
     assert_eq!(select_prefix_source(Some(40), Some(30), 100), PrefixSource::ToolBank(40));
-    // Ties keep the L1 bank (VRAM DtoD restore beats an H2D upload).
     assert_eq!(select_prefix_source(Some(40), Some(40), 100), PrefixSource::ToolBank(40));
-    // At least one prompt token must be prefilled to produce the first logits.
     assert_eq!(select_prefix_source(None, Some(100), 100), PrefixSource::None);
     assert_eq!(select_prefix_source(Some(10), Some(120), 100), PrefixSource::ToolBank(10));
     assert_eq!(select_prefix_source(None, Some(0), 100), PrefixSource::None);
@@ -833,7 +788,6 @@ fn finish_session_payload_round_trips_live_state_bit_exactly() {
         bare
     );
 
-    // Truncated or foreign bytes are rejected instead of uploading garbage to the GPU.
     assert!(decode_session_payload(&bytes[..bytes.len() - 1]).is_err());
     assert!(decode_session_payload(b"not a session payload").is_err());
     let mut tampered = bytes.clone();
@@ -856,7 +810,6 @@ fn finish_session_checkpoint_key_covers_images_and_mrope_positions() {
         .expect("restore")
         .expect("hit");
     assert_eq!(hit.depth, 64);
-    // A different image or different M-RoPE positions is a different prefix.
     assert!(
         caches
             .restore_checkpoint(&a, &tokens, &[(3, [8u8; 32])], &mrope)
@@ -905,8 +858,6 @@ fn finish_session_snapshot_compat_allows_images_but_enforces_state_layout() {
         qsa_pooled_k_bytes: SectionSpan::default(),
         qsa_valid_len: 0,
     };
-    // An image inside the prefix with 3D M-RoPE positions: L1 tool snapshots refuse it, but
-    // an L2 checkpoint's prefix key already covers the image hash and positions.
     let mm = [-1, 0, 1, -1, -1, -1];
     let pos_t = [0, 1, 1, 3, 4, 5];
     let pos_h = [0, 1, 2, 3, 4, 5];
@@ -924,7 +875,6 @@ fn finish_session_snapshot_compat_allows_images_but_enforces_state_layout() {
     let good = hdr(KvCacheDType::FP8E4M3, true);
     assert!(!snapshot_is_compatible(&good, &ctx(KvCacheDType::FP8E4M3, true, false)));
     assert!(snapshot_state_is_compatible(&good, &ctx(KvCacheDType::FP8E4M3, true, false)));
-    // KV dtype, PLE conv, and MTP boundary requirements still apply.
     assert!(!snapshot_state_is_compatible(&good, &ctx(KvCacheDType::BF16, true, false)));
     assert!(!snapshot_state_is_compatible(
         &hdr(KvCacheDType::FP8E4M3, false),
@@ -941,15 +891,12 @@ fn wave3b_vram_vision_cache_is_tenant_scoped_and_writes_through_to_l3() {
     let content_hash = 0xfeed_beef_u64;
     let b = wave2a_contract(Some("tenant-b"), None, false, 300);
 
-    // Anonymous trip 1: ViT runs, shared L3 scope populated.
     let (hit, writes) = wave3b_vision_trip(&mut vram, &mut caches, None, sha, content_hash);
     assert!(!hit);
     assert_eq!(writes, 1);
     assert!(caches.lookup_vision_hash(None, &sha));
     assert!(!caches.lookup_vision_hash(Some("tenant-b"), &sha));
 
-    // Tenant B trip 1 with the exact same image: no VRAM leak from the shared scope, and its
-    // own L3 scope gets the embedding.
     assert_ne!(
         vram_vision_key(None, Some(&sha), content_hash),
         vram_vision_key(Some("tenant-b"), Some(&sha), content_hash)
@@ -957,11 +904,9 @@ fn wave3b_vram_vision_cache_is_tenant_scoped_and_writes_through_to_l3() {
     let (hit, writes) = wave3b_vision_trip(&mut vram, &mut caches, Some(&b), sha, content_hash);
     assert!(!hit, "tenant B must never hit the anonymous VRAM entry");
     assert_eq!(writes, 1);
-    // Trip 2 `perence-sha256:` ref: resolvable, so no false 409.
     assert!(caches.lookup_vision_hash(Some("tenant-b"), &sha));
     assert!(!caches.lookup_vision_hash(Some("tenant-c"), &sha));
 
-    // A VRAM hit whose L3 entry is gone (e.g. evicted) is written through again.
     let mut fresh_l3 = wave2a_caches(None);
     let (hit, writes) =
         wave3b_vision_trip(&mut vram, &mut fresh_l3, Some(&b), sha, content_hash);
@@ -969,7 +914,6 @@ fn wave3b_vram_vision_cache_is_tenant_scoped_and_writes_through_to_l3() {
     assert_eq!(writes, 1, "VRAM hit must still populate the request's L3 scope");
     assert!(fresh_l3.lookup_vision_hash(Some("tenant-b"), &sha));
 
-    // Already in L3 for this scope: nothing to write.
     let (_, writes) =
         wave3b_vision_trip(&mut vram, &mut fresh_l3, Some(&b), sha, content_hash);
     assert_eq!(writes, 0);
@@ -994,7 +938,6 @@ fn wave3b_vram_vision_key_falls_back_to_content_hash_without_sha() {
     assert!(k.1[8..].iter().all(|&b| b == 0));
     let sha = [9u8; 32];
     assert_eq!(vram_vision_key(Some("t"), Some(&sha), 1), (Some("t".to_string()), sha));
-    // Duplicate images in one request are written once.
     let key = vram_vision_key(None, Some(&sha), 1);
     let plan = plan_vision_l3_write_through(
         true,
@@ -1089,7 +1032,6 @@ fn wave4b_background_session_save_is_visible_to_the_next_lookup() {
     let shared = Arc::clone(&caches);
     assert!(saver
         .spawn(move || {
-            // Slow worker: the next lookup must still wait for it.
             std::thread::sleep(std::time::Duration::from_millis(50));
             run_session_save_job(&shared, &job).expect("save");
             job.raw.buf
@@ -1097,7 +1039,6 @@ fn wave4b_background_session_save_is_visible_to_the_next_lookup() {
         .is_none());
     assert!(saver.is_pending());
 
-    // What `lookup_session_state` does first: join, then read.
     let buf = saver.join().expect("worker returns the capture buffer");
     assert!(!saver.is_pending());
     assert_eq!(buf.len(), wave4b_raw_state(&tokens).spans.total, "buffer handed back intact");
@@ -1112,7 +1053,6 @@ fn wave4b_background_session_save_is_visible_to_the_next_lookup() {
     assert_eq!(state.payload(), expected.payload());
     assert_eq!(state.prompt_tokens(), tokens.as_slice());
 
-    // A second save joins the first before starting; dropping the saver joins the last.
     let job2 = SessionSaveJob {
         raw: wave4b_raw_state(&tokens[..20]),
         contract: contract.clone(),
@@ -1168,7 +1108,6 @@ fn t3a_blind_and_zdr_runs_store_no_shared_draft_ring() {
     assert_eq!(write.expires_at, Some(now + std::time::Duration::from_secs(300)));
     assert_eq!(write.id.scope.owner_tenant(), Some("t"));
     assert_eq!(write.id.scope.owner_run(), Some("r"));
-    // A run deleted after admission must never snapshot a new session ring.
     let generation = match fence.admit("t", "r", now) {
         qwen4_cache::RunAdmission::Live(g) => g,
         qwen4_cache::RunAdmission::Deleted => panic!("live"),
@@ -1186,7 +1125,6 @@ fn t3a_ring_snapshot_keeps_only_covered_rows() {
     let now = std::time::Instant::now();
     let row = DFLASH2_RING_ROW_BYTES;
     assert_eq!(row * DFLASH2_SLIDING_WINDOW, DFLASH2_RING_KV_LAYER_BYTES);
-    // A short prompt (positions 100..300) and one that wraps the ring (2000..2100).
     for (cov, covered) in [
         (Dflash2Coverage { from: 100, end: 300 }, [(100, 300), (0, 0)]),
         (Dflash2Coverage { from: 2000, end: 2100 }, [(2000, 2048), (0, 52)]),
@@ -1211,7 +1149,6 @@ fn t3a_ring_snapshot_keeps_only_covered_rows() {
             }
         }
     }
-    // A ring covering the whole window is one plain copy.
     let plan = dflash2_ring_copy_plan(Dflash2Coverage { from: 0, end: 5000 });
     assert!(!plan.zero_first);
     assert_eq!(plan.copies.len(), 1);
@@ -1227,29 +1164,23 @@ fn wave5b_dflash2_ring_snapshots_restore_only_the_exact_token_prefix() {
     let key_a = id(&toks[..100]);
     lru.insert(ring_entry(key_a.clone(), Dflash2Coverage { from: 0, end: 100 }, false, None), 7, now);
     assert_eq!(lru.get(&id(&toks[..100]), now).map(|(v, c)| (*v, c)), Some((7, Dflash2Coverage { from: 0, end: 100 })));
-    // Same length, different tokens => miss.
     let mut other = toks[..100].to_vec();
     other[50] = -1;
     assert!(lru.get(&id(&other), now).is_none());
-    // Different length => miss.
     assert!(lru.get(&id(&toks[..99]), now).is_none());
-    // Capacity 2 evicts the least recently used entry.
     lru.insert(ring_entry(id(&toks[..200]), Dflash2Coverage { from: 0, end: 200 }, false, None), 8, now);
     let _ = lru.get(&key_a, now);
     lru.insert(ring_entry(id(&toks[..300]), Dflash2Coverage { from: 0, end: 300 }, false, None), 9, now);
     assert!(lru.get(&key_a, now).is_some());
     assert!(lru.get(&id(&toks[..200]), now).is_none());
     assert_eq!(lru.len(), 2);
-    // Re-inserting a key replaces its payload without growing.
     lru.insert(ring_entry(key_a.clone(), Dflash2Coverage { from: 0, end: 100 }, false, None), 70, now);
     assert_eq!(lru.len(), 2);
     assert_eq!(lru.get(&key_a, now).map(|(v, _)| *v), Some(70));
-    // A recycled payload is handed back on eviction so VRAM is reused, not reallocated.
     let mut lru1: Dflash2RingLru<u32> = Dflash2RingLru::new(1);
     assert!(lru1.insert(ring_entry(key_a.clone(), Dflash2Coverage::default(), false, None), 1, now).is_none());
     let evicted = lru1.insert(ring_entry(id(&toks[..5]), Dflash2Coverage::default(), false, None), 2, now);
     assert_eq!(evicted.map(|(e, v)| (e.id, v)), Some((key_a.clone(), 1)));
-    // `take_for_overwrite` hands back the victim (with its own metadata) before the refill.
     assert_eq!(lru1.take_for_overwrite(&key_a, now).map(|(e, v)| (e.id, v)), Some((id(&toks[..5]), 2)));
     assert!(lru1.is_empty());
     assert!(lru1.take_for_overwrite(&key_a, now).is_none());
@@ -1282,7 +1213,6 @@ fn wave7b_engram_prefetch_always_runs_on_network_filesystems() {
     assert!(!should_prefetch_engram_tokens_on_fs(EngramCachePolicy::RetainInHostRam, false));
     assert!(should_prefetch_engram_tokens_on_fs(EngramCachePolicy::TrimHostRss, false));
     assert!(should_prefetch_engram_tokens_on_fs(EngramCachePolicy::TrimHostRss, true));
-    // Parallel per-token lookups only pay off on a cold network filesystem.
     assert!(should_parallelize_engram_lookups(true, 2));
     assert!(should_parallelize_engram_lookups(true, 8));
     assert!(!should_parallelize_engram_lookups(true, 1));
@@ -1292,12 +1222,9 @@ fn wave7b_engram_prefetch_always_runs_on_network_filesystems() {
 #[test]
 fn wave1b_engram_lookups_skip_fuse_io_once_warmup_holds_the_table_in_ram() {
     let retain = EngramCachePolicy::RetainInHostRam;
-    // Cold network filesystem: WILLNEED hints plus one thread per row overlap the faults.
     assert_eq!(engram_lookup_io(retain, true, false, 8), (true, true));
-    // Warmup done: rows come from RAM, so no `posix_fadvise` and no thread spawns.
     assert_eq!(engram_lookup_io(retain, true, true, 8), (false, false));
     assert_eq!(engram_lookup_io(retain, true, true, 1024), (false, false));
-    // Local storage never spawns; `TrimHostRss` keeps its WILLNEED path (no warmup runs).
     assert_eq!(engram_lookup_io(retain, false, false, 8), (false, false));
     let trim = EngramCachePolicy::TrimHostRss;
     assert_eq!(engram_lookup_io(trim, false, false, 8), (true, false));
@@ -1312,7 +1239,6 @@ fn wave8b_ngram_key_matches_the_engram_runtime_bit_for_bit() {
     assert_eq!(normalized_ngram_key_v18(&[6, 7]), [eos, 6, 7]);
     assert_eq!(normalized_ngram_key_v18(&[5, 6, 7]), [5, 6, 7]);
     assert_eq!(normalized_ngram_key_v18(&[1, 2, 5, 6, 7]), [5, 6, 7]);
-    // EOS boundaries: `prev1 == eos` also masks `prev2`; `prev2 == eos` stays eos.
     assert_eq!(normalized_ngram_key_v18(&[5, eos, 7]), [eos, eos, 7]);
     assert_eq!(normalized_ngram_key_v18(&[eos, 6, 7]), [eos, 6, 7]);
     for h in [
@@ -1338,11 +1264,9 @@ fn wave8b_hot_engram_cache_hits_misses_rejects_collisions_and_overwrites() {
     assert!(c.get([1, 2, 3]).is_none());
     c.insert([1, 2, 3], &row(9));
     assert_eq!(c.get([1, 2, 3]), Some(&row(9)[..]));
-    // Overwrite in place.
     c.insert([1, 2, 3], &row(4));
     assert_eq!(c.get([1, 2, 3]), Some(&row(4)[..]));
 
-    // Two keys sharing a slot: the tag check rejects the other key, the newest one wins.
     let a = [10, 20, 30];
     let idx = HotEngramFp8Cache::mix_key(a) & 3;
     let b = (0..10_000)
@@ -1356,7 +1280,6 @@ fn wave8b_hot_engram_cache_hits_misses_rejects_collisions_and_overwrites() {
     assert_eq!(c.get(b), Some(&row(2)[..]));
     assert!(c.get(a).is_none(), "evicted by the colliding key");
 
-    // A zeroed key is not a hit just because the slot data is zero.
     let c = HotEngramFp8Cache::new(4, 16);
     assert!(c.get([0, 0, 0]).is_none());
 
@@ -1378,7 +1301,6 @@ fn wave8b_hot_engram_fill_copies_hits_and_returns_only_misses() {
     assert_eq!(&out[0..4], &[1, 1, 1, 1]);
     assert_eq!(&out[4..8], &[0xEE; 4], "misses are left for the lookup");
     assert_eq!(&out[8..12], &[3, 3, 3, 3]);
-    // All warm: no misses.
     let misses = fill_hits_from_hot_engram_cache(&c, &keys[..1], &mut out);
     assert!(misses.is_empty());
 }
@@ -1410,12 +1332,10 @@ fn w6e_engram_fs_probe_path_follows_symlinked_model_views() {
     .unwrap();
     let real = std::fs::canonicalize(volume.join("model-00007-of-00011.safetensors")).unwrap();
     assert_eq!(engram_fs_probe_path(&view), real);
-    // No shard file: the canonical checkpoint directory.
     assert_eq!(engram_fs_probe_path(&volume.join("..").join("volume")), std::fs::canonicalize(&volume).unwrap().join("model-00007-of-00011.safetensors"));
     let empty = root.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     assert_eq!(engram_fs_probe_path(&empty), std::fs::canonicalize(&empty).unwrap());
-    // Missing directory: the path as given.
     assert_eq!(engram_fs_probe_path(&root.join("missing")), root.join("missing"));
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -1437,7 +1357,6 @@ fn wave8b_knobs_parse_v18_and_engram_defaults() {
     assert_eq!(knobs(&[("QWEN4_ENGRAM_RAM_CACHE", "off")]).engram_ram_cache, Some(false));
     assert_eq!(knobs(&[("QWEN4_ENGRAM_RAM_CACHE", "1")]).engram_ram_cache, Some(true));
     assert_eq!(knobs(&[("QWEN4_V17_TC_MIN_B", "3")]).v17_tc_min_b, 3);
-    // Once background Engram warmup has populated Linux RAM, skip FUSE fadvise/thread spawns.
     assert!(need_network_engram_io(true, false));
     assert!(!need_network_engram_io(true, true));
     assert!(!need_network_engram_io(false, false));
@@ -1492,7 +1411,6 @@ fn wave13_dflash2_fp8_cache_roundtrip_and_invalidation() {
     assert_eq!(hit.fp8_weights, fp8_weights);
     assert_eq!(hit.fp8_scales, fp8_scales);
 
-    // Wrong source fingerprint -> cache miss (not an error).
     assert!(
         read_dflash2_fp8_cache(
             &path,
@@ -1505,7 +1423,6 @@ fn wave13_dflash2_fp8_cache_roundtrip_and_invalidation() {
         .expect("mismatch read")
         .is_none()
     );
-    // Wrong expected weight size -> cache miss.
     assert!(
         read_dflash2_fp8_cache(
             &path,
@@ -1518,7 +1435,6 @@ fn wave13_dflash2_fp8_cache_roundtrip_and_invalidation() {
         .expect("size mismatch read")
         .is_none()
     );
-    // Truncated file -> cache miss.
     std::fs::write(&path, b"Q4DF2FP8short").unwrap();
     assert!(
         read_dflash2_fp8_cache(
@@ -1542,14 +1458,12 @@ fn wave13_background_session_saver_tagged_avoids_cross_run_stall() {
     let (tx, rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
 
-    // "run-a" stays blocked until we release `tx`.
     let reclaimed = saver.spawn_tagged(Some("run-a".to_string()), move || {
         let _ = rx.recv();
         101
     });
     assert!(reclaimed.is_empty());
 
-    // "run-b" finishes right away.
     let reclaimed = saver.spawn_tagged(Some("run-b".to_string()), move || {
         let _ = done_tx.send(());
         202
@@ -1557,14 +1471,11 @@ fn wave13_background_session_saver_tagged_avoids_cross_run_stall() {
     assert!(reclaimed.is_empty());
     done_rx.recv().unwrap();
 
-    // Joining an unrelated run_id ("run-c") must NOT block on "run-a"!
     let t0 = std::time::Instant::now();
     let got_c = saver.join_for_run_id(Some("run-c"));
     assert!(t0.elapsed() < std::time::Duration::from_millis(200));
-    // "run-b" was already finished and may be reclaimed opportunistically, never "run-a".
     assert!(!got_c.contains(&101));
 
-    // Reclaim finished or wait for "run-a" after releasing it.
     tx.send(()).unwrap();
     let mut all = got_c;
     all.extend(saver.join_for_run_id(Some("run-a")));
@@ -1617,7 +1528,6 @@ fn wave3c_shortlist_updates_batch_into_one_rebuild_and_engram_windows_keep_3_tok
         serial.register_slot(slot, &[100 + slot as i32]);
     }
     assert!(batched.take_dirty() && serial.take_dirty());
-    // One batch over every slot equals the per-slot updates and flags one upload.
     let accepted: Vec<Vec<i32>> = (0..4).map(|s| vec![200 + s, 300 + s, 5]).collect();
     batched.add_tokens_for_slots((0..4).map(|s| (s, accepted[s].as_slice())));
     for (s, toks) in accepted.iter().enumerate() {
@@ -1626,14 +1536,11 @@ fn wave3c_shortlist_updates_batch_into_one_rebuild_and_engram_windows_keep_3_tok
     assert_eq!(batched.tokens(), serial.tokens());
     assert!(batched.take_dirty());
     assert!(!batched.take_dirty(), "one upload per round");
-    // Next round's anchors are the last accepted tokens: nothing changes, nothing to upload.
     batched.add_tokens_for_slots((0..4).map(|s| (s, &accepted[s][1..2])));
     assert!(!batched.take_dirty());
-    // A base-shortlist anchor never dirties the table either.
     batched.add_tokens_for_slots([(0, &[5][..])]);
     assert!(!batched.take_dirty());
 
-    // Engram windows: last 3 history tokens (ending with the anchor) + drafts, per row.
     let long: Vec<i32> = (0..50_000).collect();
     let short = [7, 8];
     let histories: Vec<&[i32]> = vec![&long, &short];
@@ -1642,12 +1549,10 @@ fn wave3c_shortlist_updates_batch_into_one_rebuild_and_engram_windows_keep_3_tok
     let ranges = engram_verify_windows(&histories, &drafts, 12, &mut buf);
     assert_eq!(ranges.len(), 24);
     assert_eq!(buf.len(), 3 + 11 + 2 + 11, "never the whole 50K history");
-    // Row 0 of slot 0 is the anchor; row j ends with draft j - 1.
     assert_eq!(&buf[ranges[0].clone()], &[49_997, 49_998, 49_999]);
     assert_eq!(&buf[ranges[3].clone()], &[49_997, 49_998, 49_999, 1000, 1001, 1002]);
     assert_eq!(&buf[ranges[12].clone()], &[7, 8]);
     assert_eq!(*buf[ranges[23].clone()].last().expect("row"), 1021);
-    // The lookup only hashes the last 3 tokens, so each window matches the full history.
     for (ci, history) in histories.iter().enumerate() {
         for j in 0..12 {
             let full = [*history, &drafts[ci * 11..ci * 11 + j]].concat();
@@ -1660,9 +1565,7 @@ fn wave3c_shortlist_updates_batch_into_one_rebuild_and_engram_windows_keep_3_tok
 
 #[test]
 fn l1_cow_fresh_run_id_without_l2_checkpoint_is_eligible() {
-    // Non-ZDR request with a run ID but no L2 checkpoint yet: the L1 prefix is shared.
     assert_eq!(l1_cow_prefix_tokens(Some(102_591), None, 110_000, false), Some(102_591));
-    // A shallower L2 checkpoint (or a tie) loses to L1, so sharing still applies.
     assert_eq!(l1_cow_prefix_tokens(Some(4096), Some(2048), 8192, false), Some(4096));
     assert_eq!(l1_cow_prefix_tokens(Some(4096), Some(4096), 8192, false), Some(4096));
 }
@@ -1672,13 +1575,11 @@ fn l1_cow_skipped_when_longer_l2_checkpoint_hits_or_images_present() {
     assert_eq!(l1_cow_prefix_tokens(Some(4096), Some(6000), 8192, false), None);
     assert_eq!(l1_cow_prefix_tokens(Some(4096), None, 8192, true), None);
     assert_eq!(l1_cow_prefix_tokens(None, None, 8192, false), None);
-    // A prefix must leave at least one prompt token to prefill.
     assert_eq!(l1_cow_prefix_tokens(Some(8192), None, 8192, false), None);
 }
 
 #[test]
 fn l1_cow_zdr_request_writes_zero_session_bytes() {
-    // ZDR never reaches the L2 store, so its L1 eligibility sees no checkpoint depth.
     let mut caches = wave2a_caches(None);
     let zdr = wave2a_contract(Some("tenant"), Some("run"), true, 3600);
     let tokens: Vec<i32> = (0..64).collect();
@@ -1741,7 +1642,6 @@ fn wave3c_scheduler_shares_pinned_l1_prefix_pages_aligned_and_unaligned() {
     use qwen4_cache::paged_slot_pool::SlotPriority;
     let mut s = wave2c_scheduler(8, 1024);
     let aligned = L1PrefixHint { key: 0xA1, tokens: 64 };
-    // First request: nothing pinned yet, so private pages; then its prefix gets pinned.
     let a = s
         .admit_with_shared_prefix(1, SlotPriority::Interactive, 100, 8, Some(aligned))
         .expect("admit a");
@@ -1749,7 +1649,6 @@ fn wave3c_scheduler_shares_pinned_l1_prefix_pages_aligned_and_unaligned() {
     assert!(s.pin_l1_prefix(a.slot, aligned).expect("pin"));
     assert!(!s.pin_l1_prefix(a.slot, aligned).expect("pin twice"), "already pinned");
     let a_pages = s.slot_state(a.slot).expect("a").page_table.clone();
-    // Second request: 16-token aligned zero-copy admission over all 4 prefix pages.
     let b = s
         .admit_with_shared_prefix(2, SlotPriority::Interactive, 90, 8, Some(aligned))
         .expect("admit b");
@@ -1760,7 +1659,6 @@ fn wave3c_scheduler_shares_pinned_l1_prefix_pages_aligned_and_unaligned() {
     assert!(b_pages[4..].iter().all(|p| !a_pages.contains(p)));
     assert_eq!(s.shared_prefix_pages_saved(), 4);
 
-    // Unaligned 70-token prefix: 4 shared pages + one private tail page with a 6-row copy.
     let unaligned = L1PrefixHint { key: 0xB2, tokens: 70 };
     let c = s
         .admit_with_shared_prefix(3, SlotPriority::Interactive, 120, 8, Some(unaligned))
@@ -1779,7 +1677,6 @@ fn wave3c_scheduler_shares_pinned_l1_prefix_pages_aligned_and_unaligned() {
     assert_ne!(d_pages[4], c_pages[4]);
     assert_eq!(s.shared_prefix_pages_saved(), 8);
 
-    // A prefix longer than the prompt or a different snapshot length is never shared.
     let e = s
         .admit_with_shared_prefix(5, SlotPriority::Interactive, 40, 8, Some(aligned))
         .expect("admit e");
@@ -1789,7 +1686,6 @@ fn wave3c_scheduler_shares_pinned_l1_prefix_pages_aligned_and_unaligned() {
         .expect("admit f");
     assert_eq!(f.shared_rows, 0);
 
-    // Releasing every slot keeps only the pinned pages; eviction returns them all.
     for slot in [a.slot, b.slot, c.slot, d.slot, e.slot, f.slot] {
         s.release(slot).expect("release");
     }
@@ -1808,7 +1704,6 @@ fn wave3c_driver_shares_l1_prefix_pages_and_interleaves_short_prompts() {
         be.l1_hints.insert(id, hint);
     }
     let mut sched = wave2c_scheduler(8, 4096);
-    // Two jobs start; four short ones arrive while they decode.
     let jobs = vec![wave2c_job(1, 40, 6, None, None, &log), wave2c_job(2, 40, 6, None, None, &log)];
     let mut arrivals: Vec<_> = (3..=6u64).rev().map(|id| wave2c_job(id, 40, 4, None, None, &log)).collect();
     run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || arrivals.pop());
@@ -1817,12 +1712,10 @@ fn wave3c_driver_shares_l1_prefix_pages_and_interleaves_short_prompts() {
     for id in 1..=6u64 {
         assert!(wave2c_done(&log, id).completion_tokens > 0, "job {id} finished");
     }
-    // Job 1 pinned the prefix; every later job aliased its 2 pages.
     assert_eq!(be.prefills.len(), 6);
     assert_eq!(be.prefill_shared[0], (1, 0));
     assert!(be.prefill_shared[1..].iter().all(|&(_, rows)| rows == 32), "{:?}", be.prefill_shared);
     assert!(sched.interleaved_prefill_admissions() >= 1, "arrivals were admitted mid-decode");
-    // Only the pin outlives the requests, and eviction frees it.
     assert_eq!(sched.telemetry().kv_pages_used, 2);
     assert!(sched.evict_lru_shared_prefix());
     assert!(!sched.evict_lru_shared_prefix());
@@ -1834,7 +1727,6 @@ fn wave3c_shared_prefix_rows_are_never_copied_and_the_key_tracks_the_snapshot() 
     let pt = [7u32, 3, 9, 4];
     let all = kv_page_copy_plan(&pt, 60);
     assert_eq!(kv_page_copy_plan_after_shared(&pt, 60, 0), all);
-    // Two whole shared pages: only the private pages 9 and 4 are written.
     let tail = kv_page_copy_plan_after_shared(&pt, 60, 32);
     assert_eq!(
         tail,
@@ -1892,23 +1784,19 @@ fn agent4a3_spec_graph_cache_warms_then_captures_then_replays_and_stays_bounded(
     cache.insert(key, 7);
     assert_eq!(on(&mut cache, key), SpecGraphAction::Replay);
     assert_eq!(cache.get(key), Some(&7));
-    // Profiling and disabled rounds bypass a captured graph.
     assert_eq!(cache.action(key, true, true, true), SpecGraphAction::Eager);
     assert_eq!(cache.action(key, false, true, false), SpecGraphAction::Eager);
     assert_eq!(cache.action(key, true, false, false), SpecGraphAction::Eager);
-    // A failed capture keeps that key eager for good.
     let bad = concurrent_spec_graph_key(16, 12, true, false, 1);
     assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
     assert_eq!(on(&mut cache, bad), SpecGraphAction::Capture);
     cache.mark_failed(bad);
     assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
     assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
-    // Bounded: the least recently replayed key is evicted past the cap.
     for c in 2..2 + CONCURRENT_SPEC_GRAPH_CACHE_MAX {
         let k2 = concurrent_spec_graph_key(c, 12, false, false, 1);
         cache.insert(k2, c as u32);
         assert!(cache.len() <= CONCURRENT_SPEC_GRAPH_CACHE_MAX);
-        // Keep `key` hot.
         assert_eq!(on(&mut cache, key), SpecGraphAction::Replay);
     }
     assert_eq!(cache.len(), CONCURRENT_SPEC_GRAPH_CACHE_MAX);
@@ -1936,20 +1824,16 @@ fn agent4a3_verify_plan_overlaps_engram_upload_with_layer0() {
             S::RecordAfterRollback,
         ]
     );
-    // No second stream: the upload stays on the main stream, still after Layer 0 (which never
-    // reads the Engram rows) and before the PLE that does.
     let sync = concurrent_spec_verify_plan(true, false);
     assert!(pos(&sync, S::VerifyLayer0) < pos(&sync, S::EngramUploadMain));
     assert!(pos(&sync, S::EngramUploadMain) < pos(&sync, S::VerifyRest));
     assert_eq!(pos(&sync, S::WaitEngram), None);
     assert_eq!(pos(&sync, S::EngramUploadSide), None);
-    // No PLE: no Engram work at all.
     for side in [true, false] {
         let plan = concurrent_spec_verify_plan(false, side);
         assert!(!plan.iter().any(|s| matches!(s, S::EngramUploadMain | S::EngramUploadSide | S::WaitEngram)));
         assert_eq!(plan.len(), 8);
     }
-    // Every graphed stage sits between the GPU timing events that bracket it.
     for plan in [overlap, sync] {
         assert!(pos(&plan, S::RecordBeforeVerify) < pos(&plan, S::VerifyLayer0));
         assert!(pos(&plan, S::VerifyRest) < pos(&plan, S::RecordAfterForward));
@@ -1969,7 +1853,6 @@ fn agent4a3_verify_plan_overlaps_engram_upload_with_layer0() {
 fn agent4a3_engram_rows_buffer_is_disjoint_from_layer0_inputs() {
     let src = super::GPU_ENGINE_PROD_SRC;
     let body = |name: &str| -> &str {
-        // The definition: the first match preceded only by indentation / visibility modifier.
         let (start, line) = src
             .match_indices(name)
             .map(|(i, _)| (i, src[..i].rfind('\n').map_or(0, |n| n + 1)))
@@ -1983,11 +1866,9 @@ fn agent4a3_engram_rows_buffer_is_disjoint_from_layer0_inputs() {
         let rest = &src[start..];
         &rest[..rest.find(end.as_str()).expect("fn end")]
     };
-    // The only reader of the F32 Engram rows is the PLE projection.
     let reader = ["s.ple_engram", "_in.device_ptr()"].concat();
     assert_eq!(src.matches(reader.as_str()).count(), 1);
     assert!(body("fn launch_ple_projections(").contains(reader.as_str()));
-    // Layer dispatch and the verify's embed + Layer-0 stage never touch Engram or PLE.
     let engram = ["ple_", "engram"].concat();
     let ple = ["launch_ple", "_projections"].concat();
     for f in ["fn dispatch_layer(", "fn launch_spec_verify_layer0("] {
@@ -1996,7 +1877,6 @@ fn agent4a3_engram_rows_buffer_is_disjoint_from_layer0_inputs() {
         assert!(!b.contains(ple.as_str()), "{f} runs the PLE");
     }
     assert!(body("fn launch_spec_verify_rest(").contains(ple.as_str()));
-    // The upload writes only the Engram buffers.
     let up = body("fn upload_engram_rows_on_stream(");
     assert!(up.contains("ple_engram_fp8") && up.contains("ple_engram_in"));
     assert!(!up.contains("hc_streams") && !up.contains("qkv_buf") && !up.contains("d_tokens"));
@@ -2014,7 +1894,6 @@ fn l1_prefix_sharing_only_checks_the_prefix_for_images() {
 
 #[test]
 fn w6e_mrope_next_pos_of_a_checkpoint_prefix_ignores_the_rows_behind_it() {
-    // Text rows 0..3, a 2x2 image at t = 3 (h / w up to 4), text resumes at 5.
     let t = [0, 1, 2, 3, 3, 3, 3, 5, 6];
     let h = [0, 1, 2, 3, 3, 4, 4, 5, 6];
     let w = [0, 1, 2, 3, 4, 3, 4, 5, 6];
@@ -2028,9 +1907,6 @@ fn w6e_safe_session_checkpoint_depth_ends_at_the_last_turn_boundary() {
     use crate::qwen4_tokenizer::IM_END_ID;
     let user1: Vec<i32> = (5_000..5_100).collect();
     let user2: Vec<i32> = (6_000..6_020).collect();
-    // `enable_thinking: false` multi-turn: turn 1 seals before its generation cue, and turn
-    // 2 (which renders turn 1's reply without the cue's think block) shares every token of
-    // that checkpoint.
     let t1 = w6e_chat(true, &[("user", &user1)]);
     let d1 = safe_session_checkpoint_depth(&t1).expect("turn boundary");
     assert_eq!(t1[d1 - 1], IM_END_ID);
@@ -2041,21 +1917,14 @@ fn w6e_safe_session_checkpoint_depth_ends_at_the_last_turn_boundary() {
     assert!(full_len_shared < t1.len(), "a full-prompt checkpoint would miss");
     let d2 = safe_session_checkpoint_depth(&t2).unwrap();
     assert!(d2 > d1 && t2[d2 - 1] == IM_END_ID);
-    // Thinking on: same boundary rule, the cue is one token shorter.
     let t1_on = w6e_chat(false, &[("user", &user1)]);
     let d1_on = safe_session_checkpoint_depth(&t1_on).unwrap();
     assert_eq!(t1_on.len() - d1_on, 5);
     let t2_on = w6e_chat(false, &[("user", &user1), ("assistant", &[7_000]), ("user", &user2)]);
     assert_eq!(&t2_on[..d1_on], &t1_on[..d1_on]);
-    // `reasoning_effort` flips change only what follows the boundary when the system turn
-    // is the same (`enable_thinking: false` and `reasoning_effort: "none"` both render
-    // effort off), so the cue difference never breaks the hit.
     assert_eq!(&t1[..d1], &w6e_chat(true, &[("user", &user1)])[..d1]);
-    // A `low` <-> `none` flip rewrites the system turn ("Reasoning effort is set to ..."),
-    // so the two prompts diverge before any turn boundary: no checkpoint depth can hit.
     let diverge = t1.iter().zip(&t1_on).take_while(|(a, b)| a == b).count();
     assert!(diverge < d1.min(d1_on));
-    // `None`: no `<|im_end|>`, a boundary at the very end, or a checkpoint too short.
     assert_eq!(safe_session_checkpoint_depth(&[1, 2, 3]), None);
     assert_eq!(safe_session_checkpoint_depth(&t1[..d1]), None);
     let short = [1, IM_END_ID, 198, 5];
@@ -2068,7 +1937,6 @@ fn e3_released_slots_are_scrubbed_before_their_pages_return_with_the_zdr_flag() 
     let log = Wave2cLogRef::default();
     let mut be = e3_backend();
     let mut sched = wave2c_scheduler(4, 4096);
-    // `wave2c_job` with a priority builds a ZDR contract.
     let jobs = vec![
         wave2c_job(1, 20, 5, Some(crate::tool_routing::RequestPriority::Interactive), None, &log),
         wave2c_job(2, 40, 5, None, None, &log),
@@ -2080,7 +1948,6 @@ fn e3_released_slots_are_scrubbed_before_their_pages_return_with_the_zdr_flag() 
     for (_, pages, _) in &be.scrubs {
         assert!(!pages.is_empty(), "every private page is scrubbed");
     }
-    // 20 + 5 rows -> 2 pages, 40 + 5 -> 3 pages (tok0 + 4 decoded each).
     let mut counts: Vec<usize> = be.scrubs.iter().map(|s| s.1.len()).collect();
     counts.sort_unstable();
     assert_eq!(counts, vec![2, 3]);
@@ -2095,7 +1962,6 @@ fn t3a_yielded_zdr_job_scrubs_the_global_copy_on_handoff_and_on_failure() {
         let mut be = e3_backend();
         be.fail_handoff = fail_handoff;
         let mut sched = wave2c_scheduler(4, 4096);
-        // The arrival is not ZDR, so every global scrub belongs to the yielding ZDR job.
         let mut arrival = Some(wave2c_job(2, 30, 6, None, None, &log));
         let mut polls = 0;
         run_concurrent_batch_with(&mut be, Some(&mut sched), vec![wave2c_job(1, 20, 12, Some(Interactive), None, &log)], || {
@@ -2128,7 +1994,6 @@ fn t3a_zdr_completion_scrubs_each_slot_and_each_global_copy() {
 #[test]
 fn t3a_promoted_zdr_straggler_scrubs_slot_and_global_on_every_exit() {
     use crate::tool_routing::RequestPriority::Interactive;
-    // Completion on the promoted path.
     let log = Wave2cLogRef::default();
     let mut be = T3aScrubBackend::new();
     be.promo = Some(T3aPromo::Finish);
@@ -2145,7 +2010,6 @@ fn t3a_promoted_zdr_straggler_scrubs_slot_and_global_on_every_exit() {
     be.assert_no_protected_global();
     assert_eq!(sched.telemetry().kv_pages_used, 0);
 
-    // Preemption back to the slot, then a second promotion to completion.
     let log = Wave2cLogRef::default();
     let mut be = T3aScrubBackend::new();
     be.promo = Some(T3aPromo::PreemptAfter(3));
@@ -2172,7 +2036,6 @@ fn t3a_promoted_zdr_straggler_scrubs_slot_and_global_on_every_exit() {
     assert_eq!(be.slot_scrubs.len(), 3);
     be.assert_no_protected_global();
 
-    // A failed copy onto the global buffers.
     let log = Wave2cLogRef::default();
     let mut be = T3aScrubBackend::new();
     be.promo = Some(T3aPromo::FailCopy);
@@ -2198,7 +2061,6 @@ fn t3a_scrub_all_setting_scrubs_global_copies_of_ordinary_requests() {
         be.scrub_all = scrub_all;
         be.promo = Some(T3aPromo::Finish);
         let mut sched = wave2c_scheduler(16, 4096);
-        // Not ZDR: only the administrator's setting asks for scrubs.
         let jobs = vec![wave2c_job(1, 16, 3, None, None, &log), wave2c_job(2, 16, 20, None, None, &log)];
         run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
         assert_eq!(be.promotions, 1);
@@ -2262,7 +2124,6 @@ fn e3_final_turn_and_no_cache_write_requests_save_no_l2_checkpoint() {
     };
     assert!(should_save_session_checkpoint_with_privacy(Some(&ok), Some(&privacy(true, false))));
     assert!(should_save_session_checkpoint_with_privacy(Some(&ok), None));
-    // `doc-summary`, `tool-faq`, `tool-eval` final turns: 0 checkpoints.
     assert!(!should_save_session_checkpoint_with_privacy(Some(&ok), Some(&privacy(true, true))));
     assert!(!should_save_session_checkpoint_with_privacy(Some(&ok), Some(&privacy(false, false))));
     let zdr = wave2a_contract(Some("t"), Some("r"), true, 300);
@@ -2287,7 +2148,6 @@ fn track_g_blind_l2_seal_open_round_trip_and_fail_closed() {
     assert_eq!((stats.active_runs, stats.seals, stats.hits), (1, 1, 0));
     assert!(stats.bytes >= payload.len(), "only ciphertext + tags are counted");
 
-    // The next turn extends the prompt; the checkpoint covers its first 24 tokens.
     let mut next_turn = tokens.clone();
     next_turn.extend([900, 901, 902]);
     let opened = blind
@@ -2296,14 +2156,12 @@ fn track_g_blind_l2_seal_open_round_trip_and_fail_closed() {
     assert_eq!(opened, state);
     assert_eq!(blind.stats().hits, 1);
 
-    // Wrong key, another tenant, and an edited prefix all fail closed with no bytes.
     assert_eq!(
         blind
             .open_checkpoint(&key_b, &contract, Some(2), track_g_prefix(&next_turn, &[]), TRACK_G_T0 + 1)
             .unwrap_err(),
         BlindCacheError::WrongKey
     );
-    // Another tenant's run of the same name is a separate run, which it does not have.
     let other_tenant = wave2a_contract(Some("tenant-b"), Some("run-1"), false, 300);
     assert_eq!(
         blind
@@ -2321,7 +2179,6 @@ fn track_g_blind_l2_seal_open_round_trip_and_fail_closed() {
     );
     assert_eq!(blind.stats().hits, 1);
 
-    // Another tenant cannot delete the run; its owner shreds it at once.
     assert!(!blind.delete_run("tenant-b", "run-1"));
     assert!(blind.delete_run("tenant-a", "run-1"));
     let stats = blind.stats();
@@ -2332,7 +2189,6 @@ fn track_g_blind_l2_seal_open_round_trip_and_fail_closed() {
             .unwrap_err(),
         BlindCacheError::RunClosed
     );
-    // A late save cannot resurrect a deleted run.
     assert_eq!(
         blind
             .seal_checkpoint(&key_a, &contract, Some(3), track_g_prefix(&tokens, &[]), &payload, TRACK_G_T0 + 2)
@@ -2340,7 +2196,6 @@ fn track_g_blind_l2_seal_open_round_trip_and_fail_closed() {
         BlindCacheError::RunClosed
     );
 
-    // ZDR and zero TTL seal nothing.
     let zdr = wave2a_contract(Some("tenant-a"), Some("run-2"), true, 300);
     let no_ttl = wave2a_contract(Some("tenant-a"), Some("run-3"), false, 0);
     for c in [&zdr, &no_ttl] {
@@ -2368,7 +2223,6 @@ fn track_g_blind_l2_checkpoint_is_bound_to_image_hashes() {
             .open_checkpoint(&key, &contract, None, track_g_prefix(&tokens, &image), TRACK_G_T0)
             .is_ok()
     );
-    // Same tokens, different photo behind the same `<|image_pad|>` span: a miss.
     let other = [(4usize, [0xefu8; 32])];
     assert_eq!(
         blind
@@ -2413,7 +2267,6 @@ fn track_g_delete_run_caches_shreds_blind_run_and_evicts_plaintext_checkpoints()
     assert_eq!(sessions.lock().unwrap().checkpoint_count(), 1);
     assert_eq!(blind.stats().active_runs, 1);
 
-    // A busy plaintext store never delays the blind shred; its eviction runs once free.
     let held = sessions.lock().unwrap();
     let deletion = delete_run_caches(
         &fence,
@@ -2446,7 +2299,6 @@ fn track_g_final_turn_reads_blind_checkpoint_seals_nothing_and_closes_run() {
         .seal_checkpoint(&key, &turn1, Some(1), track_g_prefix(&tokens, &[]), &payload, TRACK_G_T0)
         .expect("seal");
 
-    // What the server admits on `x-perence-final-turn: true`: no cache write, TTL 0.
     let final_ext = GenerateRequestExt {
         contract: Some(wave2a_contract(Some("t"), Some("r"), false, 0)),
         blind_cache_key: Some(key.clone()),
@@ -2475,7 +2327,6 @@ fn track_g_final_turn_reads_blind_checkpoint_seals_nothing_and_closes_run() {
         qwen4_cache::BlindCacheError::RunClosed
     );
 
-    // Non-final turns keep saving and keep the run open.
     let mid_ext = GenerateRequestExt {
         contract: Some(turn1.clone()),
         blind_cache_key: Some(key.clone()),
@@ -2534,7 +2385,6 @@ fn t3a_blind_save_returns_a_fully_zeroized_capture_buffer_to_the_pool() {
     let key = track_g_key(0x66);
     let tokens: Vec<i32> = (0..40).collect();
 
-    // A larger pooled buffer first, then a smaller one: both come back zero in full.
     for (turn, extra) in [(1u64, 4096usize), (2, 64)] {
         let job = t3a_blind_job(&tokens[..40 - turn as usize * 8], extra, true);
         let total = job.raw.buf.as_ref().len();
@@ -2554,7 +2404,6 @@ fn t3a_failed_blind_save_still_zeroizes_the_capture_buffer() {
     let caches = Mutex::new(wave2a_caches(None));
     let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
     let key = track_g_key(0x66);
-    // No tenant: sealing fails after the state was built from the plaintext capture.
     let mut job = t3a_blind_job(&(0..24).collect::<Vec<i32>>(), 512, true);
     job.contract = wave2a_contract(None, Some("run-1"), false, 600);
     let buf = run_session_save_and_recycle(&caches, Some((&blind, &key, Some(1))), job);
@@ -2567,7 +2416,7 @@ fn t3a_panicking_blind_save_zeroizes_the_capture_buffer_before_freeing_it() {
     let zero_at_free = Arc::new(Mutex::new(None));
     let raw = wave4b_raw_state(&(0..16).collect::<Vec<i32>>());
     let mut spans = raw.spans.clone();
-    spans.ssm = spans.total..spans.total + 1; // out of range: building the state panics
+    spans.ssm = spans.total..spans.total + 1;
     let probe = T3aDropProbe {
         bytes: raw.buf.clone(),
         zero_at_free: Arc::clone(&zero_at_free),
@@ -2608,7 +2457,6 @@ fn t3a_blind_restore_staging_is_zeroized_in_full_after_every_upload() {
     let large: Vec<u8> = (0..200u8).map(|b| b | 1).collect();
     let small = vec![0x5au8; 48];
 
-    // A larger restore followed by a smaller one: the tail of the first never survives.
     for payload in [&large, &small] {
         let mut seen = Vec::new();
         upload_via_staging(&mut staging, payload, true, |bytes| {
@@ -2620,14 +2468,12 @@ fn t3a_blind_restore_staging_is_zeroized_in_full_after_every_upload() {
         assert!(staging.iter().all(|b| *b == 0), "plaintext survived in the staging buffer");
     }
 
-    // A failed upload wipes too.
     let err = upload_via_staging(&mut staging, &large, true, |_| -> anyhow::Result<()> {
         anyhow::bail!("injected H2D failure")
     });
     assert!(err.is_err());
     assert!(staging.iter().all(|b| *b == 0), "an error exit left plaintext in staging");
 
-    // A panicking upload wipes during unwinding.
     let mut staging = vec![T3A_SENTINEL; 64];
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = upload_via_staging(&mut staging, &small, true, |_| -> anyhow::Result<()> {
@@ -2637,7 +2483,6 @@ fn t3a_blind_restore_staging_is_zeroized_in_full_after_every_upload() {
     assert!(unwound.is_err());
     assert!(staging.iter().all(|b| *b == 0), "a panic left plaintext in staging");
 
-    // Plaintext checkpoints keep ordinary reuse: nothing is wiped.
     let mut staging = vec![T3A_SENTINEL; 64];
     upload_via_staging(&mut staging, &small, false, |_| Ok(())).expect("upload");
     assert_eq!(&staging[..48], small.as_slice());
@@ -2728,7 +2573,6 @@ fn a3_final_turn_finalizer_closes_on_every_exit_and_shuts_a_ttl_zero_pattern_rin
         assert_eq!(store.session_count(), 1);
     }
 
-    // What admission hands the engine for `x-perence-final-turn: true`: TTL 0, no writes.
     let final_contract = wave2a_contract(Some("t"), Some("r"), false, 0);
     assert!(
         FinalTurnFinalizer::arm(&blind, &patterns, Some(&final_contract), Some(&key), false)
@@ -2742,7 +2586,6 @@ fn a3_final_turn_finalizer_closes_on_every_exit_and_shuts_a_ttl_zero_pattern_rin
         1,
         "nothing closes before the request exits"
     );
-    // Dropping the guard stands in for completion, a client disconnect or a worker error.
     drop(guard);
     assert_eq!(blind.stats().active_runs, 0);
     assert_eq!(patterns.lock().unwrap().session_count(), 0);
@@ -2804,7 +2647,6 @@ fn w7e_lru_eviction_unpins_only_the_least_recently_used_prefix() {
         assert!(s.pin_l1_prefix(adm.slot, h).expect("pin"));
         s.release(adm.slot).expect("release");
     }
-    // A hit on `a` leaves `b` least recently used.
     let hit = s.admit_with_shared_prefix(3, Interactive, 64, 4, Some(a)).expect("hit a");
     assert_eq!(hit.shared_rows, 32);
     s.release(hit.slot).expect("release");
@@ -2830,7 +2672,6 @@ fn w7e_decode_growth_evicts_an_lru_prefix_before_truncating() {
     let p = s.admit_with_shared_prefix(1, Interactive, 32, 1, Some(h)).expect("admit");
     assert!(s.pin_l1_prefix(p.slot, h).expect("pin"));
     s.release(p.slot).expect("release");
-    // The 2-page pin plus a 64-row slot fill all 6 pages.
     let a = s.admit(2, Interactive, 64, 64).expect("admit a");
     s.complete_prefill(a, 64).expect("prefill");
     assert!(!s.record_decoded(a, 1).expect("row 65 evicts the pin"));
@@ -2856,9 +2697,7 @@ fn w7e_auto_system_prefix_is_the_page_aligned_leading_system_block() {
         p.extend((n..total).map(|i| 50_000 + i as i32));
         p
     };
-    // `<|im_start|>system` + 600 tokens + `<|im_end|>` = 603 tokens, page-aligned down to 592.
     assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 600, 1200), &role), Some(592));
-    // A 257-token block (first `<|im_end|>` at index 256) still qualifies.
     assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 254, 600), &role), Some(256));
     assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 100, 1200), &role), None, "system block < 256");
     assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 300, 511), &role), None, "prompt < 512");
@@ -2870,7 +2709,6 @@ fn w7e_auto_system_prefix_is_the_page_aligned_leading_system_block() {
     image[40] = IMAGE_PAD_ID;
     assert_eq!(auto_system_prefix_tokens(&image, &role), None, "text-only prefixes");
     assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 600, 1200), &[]), None, "no role tokens");
-    // The key is a function of the exact prefix tokens.
     let p = prompt(SYS, 600, 1200);
     let q = prompt(SYS, 600, 900);
     assert_eq!(auto_system_prefix_key(None, &p[..592]), auto_system_prefix_key(None, &q[..592]));
@@ -2878,7 +2716,6 @@ fn w7e_auto_system_prefix_is_the_page_aligned_leading_system_block() {
     let mut r = p.clone();
     r[100] += 1;
     assert_ne!(auto_system_prefix_key(None, &p[..592]), auto_system_prefix_key(None, &r[..592]));
-    // Two consecutive leading system turns (Qwen4 reasoning-effort header + real system block).
     let mut two_sys = vec![IM_START_ID, SYS, 11, 12, 13, IM_END_ID, 198, IM_START_ID, SYS];
     two_sys.extend((0..500).map(|i| 2000 + i));
     two_sys.push(IM_END_ID);
@@ -2887,7 +2724,6 @@ fn w7e_auto_system_prefix_is_the_page_aligned_leading_system_block() {
     two_sys.push(USER);
     two_sys.extend((0..100).map(|i| 3000 + i));
     two_sys.push(IM_END_ID);
-    // Combined system turns end at index 7 + 2 + 500 + 1 = 510 -> rounded down to 496.
     assert_eq!(auto_system_prefix_tokens(&two_sys, &role), Some(496));
 }
 
@@ -2923,7 +2759,6 @@ fn w7e_driver_auto_pins_the_system_prefix_on_request_one_and_shares_it() {
     for id in 1..=4 {
         assert_eq!(wave2c_done(&log, id).completion_tokens, 4, "job {id}");
     }
-    // Job 1 pinned its 592-row system prefix; jobs 2 and 3 aliased it; ZDR job 4 never did.
     let shared: HashMap<u64, usize> = be.prefill_shared.iter().copied().collect();
     assert_eq!(shared, HashMap::from([(1, 0), (2, 592), (3, 592), (4, 0)]));
     assert_eq!(sched.auto_prefix_pins(), 1);
@@ -2934,34 +2769,26 @@ fn w7e_driver_auto_pins_the_system_prefix_on_request_one_and_shares_it() {
 #[test]
 fn spark_rank1_uma_effective_free_vram_recovers_reclaimable_page_cache() {
     let gib = 1024 * 1024 * 1024usize;
-    // Discrete GPU ignores host MemAvailable and trusts cuMemGetInfo.
     assert_eq!(
         uma_effective_free_vram_bytes(false, 2 * gib, Some(90 * gib), None),
         2 * gib
     );
-    // Unified-memory Spark recovers MemAvailable minus 8 GiB OS reserve when page cache
-    // depresses cuMemGetInfo below 3 GiB (the live GB10 49,152 -> 2,225 collapse).
     assert_eq!(
         uma_effective_free_vram_bytes(true, 2 * gib, Some(80 * gib), None),
         72 * gib
     );
-    // Respects finite cgroup v2 memory limit when tighter than host MemAvailable.
     assert_eq!(
         uma_effective_free_vram_bytes(true, 2 * gib, Some(80 * gib), Some(40 * gib)),
         32 * gib
     );
-    // Never drops below cuda_free when OS reserve exceeds MemAvailable (no cgroup cap).
     assert_eq!(
         uma_effective_free_vram_bytes(true, 5 * gib, Some(6 * gib), None),
         5 * gib
     );
-    // Astra P1 #2: finite cgroup v2 cap MUST hard-clamp even when cuda_free is larger!
     assert_eq!(
         uma_effective_free_vram_bytes(true, 40 * gib, Some(80 * gib), Some(12 * gib)),
         4 * gib
     );
-    // And Engram retention must respect finite cgroup headroom so a 12 GiB container never
-    // retains the 20.48 GB Engram table in RAM.
     let gib_u64 = 1024 * 1024 * 1024u64;
     assert_eq!(
         effective_host_ram_for_engram(Some(128 * gib_u64), Some(12 * gib_u64)),
@@ -3013,7 +2840,6 @@ fn v10_1_delete_run_and_evict_expired_wipe_session_patterns() {
     );
     assert!(pat_arc.lock().unwrap().propose(k1, &[1, 2, 3], 2, now).tokens.is_empty());
 
-    // Expired session pattern ring is wiped by EngineSessionCaches::evict_expired().
     {
         let mut s = pat_arc.lock().unwrap();
         let k2 = s.derive_key(Some("acme"), "run-exp");
@@ -3079,7 +2905,6 @@ fn v10_slot_draft_state_extends_with_suffix_v10_and_session_patterns_and_wipes_z
     assert_eq!(added, 4);
     assert_eq!(drafts, vec![50, 60, 70, 80]);
 
-    // Wipe clears both committed text and suffix_v10 cleanly.
     st.wipe();
     assert!(st.suffix_v10().is_empty());
 }
@@ -3096,7 +2921,6 @@ fn v8_generic_non_zdr_prefix_cache_enabled_and_zdr_strictly_blocked() {
         resolve_static_prefix_policy(&generic_ok),
         Some((None, 1800, true))
     );
-    // Generic request without contract MUST stay Interactive (never demoted to Background).
     let generic_job = ConcurrentJob {
         job_id: 1,
         input: GenerateInput {
@@ -3123,12 +2947,10 @@ fn v8_generic_non_zdr_prefix_cache_enabled_and_zdr_strictly_blocked() {
         qwen4_cache::paged_slot_pool::SlotPriority::Interactive
     );
 
-    // ZDR / no-cache generic request strictly blocked.
     let generic_zdr = GenerateRequestExt::default();
     assert!(!auto_prefix_pin_allowed(&generic_zdr));
     assert_eq!(resolve_static_prefix_policy(&generic_zdr), None);
 
-    // Final turn allows cache read, never writes/pins.
     let generic_final = GenerateRequestExt {
         generic_prefix_cache_ttl_secs: Some(1800),
         generic_prefix_cache_write: true,
@@ -3141,7 +2963,6 @@ fn v8_generic_non_zdr_prefix_cache_enabled_and_zdr_strictly_blocked() {
         Some((None, 1800, false))
     );
 
-    // UMA >= 64 GiB scales static prefix cache to 16 entries and VRAM vision cache to 256 / 512 MiB.
     let gib = 1024 * 1024 * 1024u64;
     assert_eq!(static_prefix_cache_capacity_for_hw(true, Some(128 * gib)), 16);
     assert_eq!(static_prefix_cache_capacity_for_hw(true, Some(32 * gib)), 4);
@@ -3158,17 +2979,14 @@ fn lever4_static_system_prefix_state_cache_matches_exact_non_secret_prefix() {
     cache.insert(Some("tenant-a"), &sys_prefix, 42, now, 60);
     let mut req_tokens = sys_prefix.clone();
     req_tokens.extend_from_slice(&[999, 1000, 1001]);
-    // Exact same-tenant prefix match within TTL skips prefill.
     assert_eq!(
         cache.lookup_prefix(Some("tenant-a"), &req_tokens, sys_prefix.len(), now),
         Some(&42)
     );
-    // Cross-tenant isolation: tenant-b MUST miss!
     assert_eq!(
         cache.lookup_prefix(Some("tenant-b"), &req_tokens, sys_prefix.len(), now),
         None
     );
-    // Zero-TTL is never cached, and expired entries are evicted.
     assert_eq!(
         cache.lookup_prefix(
             Some("tenant-a"),
@@ -3179,7 +2997,6 @@ fn lever4_static_system_prefix_state_cache_matches_exact_non_secret_prefix() {
         None
     );
     assert!(cache.is_empty());
-    // Mutating one token inside the prefix forces a miss (zero stale reuse).
     cache.insert(Some("tenant-a"), &sys_prefix, 42, now, 60);
     let mut bad = req_tokens.clone();
     bad[50] ^= 1;
@@ -3210,7 +3027,6 @@ fn a3_lookup_finds_the_still_valid_shorter_system_prefix() {
 
 #[test]
 fn a3_vision_policy_resolves_scope_and_write_permission_for_every_tier() {
-    // A named generic tenant keeps its own scope and run, with its own lifetime.
     let generic = GenerateRequestExt {
         generic_prefix_cache_ttl_secs: Some(40),
         generic_prefix_cache_write: true,
@@ -3228,10 +3044,8 @@ fn a3_vision_policy_resolves_scope_and_write_permission_for_every_tier() {
             run_generation: qwen4_cache::RunGeneration::default(),
         }
     );
-    // Read-only generic request: same scope, nothing written.
     let read_only = GenerateRequestExt { generic_prefix_cache_write: false, ..generic.clone() };
     assert_eq!(VisionCachePolicy::for_request(&read_only).write_ttl_secs, None);
-    // Write-disabled request admitted with a synthesised zero-TTL contract.
     let synth = a3_ext(Some(wave2a_contract(Some("acme"), Some("run-1"), false, 0)));
     let p = VisionCachePolicy::for_request(&synth);
     assert_eq!((p.tenant.as_deref(), p.write_ttl_secs), (Some("acme"), None));
@@ -3245,7 +3059,6 @@ fn a3_vision_policy_resolves_scope_and_write_permission_for_every_tier() {
         ..ok
     };
     assert_eq!(VisionCachePolicy::for_request(&blind).write_ttl_secs, None, "blind run");
-    // No policy at all writes nothing to the shared scope.
     assert_eq!(VisionCachePolicy::for_request(&GenerateRequestExt::default()).write_ttl_secs, None);
 }
 
@@ -3267,7 +3080,6 @@ fn p1_put_vision_fences_deleted_runs_under_lock() {
     let fence = caches.run_fence();
     let now = std::time::Instant::now();
     let admitted = a3_live_ticket(&fence, "acme", "run-del");
-    // DELETE arrives after admission, before prewarm/post-turn `put_vision` runs.
     fence.delete("acme", "run-del", now);
     let policy = VisionCachePolicy {
         tenant: Some("acme".into()),
@@ -3293,12 +3105,10 @@ fn p1_put_vision_fences_deleted_runs_under_lock() {
 fn f9_stage2_capture_failure_preserves_cached_stages_0_1_3_and_counts_completion() {
     let mut cache = SpecGraphCache::<[Option<u32>; CONCURRENT_SPEC_GRAPH_STAGES]>::default();
     let key = concurrent_spec_graph_key(16, 4, true, true, 1);
-    // Warmup -> masked capture caches stages 0, 1, 3 with stage 2 missing.
     assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Eager);
     assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Capture);
     cache.insert(key, [Some(0), Some(1), None, Some(3)]);
 
-    // First unmasked round attempts stage 2 capture, which fails -> mark_stage2_failed only!
     assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Replay);
     let cached = *cache.get(key).expect("partial entry cached");
     assert_eq!(
@@ -3315,7 +3125,6 @@ fn f9_stage2_capture_failure_preserves_cached_stages_0_1_3_and_counts_completion
     cache.mark_stage2_failed(key);
     assert!(cache.is_stage2_failed(key));
 
-    // Subsequent unmasked rounds keep replaying stages 0, 1, 3 and run stage 2 Eager (no retry).
     assert_eq!(
         cache.action(key, true, true, false),
         SpecGraphAction::Replay,
@@ -3334,7 +3143,6 @@ fn f9_stage2_capture_failure_preserves_cached_stages_0_1_3_and_counts_completion
         )),
         [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Eager, SpecStageExec::Replay]
     );
-    // Subsequent masked rounds also keep replaying stages 0, 1, 3 with MaskedEager stage 2.
     assert_eq!(
         [0, 1, 2, 3].map(|g| plan_spec_stage_exec(
             SpecGraphAction::Replay,
@@ -3368,7 +3176,6 @@ fn f9_stage2_capture_failure_preserves_cached_stages_0_1_3_and_counts_completion
 
 #[test]
 fn f14_partial_ring_reanchors_after_cooldown_skip_ingest_or_prefix_miss() {
-    // Case 1: slot's ring fell behind `pos` after cooldown skip-ingest (e.g. end=500, pos=548).
     let mut stale = Dflash2Coverage { from: 0, end: 500 };
     assert!(
         should_ingest_concurrent_ring_row(0, 32, Some(stale), 548, true),
@@ -3378,14 +3185,11 @@ fn f14_partial_ring_reanchors_after_cooldown_skip_ingest_or_prefix_miss() {
         !should_ingest_concurrent_ring_row(0, 32, Some(stale), 548, false),
         "legacy full-window mode must not ingest a gapped ring"
     );
-    // After ingesting pos=548, coverage advances to [548, 549), which is immediately valid
-    // for partial-ring speculation on the next tick (cur_pos = 549, kv_len = 550).
     stale.advance(548, 1);
     assert_eq!(stale, Dflash2Coverage { from: 548, end: 549 });
     assert!(stale.is_partial_valid(549));
     assert_eq!(stale.ctx_from(DFLASH2_SLIDING_WINDOW, 549), 548);
 
-    // Case 2: prefix-restored slot with an empty ring (from=0, end=0) at pos=5120.
     let mut empty = Dflash2Coverage::default();
     assert!(
         should_ingest_concurrent_ring_row(3, 32, Some(empty), 5120, true),
@@ -3395,12 +3199,9 @@ fn f14_partial_ring_reanchors_after_cooldown_skip_ingest_or_prefix_miss() {
     assert!(empty.is_partial_valid(5121));
     assert_eq!(empty.ctx_from(DFLASH2_SLIDING_WINDOW, 5121), 5120);
 
-    // Case 3: out-of-range slot or missing coverage entry is never ingested.
     assert!(!should_ingest_concurrent_ring_row(32, 32, Some(empty), 5121, true));
     assert!(!should_ingest_concurrent_ring_row(0, 32, None, 5121, true));
 
-    // Verify `ingest_concurrent_ring_rows` actually uses `should_ingest_concurrent_ring_row`
-    // with `dflash2_attn_partial_v31.is_some()` instead of permanently skipping `end != pos`.
     let src = super::GPU_ENGINE_PROD_SRC;
     let start = src.find("fn ingest_concurrent_ring_rows(").expect("ingest fn");
     let body = &src[start..start + src[start..].find("fn decode_concurrent_step(").expect("end")];
@@ -3430,7 +3231,6 @@ fn cache_mem_vision_slab_alloc_free_coalesce_and_drop() {
         VisionSlabAllocation::allocate(&slab, base, 4096).is_none(),
         "exhausted slab returns None"
     );
-    // Dropping middle + ends must coalesce back to full 32 KiB contiguous range.
     drop(b);
     drop(a);
     drop(c);
@@ -3450,7 +3250,6 @@ fn cache_mem_device_vision_cache_dedup_expired_eviction_and_claim_max() {
     let k2: VramVisionKey = (Some("t1".into()), [2u8; 32]);
     let k3: VramVisionKey = (Some("t1".into()), [3u8; 32]);
 
-    // Inserting duplicate (key, grid_thw) must replace rather than double-count `bytes`.
     cache.insert(
         k1.clone(),
         (1, 2, 2),
@@ -3473,7 +3272,6 @@ fn cache_mem_device_vision_cache_dedup_expired_eviction_and_claim_max() {
     );
     assert_eq!(cache.bytes(), 100, "duplicate insert must not double-count bytes");
 
-    // Shorter claim must NOT shrink an existing longer deadline.
     cache.claim(
         &k1,
         (1, 2, 2),
@@ -3484,7 +3282,6 @@ fn cache_mem_device_vision_cache_dedup_expired_eviction_and_claim_max() {
     );
     assert!(cache.contains(&k1, (1, 2, 2), now + Duration::from_secs(30)));
 
-    // Insert an expired entry, then a 3rd entry: expired entry must be evicted before live k1.
     cache.insert(
         k2.clone(),
         (1, 2, 2),
@@ -3522,13 +3319,11 @@ fn cache_mem_vision_policy_isolates_zdr_blind_and_scopes_prewarm() {
         ..Default::default()
     };
 
-    // Plain generic request gets tenant scope and read+write.
     let p_plain = VisionCachePolicy::for_request(&ext);
     assert!(p_plain.allow_read);
     assert_eq!(p_plain.tenant.as_deref(), Some("acme"));
     assert_eq!(p_plain.write_ttl_secs, Some(60));
 
-    // Blind-key request must NEVER read or write plaintext vision caches.
     let mut blind_ext = ext.clone();
     blind_ext.blind_cache_key = Some(
         crate::tool_routing::BlindCacheKey::parse(
@@ -3541,7 +3336,6 @@ fn cache_mem_vision_policy_isolates_zdr_blind_and_scopes_prewarm() {
     assert_eq!(p_blind.write_ttl_secs, None);
     assert_eq!(p_blind.tenant, None);
 
-    // ZDR contract must NEVER read or write vision caches.
     let zdr_ext = GenerateRequestExt {
         contract: Some(crate::tool_routing::RequestContract {
             tool: crate::tool_routing::ToolId::new("chat"),
@@ -3560,7 +3354,6 @@ fn cache_mem_vision_policy_isolates_zdr_blind_and_scopes_prewarm() {
     assert!(!p_zdr.allow_read);
     assert_eq!(p_zdr.write_ttl_secs, None);
 
-    // Generic prewarm preserves explicit tenant scope (never stores under shared None).
     let p_prewarm = VisionCachePolicy::for_prewarm_scoped(
         None,
         Some("acme"),
@@ -3574,7 +3367,6 @@ fn cache_mem_vision_policy_isolates_zdr_blind_and_scopes_prewarm() {
     assert_eq!(p_prewarm.run_id.as_deref(), Some("run-9"));
     assert_eq!(p_prewarm.write_ttl_secs, Some(120));
 
-    // Blind prewarm is blocked from plaintext vision caches.
     let p_prewarm_blind = VisionCachePolicy::for_prewarm_scoped(
         None,
         Some("acme"),
@@ -3597,22 +3389,19 @@ fn cache_mem_static_prefix_and_auto_hint_separate_read_from_write() {
             tenant_id: Some("acme".into()),
             priority: crate::tool_routing::RequestPriority::Interactive,
             zdr: false,
-            cache_ttl_secs: 0, // x-perence-cache-write: false
+            cache_ttl_secs: 0,
             schema_hints: None,
             run_generation: qwen4_cache::RunGeneration::default(),
         }),
         ..Default::default()
     };
-    // Read-only request must keep Auto-L1 read access (`Some((_, 0, false))`) instead of `None`.
     let pol = resolve_static_prefix_policy(&ext);
     assert_eq!(pol, Some((Some("acme"), 0, false)));
 
-    // Final turn with positive TTL must also keep read access while disabling writes.
     ext.contract.as_mut().unwrap().cache_ttl_secs = 3600;
     ext.final_turn = true;
     assert_eq!(resolve_static_prefix_policy(&ext), Some((Some("acme"), 3600, false)));
 
-    // Writable turn enables both read and write with full 3600s TTL.
     ext.final_turn = false;
     assert_eq!(resolve_static_prefix_policy(&ext), Some((Some("acme"), 3600, true)));
 }
@@ -3628,15 +3417,12 @@ fn cache_mem_static_prefix_and_dflash2_ring_purge_deleted_runs() {
     prompt.push(999);
     sp.insert_with_run(Some("acme"), Some("run-A"), &prefix, 42u32, now, 60);
     assert!(sp.lookup_prefix(Some("acme"), &prompt, 64, now).is_some());
-    // Deleting run-A purges the static prefix entry immediately.
     assert_eq!(sp.release_run("acme", "run-A"), 1);
     assert!(sp.lookup_prefix(Some("acme"), &prompt, 64, now).is_none());
 
-    // Idle expiry sweep removes expired entries.
     sp.insert_with_run(Some("acme"), Some("run-B"), &prefix, 99u32, now, 10);
     assert_eq!(sp.prune_expired(now + Duration::from_secs(11)), 1);
 
-    // StaticPrefix DFlash2 ring with run claims is purged on DELETE /v1/cache/run/{id}.
     let mut lru: Dflash2RingLru<u32> = Dflash2RingLru::new(4);
     let id = dflash2_static_prefix_ring_id(Some("acme"), &prefix);
     let entry = Dflash2RingEntry {
@@ -3659,7 +3445,6 @@ fn tdd_codex_2_ws_prefix_checkpoint_retains_run_claims_and_fences_deleted_runs()
     let now = Instant::now();
     let tokens: Vec<i32> = (10..42).collect();
 
-    // 1. DraftResidentPool must retain run claims and purge them on DELETE /v1/cache/run/{id}.
     let mut drafts: DraftResidentPool<u32> = DraftResidentPool::new(4);
     drafts.upsert_with_run((Some("acme"), Some("run-1"), "ses-a"), &tokens, 11, now, 60);
     drafts.upsert_with_run((Some("acme"), Some("run-2"), "ses-b"), &tokens, 22, now, 60);
@@ -3669,7 +3454,6 @@ fn tdd_codex_2_ws_prefix_checkpoint_retains_run_claims_and_fences_deleted_runs()
     assert!(drafts.lookup_longest_prefix(Some("acme"), "ses-b", &tokens, now).is_some());
     assert!(drafts.lookup_longest_prefix(Some("other"), "ses-c", &tokens, now).is_some());
 
-    // 2. Run deletion fence blocks deleted runs from writing new WS prefix checkpoints.
     let fence = qwen4_cache::RunDeletionFence::default();
     let run_gen = match fence.admit("acme", "run-1", now) {
         qwen4_cache::RunAdmission::Live(g) => g,
@@ -3678,18 +3462,13 @@ fn tdd_codex_2_ws_prefix_checkpoint_retains_run_claims_and_fences_deleted_runs()
     assert!(ws_checkpoint_run_admitted(&fence, Some("acme"), Some("run-1"), run_gen));
     fence.delete("acme", "run-1", now + Duration::from_millis(1));
     assert!(!ws_checkpoint_run_admitted(&fence, Some("acme"), Some("run-1"), run_gen));
-    // Unscoped/shared prefix (no run_id) remains admissible.
     assert!(ws_checkpoint_run_admitted(&fence, Some("acme"), None, run_gen));
 
-    // 3. Run-scoped StaticPrefixStateCache entry must NOT be returned by iter_unexpired_shared
-    //    (so hibernate_static_cache_to_bank can never persist private run history to disk).
     let mut sp: StaticPrefixStateCache<u32> = StaticPrefixStateCache::new(4);
     sp.insert_with_run(Some("acme"), Some("run-1"), &tokens, 77, now, 60);
     assert_eq!(sp.iter_unexpired_shared(now).count(), 0);
     assert_eq!(sp.release_run("acme", "run-1"), 1);
 
-    // 4. Static audit: capture_ws_prefix_checkpoint must not suppress clippy, must check
-    //    ws_checkpoint_run_admitted, and must pass spec.run_id into all retained caches.
     let src = include_str!("../prefix_and_caches.rs");
     let fn_start = src
         .find("fn capture_ws_prefix_checkpoint(")
@@ -3736,22 +3515,17 @@ fn cache_mem_unified_prefix_radix_cache_hits_isolates_and_evicts() {
     let hit = radix.lookup_longest(Some("t1"), &query, now).expect("t1 radix hit");
     assert_eq!(hit.matched_tokens, 32);
     assert_eq!(*hit.ssm_slot_data, 111);
-    // Tenant isolation: t2 must not see t1's prefix.
     assert!(radix.lookup_longest(Some("t2"), &query, now).is_none());
 
-    // LRU eviction when max_ssm_checkpoints=2 is exceeded.
     assert!(radix.insert((Some("t1"), Some("r2")), &p2, vec![2, 3], 222, now, 60).is_none());
-    // Touch p1 so p2 becomes LRU.
     let _ = radix.lookup_longest(Some("t1"), &query, now);
     let evicted = radix.insert((Some("t1"), Some("r3")), &p3, vec![4, 5], 333, now, 60);
     assert_eq!(evicted.map(|(_, c)| c.ssm_slot_data), Some(222));
 
-    // Run deletion removes only matching run.
     let removed = radix.release_run("t1", "r1");
     assert_eq!(removed.len(), 1);
     assert_eq!(removed[0].1.ssm_slot_data, 111);
 
-    // TTL expiry prunes remaining entry.
     let expired = radix.prune_expired(now + Duration::from_secs(61));
     assert_eq!(expired.len(), 1);
     assert!(radix.is_empty());
@@ -3764,25 +3538,20 @@ fn cache_mem_dynamic_l2_pin_selects_ssm_c1_and_shared_kv_c4() {
     let ssm_bytes = 60 * 1024 * 1024;
     let kv_bytes = 64 * 1024 * 1024;
 
-    // GB10 (24 MiB L2, pin_ssm_in_l2=false): C=1 stays unpinned so full 24 MiB L2 serves
-    // prefill GEMMs and decode weights (never pins unused 8 MiB hc_streams, never EvictFirst).
     assert_eq!(
         plan_dynamic_l2_pin(&gb10, 1, ssm_bytes, false, 0),
         DynamicL2PinPlan::Unpin
     );
-    // GB10 C=2..3 unpins.
     assert_eq!(
         plan_dynamic_l2_pin(&gb10, 2, ssm_bytes, true, kv_bytes),
         DynamicL2PinPlan::Unpin
     );
-    // GB10 C>=4 with shared prefix KV pins 16 MiB shared prefix KV.
     assert_eq!(
         plan_dynamic_l2_pin(&gb10, 4, ssm_bytes, true, kv_bytes),
         DynamicL2PinPlan::PinSharedPrefixKv {
             bytes: 16 * 1024 * 1024
         }
     );
-    // Discrete RTX 5090 (96 MiB L2, pin_ssm_in_l2=true): C=1 pins full 60 MiB dual-bank SSM.
     assert_eq!(
         plan_dynamic_l2_pin(&rtx5090, 1, ssm_bytes, false, 0),
         DynamicL2PinPlan::PinSsm { bytes: ssm_bytes }
@@ -3828,7 +3597,7 @@ fn cache_mem_qsa_pooled_k_session_payload_roundtrip_and_spans() {
         ple_conv_bytes: None,
         hc_bytes: 16,
     };
-    let qsa_bytes = 10 * 4 * QSA_HEAD_DIM * 2; // 16 tokens = 4 blocks = 10 KiB
+    let qsa_bytes = 10 * 4 * QSA_HEAD_DIM * 2;
     let spans = plan_capture_spans_with_qsa(sizes, Some(qsa_bytes), 16);
     assert_eq!(spans.qsa_valid_len, 16);
     assert_eq!(spans.qsa_pooled_k.as_ref().map(|r| r.len()), Some(qsa_bytes));
@@ -3882,7 +3651,6 @@ fn cache_mem_vram_tool_bank_lru_remove_reclaims_bytes() {
 fn cache_mem_cuda_engine_invariants_source_check() {
     let src = super::GPU_ENGINE_PROD_SRC;
 
-    // F (P0): resume_bg_prefill_from_slot must invalidate QSA indexer cache.
     let r_start = src
         .find("fn resume_bg_prefill_from_slot(\n        &mut self,\n        pool: &ConcurrentGpuPool,")
         .expect("resume fn");
@@ -3890,12 +3658,10 @@ fn cache_mem_cuda_engine_invariants_source_check() {
     assert!(r_body.contains("self.invalidate_qsa();"));
     assert!(r_body.contains("self.mtp_kv_valid_len = 0;"));
 
-    // P0 #6: bake_tool_state must stamp weights_fingerprint.
     let b_start = src.find("pub fn bake_tool_state(").expect("bake fn");
     let b_body = &src[b_start..b_start + 500];
     assert!(b_body.contains(".with_weights_fingerprint(self.weights_fingerprint)"));
 
-    // P0 #3: capture_decode_graphs takes ssm_bank and captures tail_no_lmhead.
     let g_start = src.find("fn capture_decode_graphs(&mut self, ssm_bank: usize)").expect("graph fn");
     let g_end = src[g_start..]
         .find("fn ensure_decode_step_pinned(")
@@ -3904,7 +3670,6 @@ fn cache_mem_cuda_engine_invariants_source_check() {
     assert!(g_body.contains("self.linear_ckpt_ctx("));
     assert!(g_body.contains("tail_no_lmhead"));
 
-    // P1 #15: engine vision methods lock run_scoped.vision, not session_caches.
     let v_start = src.find("pub fn lookup_vision_cache_hash(").expect("vision fn");
     let v_end = src[v_start..].find("pub fn reset_request_state(").expect("vision end");
     let v_body = &src[v_start..v_start + v_end];
@@ -3913,17 +3678,14 @@ fn cache_mem_cuda_engine_invariants_source_check() {
         "engine vision methods must lock run_scoped.vision directly, never session_caches"
     );
 
-    // Item B: boot L2 pin runs strictly AFTER DFlash2 graph capture.
     let df_pos = src.find("engine.ensure_dflash2_graph(false);").expect("dflash2 capture");
     let pin_pos = src.find("engine.apply_boot_l2_pin();").expect("boot l2 pin");
     assert!(pin_pos > df_pos, "L2 pinning must occur after DFlash2 graph capture");
 
-    // P2 #19: capture_live_state uses reaped capped pool push, not uncapped push.
     let c_start = src.find("fn capture_live_state(").expect("capture fn");
     let c_body = &src[c_start..c_start + 1200];
     assert!(c_body.contains("push_pinned_buf_reaped("));
 
-    // Opus P1 #1: try_launch_kv_ssm_transfer_fused synchronizes and records kv_transfer_done.
     let kv_start = src
         .find("fn try_launch_kv_ssm_transfer_fused(")
         .expect("kv transfer fn");
@@ -3935,8 +3697,6 @@ fn cache_mem_cuda_engine_invariants_source_check() {
     assert!(kv_body.contains("ev.synchronize()?"));
     assert!(kv_body.contains("ev.record_on_raw(stream)"));
 
-    // Opus P1 #2: stage_concurrent_slot_tables validates all page tables before queueing and
-    // commits pool.row_slots only after flush_mapped_ctrl_slices succeeds.
     let st_start = src
         .find("fn stage_concurrent_slot_tables(")
         .expect("stage fn");
@@ -3950,7 +3710,6 @@ fn cache_mem_cuda_engine_invariants_source_check() {
     let commit_pos = st_body.find("pool.row_slots = slots;").expect("commit");
     assert!(val_pos < push_pos && push_pos < flush_pos && flush_pos < commit_pos);
 
-    // Opus P1 #4: restore_single_stream_l2_persist releases GB10 C>=4 KV pin when returning to C=1.
     let l2_start = src
         .find("fn restore_single_stream_l2_persist(")
         .expect("restore l2 fn");
@@ -3975,7 +3734,6 @@ fn opus_p1_3_blind_cache_slot_alternation_is_per_run_isolated() {
     let p_a2 = encode_session_payload(&wave4b_raw_state(&toks_a2).build_state().unwrap());
     let p_b1 = encode_session_payload(&wave4b_raw_state(&toks_b1).build_state().unwrap());
 
-    // Seal run-A slot 0, interleave run-B (must NOT shift run-A's counter!), then seal run-A slot 1.
     blind
         .seal_checkpoint(
             &key_a,
@@ -4019,8 +3777,6 @@ fn opus_p1_3_blind_cache_slot_alternation_is_per_run_isolated() {
         )
         .unwrap();
 
-    // Both run-A checkpoints must coexist: query matching only toks_a1 (diverging at tok 16)
-    // still recovers slot 0, while query matching toks_a2 recovers slot 1!
     let mut diverged = toks_a1.clone();
     diverged.extend_from_slice(&[999, 998, 997]);
     let hit_a1 = blind
@@ -4059,7 +3815,6 @@ fn opus_p1_3_blind_cache_slot_alternation_is_per_run_isolated() {
 #[test]
 fn tdd_multimodal_chunked_prefill_and_async_vision_l3() {
     let src = super::GPU_ENGINE_PROD_SRC;
-    // 1. supports_chunked_bg_prefill must NOT block multimodal requests (`images.is_empty()`).
     let sup_start = src
         .find("fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {")
         .expect("supports_chunked_bg_prefill");
@@ -4069,7 +3824,6 @@ fn tdd_multimodal_chunked_prefill_and_async_vision_l3() {
             && !sup_body.contains("&& job.input.images.is_empty()"),
         "multimodal prompts must enter chunked background prefill whenever vision encoder is present"
     );
-    // 2. BgPrefillCursor must hold vision embedding state across chunks.
     let cur_start = src.find("struct BgPrefillCursor {").expect("BgPrefillCursor");
     let cur_end = cur_start + src[cur_start..].find("\n    }").expect("BgPrefillCursor end");
     let cur_body = &src[cur_start..cur_end];
@@ -4077,7 +3831,6 @@ fn tdd_multimodal_chunked_prefill_and_async_vision_l3() {
         cur_body.contains("mm_embeds_ptr") && cur_body.contains("mm_slots_all"),
         "BgPrefillCursor must keep VRAM vision embeddings and mm_slots across chunks"
     );
-    // 3. store_new_vision_embeddings must NOT block the GPU worker thread with backend.synchronize().
     let vis_start = src
         .find("fn store_new_vision_embeddings(")
         .expect("store_new_vision_embeddings");
@@ -4090,14 +3843,11 @@ fn tdd_multimodal_chunked_prefill_and_async_vision_l3() {
 
 #[test]
 fn tdd_stage2_dflash2_snapshot_compat_and_prefill_chunk_guards() {
-    // 0. Pure truth table for snapshot_requires_mtp_kv.
     assert!(!snapshot_requires_mtp_kv(false, false, false));
     assert!(!snapshot_requires_mtp_kv(true, true, false));
     assert!(snapshot_requires_mtp_kv(true, false, false));
     assert!(snapshot_requires_mtp_kv(true, true, true));
 
-    // 1. When DFlash2 is loaded without `dflash2_sync_mtp`, MTP prefill is skipped so live
-    //    snapshots have `has_mtp_kv = false`. Snapshot compatibility must NOT reject them!
     let src = super::GPU_ENGINE_PROD_SRC;
     let bg_start = src
         .find("fn step_bg_prefill_chunk(")
@@ -4118,8 +3868,6 @@ fn tdd_stage2_dflash2_snapshot_compat_and_prefill_chunk_guards() {
         "l1_prefix_hint must check snapshot_requires_mtp_kv, not raw mtp_steps > 0"
     );
 
-    // 2. active_prefill_chunk must NOT shrink below base (256 on GB10 UMA) via ecu_model,
-    //    otherwise 181-token short JSON prompts get shunted into serial 20-tick bg_prefill!
     let ap_start = src
         .find("fn active_prefill_chunk(&self, decoding: usize, base_chunk: usize) -> usize {")
         .expect("active_prefill_chunk");
@@ -4129,8 +3877,6 @@ fn tdd_stage2_dflash2_snapshot_compat_and_prefill_chunk_guards() {
         "active_prefill_chunk must not shrink short-prompt threshold below base via plan_prefill_chunk"
     );
 
-    // 3. Mixed prefill+decode uses `plan_mixed_prefill_tokens` (capped to 384 tokens in burst
-    //    mode so active decode streams advance on every pass instead of stalling ~496 ms).
     let mix_start = src
         .find("let piggyback_p = plan_mixed_prefill_tokens_for_hw(")
         .expect("piggyback_p");
@@ -4153,7 +3899,6 @@ fn v13_p0_generic_session_save_tag_isolates_unrelated_prompts_but_joins_same_con
     let tag_other = session_save_tag("__generic_turns__", &unrelated);
     assert_eq!(tag_t1, tag_t2, "multi-turn continuation must share tag to join Turn 1 save");
     assert_ne!(tag_t1, tag_other, "unrelated generic prompts must never block each other");
-    // Explicit contract run_ids keep exact tag.
     assert_eq!(session_save_tag("explicit-run-42", &turn1), "explicit-run-42");
 }
 
@@ -4174,7 +3919,6 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
     assert!(!can_read_live_single_prefix(&ext, false, true));
     assert_eq!(live_single_prefix_write_ttl(&ext, false, true), None);
 
-    // Cache-write disabled or final_turn allows read-only hits while forbidding retention.
     ext.generic_prefix_cache_write = false;
     assert!(can_read_live_single_prefix(&ext, false, false));
     assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
@@ -4184,7 +3928,6 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
     assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
     ext.final_turn = false;
 
-    // Zero generic TTL blocks both read and write retention.
     ext.generic_prefix_cache_ttl_secs = Some(0);
     assert!(!can_read_live_single_prefix(&ext, false, false));
     assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
@@ -4195,7 +3938,6 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
     assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
     ext.blind_cache_key = None;
 
-    // ZDR contract blocks both read and write; TTL=0 contract blocks write; positive TTL allows both.
     ext.contract = Some(wave2a_contract(Some("tenant-a"), Some("run-1"), true, 300));
     assert!(!can_read_live_single_prefix(&ext, false, false));
     assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
@@ -4221,7 +3963,6 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
     };
     let next_prompt = vec![10, 20, 30, 40, 50, 60, 70];
 
-    // Exact prefix match beats equal or smaller L2 snapshot depth (0 ms VRAM vs HostRam copy).
     assert_eq!(
         match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 4, now),
         Some(5)
@@ -4230,7 +3971,6 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
         match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 5, now),
         Some(5)
     );
-    // Expired prefix must never be reused.
     assert_eq!(
         match_live_single_prefix(
             Some(&live),
@@ -4243,12 +3983,10 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
         ),
         None
     );
-    // If an external snapshot is strictly deeper, defer to the deeper snapshot.
     assert_eq!(
         match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 6, now),
         None
     );
-    // Strict tenant isolation.
     assert_eq!(
         match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-b"), 0xDEAD_BEEF, 5, 0, now),
         None
@@ -4257,7 +3995,6 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
         match_live_single_prefix(Some(&live), &next_prompt, None, 0xDEAD_BEEF, 5, 0, now),
         None
     );
-    // Weights fingerprint and cur_pos parity required.
     assert_eq!(
         match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0x1234, 5, 0, now),
         None
@@ -4266,27 +4003,19 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
         match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 4, 0, now),
         None
     );
-    // Strict prefix required (`live.len() < prompt.len()`) so tok0 logits are always computed.
     assert_eq!(
         match_live_single_prefix(Some(&live), &[10, 20, 30, 40, 50], Some("tenant-a"), 0xDEAD_BEEF, 5, 0, now),
         None
     );
-    // Token mismatch rejects reuse.
     assert_eq!(
         match_live_single_prefix(Some(&live), &[10, 20, 99, 40, 50, 60], Some("tenant-a"), 0xDEAD_BEEF, 5, 0, now),
         None
     );
 
-    // Speculative early-stop commit count:
-    // - EOS draft at j=2 (`accepted = 3`, `verify_b = 8`): commit `[cur_tok, d0, d1]` (`adv = 3`), excluding EOS.
     assert_eq!(spec_early_stop_commit_adv(3, true, 8), Some(3));
-    // - EOS draft at j=0 (`accepted = 1`, `verify_b = 8`): commit `[cur_tok]` (`adv = 1`).
     assert_eq!(spec_early_stop_commit_adv(1, true, 8), Some(1));
-    // - Non-EOS stop (`max_tokens` or `corr == EOS`) with `accepted = 2`, `verify_b = 8`: commit `[cur_tok, d0, d1]` (`adv = 3`).
     assert_eq!(spec_early_stop_commit_adv(2, false, 8), Some(3));
-    // - Non-EOS stop on final draft `j = k - 1` (`accepted = 7`, `verify_b = 8`): commit all `8` (`adv = 8`).
     assert_eq!(spec_early_stop_commit_adv(7, false, 8), Some(8));
-    // - Out-of-bounds rejected safely.
     assert_eq!(spec_early_stop_commit_adv(8, false, 8), None);
     assert_eq!(spec_early_stop_commit_adv(0, true, 8), None);
 }
@@ -4294,6 +4023,9 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
 #[test]
 fn v15_b3_qsa_indexer_bf16_cache_bytes_and_dispatch() {
     let mib = 1024 * 1024;
+    assert_eq!(qsa_indexer_cache_bytes_fp8(262_144, 1), 722 * mib + mib / 2);
+    assert_eq!(qsa_indexer_cache_bytes_fp8(3, 1), 10 * (4 * 256 + 128 + 4));
+    assert_eq!(qsa_indexer_cache_bytes_fp8(500_000, 2 * mib), 10 * (140 * mib + 500_000));
     assert_eq!(qsa_indexer_cache_bytes_bf16(131_072), 400 * mib);
     assert_eq!(qsa_indexer_cache_bytes_bf16(32_768), 100 * mib);
     assert_eq!(qsa_indexer_cache_bytes_bf16(32_768) * 2, qsa_indexer_cache_bytes(32_768));
@@ -4315,27 +4047,21 @@ fn v15_b3_qsa_indexer_bf16_cache_bytes_and_dispatch() {
 
 #[test]
 fn v15_b5_decode_splitkv_48sm_and_uma_zero_copy_engram() {
-    // 48-SM GB10 UMA with batched4 (B <= 4): 24 splits lights up 2*24 = 48 CTAs (100% SMs)
-    // while staying inside existing splitkv_out capacity (4*16*24 = 1536 <= 8*16*16 = 2048).
     for b in 1..=4 {
         assert_eq!(decode_full_attn_tc_splits_for_hw(b, 48, true, true), 24);
     }
     for b in 5..=8 {
         assert_eq!(decode_full_attn_tc_splits_for_hw(b, 48, true, true), 16);
     }
-    // Discrete RTX 5090 (170 SMs): 32 splits for b <= 4 (64 CTAs, 2x KV-scan bandwidth),
-    // keeping 16 splits for b = 5..=8 so splitkv_out stays within [8, 16, 16, 256] capacity.
     for b in 1..=4 {
         assert_eq!(decode_full_attn_tc_splits_for_hw(b, 170, false, true), 32);
     }
     for b in 5..=8 {
         assert_eq!(decode_full_attn_tc_splits_for_hw(b, 170, false, true), 16);
     }
-    // Zero-copy HostNumaVmmBuffer Engram only on unified memory when supported.
     assert!(should_use_uma_zero_copy_engram(true, true));
     assert!(!should_use_uma_zero_copy_engram(true, false));
     assert!(!should_use_uma_zero_copy_engram(false, true));
-    // Multi-slot paged attention emits p_out16 directly on sm120.
     assert!(should_use_paged_multi_slot_out16(true));
     assert!(!should_use_paged_multi_slot_out16(false));
 }
@@ -4348,9 +4074,6 @@ fn wave4_11_total_victory_icache_router_shared_down_c4_and_ss_tdd() {
     let levers = super::SM120_ALL_CUDA_SRC;
     let prod_src = super::GPU_ENGINE_PROD_SRC;
 
-    // 1. V33/V31/V30 LM-head top-32 epilogue loops must use `#pragma unroll 1` to eliminate
-    //    the 35,416-instruction (566 KiB) L1 I-cache thrash (`597 us -> ~80 us` on v33,
-    //    `921 us -> ~260 us` on v31/v30).
     for (name, src, anchor) in [
         ("v33", &v33, "void dflash2_shortlist_lmhead_w4a4_v33_sm120("),
         ("v31", &v31, "void lmhead_nvfp4_w4a4_topk32_masked_v31_sm120("),
@@ -4374,14 +4097,10 @@ fn wave4_11_total_victory_icache_router_shared_down_c4_and_ss_tdd() {
         );
     }
 
-    // 2. Zero-barrier warp-per-token MoE router covers B >= 9 (eliminating 39.6 us * 40 =
-    //    1.58 ms/round fast_hist_v13 + PDL stall on B = 9..63!).
     assert!(should_use_prefill_warp_moe_router(true, 9, true));
     assert!(should_use_prefill_warp_moe_router(true, 48, true));
     assert!(!should_use_prefill_warp_moe_router(true, 8, true));
 
-    // 3. Hardware W4A4 `shared_down_w4a4_gated_v36_sm120` + BM<=64 single-pass `nvfp4_w4a4_small_n_v36_sm120`
-    //    covering N <= 8192 at B = 9..64 (replaces 16-CTA cuBLASLt 128x128 & 36 us BF16 shared_down).
     assert!(
         levers.contains("void shared_down_w4a4_gated_v36_sm120("),
         "pro6000 levers must define hardware W4A4 shared_down_w4a4_gated_v36_sm120"
@@ -4399,8 +4118,6 @@ fn wave4_11_total_victory_icache_router_shared_down_c4_and_ss_tdd() {
         "B >= 65 N >= 1024 stays on cuBLASLt W4A4"
     );
 
-    // 4. Plain prose C=4 with K=2 never enters spec (keeps C=4 plain at ~870 tok/s & Mixed Stress
-    //    < 45 ms max pause), while grammar/tool C=4 still specs inside B<=8!
     let mut hp = HardwareProfile::rtx_5090();
     hp.sm_count = 188;
     let model = crate::adaptive_ecu::BlackwellCostModel::from_profile(&hp, 8);
@@ -4427,22 +4144,19 @@ fn wave4_11_total_victory_icache_router_shared_down_c4_and_ss_tdd() {
         "PRO 6000 grammar/tool C=4 with K=2 still uses B<=8 spec"
     );
 
-    // 5. Strict JSON C=1 keeps fast B=4 inside <think> and promotes to full B=8 outside <think>.
     assert!(
         prod_src.contains("!is_in_think_prose(plan_ctx.lookahead_text, self.dflash2_pacing.think_open_at_start)"),
         "has_active_structured_c1 must exclude <think> prose so JSON C=1 uses fast B=4 during thinking"
     );
 
-    // 6. PRO 6000 single-stream prose uses fast B=4 (4.08 ms) when ema_emit < 2.8 and steps up to
-    //    full B=8 at ema_emit >= 2.9!
     let mut in_b4 = false;
-    let prose = AdaptiveDflash2State { ema_accept: 1.4 }; // ema_emit = 2.4 < 2.8
+    let prose = AdaptiveDflash2State { ema_accept: 1.4 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&prose, &mut in_b4, true, 7, "prose", false, (188, false, 128)),
         3,
         "PRO 6000 short-ctx prose with ema < 2.8 uses 4.08 ms B=4 (draft_len=3)"
     );
-    let high = AdaptiveDflash2State { ema_accept: 2.4 }; // ema_emit = 3.4 >= 3.3
+    let high = AdaptiveDflash2State { ema_accept: 2.4 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&high, &mut in_b4, true, 7, "prose", false, (188, false, 128)),
         7,
@@ -4459,8 +4173,6 @@ fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
     let v33 = super::SM120_ALL_CUDA_SRC;
     let levers = super::SM120_ALL_CUDA_SRC;
 
-    // 1. Parallel 32-lane Batcher bitonic top-32 merge replaces serial warp_topk_insert_sm120
-    //    in v33 shortlist lm_head, v31 masked lm_head, and v30 lm_head (-1.1 ms/round!).
     assert!(
         v27.contains("warp_topk32_merge_chunk_v36("),
         "qwen4_sm120_v27_lmhead_gdn.cuh must define warp_topk32_merge_chunk_v36"
@@ -4479,15 +4191,12 @@ fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
         );
     }
 
-    // Exact CPU mirror verification of Batcher bitonic top-32 merge (val desc, id asc),
-    // covering ties, NaN, -inf, and sparse masked chunks (< 32 valid tokens).
     let better = |av: f32, ai: i32, bv: f32, bi: i32| -> bool {
         av > bv || (av == bv && ai < bi)
     };
     let bitonic_merge_32 = |rv: &mut [f32; 32], ri: &mut [i32; 32], cv_in: &[f32; 32], ci_in: &[i32; 32]| {
         let mut cv = *cv_in;
         let mut ci = *ci_in;
-        // Sort incoming chunk ascending (lane 0 worst .. lane 31 best).
         let mut k = 2usize;
         while k <= 32 {
             let mut j = k >> 1;
@@ -4511,14 +4220,12 @@ fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
             }
             k <<= 1;
         }
-        // Compare-take-max lane-by-lane -> 32-element bitonic top half.
         for lane in 0..32 {
             if better(cv[lane], ci[lane], rv[lane], ri[lane]) {
                 rv[lane] = cv[lane];
                 ri[lane] = ci[lane];
             }
         }
-        // 5-stage bitonic merge descending (lane 0 best .. lane 31 worst).
         let mut j = 16usize;
         while j > 0 {
             let prev_v = *rv;
@@ -4545,7 +4252,6 @@ fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
         let mut ci = [i32::MAX; 32];
         for lane in 0..32 {
             let vid = (chunk * 32 + lane) as i32;
-            // Mix of masked (-inf), NaN, ties (same score), and normal values.
             let allowed = (vid % 3 != 0) && (vid < 180);
             let raw = if vid == 17 { f32::NAN } else { ((vid * 37) % 23) as f32 - 10.0 };
             if allowed && !raw.is_nan() {
@@ -4563,8 +4269,6 @@ fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
         assert_eq!((rv[rank], ri[rank]), all_valid[rank], "bitonic rank {rank} must match exact top-32");
     }
 
-    // 2. PRO 6000 draining batches C=2..=4 stay inside B<=8 cliff (`C=2: 4, C=3..4: 2`)
-    //    so Tool C=8 and Strict JSON C=8 drains run at 7 ms/rd instead of 17 ms/rd.
     assert_eq!(
         select_adaptive_spec_k_v10(&[0; 4], &[7; 4], &[2.6; 4], (1024, 4, 16), None, false),
         2,
@@ -4576,8 +4280,6 @@ fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
         "PRO 6000 C=2 drain stays inside B<=8 cliff (K=4)"
     );
 
-    // 3. Concurrent plain C=4 runs VRAM-resident engram_gather INSIDE ConcurrentDecodeGraph
-    //    and stages d_ngrams in step_ctrl_pinned (eliminating 116.8 us/step gap!).
     let lcf_pos = prod_src.find("fn launch_concurrent_forward(").expect("launch_concurrent_forward");
     let lcf_body = &prod_src[lcf_pos..lcf_pos + 3500];
     assert!(
@@ -4589,8 +4291,6 @@ fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
         "decode_concurrent_step must stage d_ngrams via pinned step_ctrl_pinned (ENGRAM_OFF)"
     );
 
-    // 4. Zero-sync single-stream GPU draft -> verify (`pack_dflash2_verify_ctrl_v36_sm120`) +
-    //    skip redundant greedy T=0.0 sample_ctrl uploads.
     assert!(
         levers.contains("void pack_dflash2_verify_ctrl_v36_sm120("),
         "qwen4_sm120_pro6000_levers.cuh must define pack_dflash2_verify_ctrl_v36_sm120"
@@ -4621,8 +4321,6 @@ fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
 fn pro6000_wave4_14_schema_hash_splits_and_pinned_engram_tdd() {
     let prod_src = super::GPU_ENGINE_PROD_SRC;
 
-    // 1. SchemaNode::content_hash() yields identical hashes for independently parsed Arcs
-    //    of the same schema (fixing 0% cross-request hit rate from Arc::as_ptr(schema)!).
     let raw_a = serde_json::json!({
         "type": "object",
         "properties": {
@@ -4655,17 +4353,12 @@ fn pro6000_wave4_14_schema_hash_splits_and_pinned_engram_tdd() {
         "schema_mask_caches must key by schema.content_hash(), never heap pointer Arc::as_ptr(schema)"
     );
 
-    // 2. 188-SM PRO 6000 verify split-KV saturates SMs at max_kv_len >= 128 (`splits = 4`),
-    //    preserving exact GB10/RTX 5090 thresholds.
     assert_eq!(choose_paged_verify_splits_for_sm(256, 188, None), 4);
     assert_eq!(choose_paged_verify_splits_for_sm(64, 188, None), 1);
     assert_eq!(choose_paged_verify_splits_for_sm(256, 170, None), 1);
     assert_eq!(choose_paged_verify_splits_for_sm(256, 48, None), 1);
     assert_eq!(choose_paged_verify_splits_for_sm(256, 188, Some("1")), 1);
 
-    // 3. Dedicated pinned host staging for VRAM-resident `d_ngrams` in `upload_engram_rows_on_stream`
-    //    (no extra `copy_mapped_slices` launch!) + 64 MiB/layer initial ElasticVMM KV pre-map
-    //    on high-VRAM discrete cards (eliminating mid-run 396 us `cuMemMap` stalls).
     assert!(
         prod_src.contains("engram_ngrams_pinned"),
         "upload_engram_rows_on_stream must use dedicated pinned staging instead of extra ctrl_packer flush"
@@ -4680,4 +4373,165 @@ fn pro6000_wave4_14_schema_hash_splits_and_pinned_engram_tdd() {
         8 * 1024 * 1024,
         "smaller VRAM pools keep 8 MiB/layer initial ElasticVMM mapping"
     );
+}
+
+#[test]
+fn live_prefix_skips_only_redundant_session_reads() {
+    for (live, blind, saved, expected_read, probes) in [
+        (Some(80), false, Some(80), false, 1),
+        (Some(80), false, Some(64), false, 1),
+        (Some(80), false, None, false, 1),
+        (Some(80), false, Some(96), true, 1),
+        (None, false, Some(64), true, 0),
+        (Some(80), true, None, true, 0),
+    ] {
+        let mut calls = 0;
+        let read = needs_session_restore_lookup(live, blind, || {
+            calls += 1;
+            saved
+        });
+        assert_eq!((read, calls), (expected_read, probes));
+    }
+}
+
+#[test]
+fn unified_radix_cache_normalizes_generic_tenant_and_prunes_tree_nodes() {
+    let mut radix: UnifiedPrefixRadixCache<usize> = UnifiedPrefixRadixCache::new(16, 16, 2);
+    let now = std::time::Instant::now();
+    let p1: Vec<i32> = (0..32).collect();
+    let p2: Vec<i32> = (100..132).collect();
+    let p3: Vec<i32> = (200..232).collect();
+
+    assert!(radix.insert((None, Some("r1")), &p1, vec![0, 1], 11, now, 60).is_none());
+    assert!(radix.insert((Some(""), Some("r2")), &p2, vec![2, 3], 22, now, 60).is_none());
+    let evicted = radix.insert((Some("__generic__"), Some("r3")), &p3, vec![4, 5], 33, now, 60);
+    assert_eq!(evicted.map(|(_, c)| c.ssm_slot_data), Some(11));
+    assert_eq!(radix.total_radix_pages(), 4);
+
+    let released = radix.release_run("__generic__", "r2");
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].1.ssm_slot_data, 22);
+    assert_eq!(radix.total_radix_pages(), 2);
+
+    let expired = radix.prune_expired(now + std::time::Duration::from_secs(61));
+    assert_eq!(expired.len(), 1);
+    assert_eq!(radix.total_radix_pages(), 0);
+}
+
+#[test]
+fn persistent_session_cache_replays_host_ram_checkpoint_across_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "qwen4_srv_persist_ram_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = qwen4_cache::ttl_session_cache::CheckpointStoreConfig {
+        ram_budget_bytes: 1 << 20,
+        ssd_dir: Some(dir.clone()),
+        max_ttl: qwen4_cache::ttl_session_cache::DEFAULT_MAX_TTL,
+    };
+    let tokens: Vec<i32> = (0..160).collect();
+    let contract = wave2a_contract(Some("tenant-a"), Some("run-q4idx"), false, 600);
+    let mut job = t3a_blind_job(&tokens[..128], 0, false);
+    job.contract = contract.clone();
+    {
+        let caches = std::sync::Mutex::new(
+            EngineSessionCaches::new_with_persistence(cfg.clone(), 4096, 0xABCD, true).unwrap(),
+        );
+        let outcome = run_session_save_job(&caches, &job).unwrap();
+        assert_eq!(
+            outcome,
+            Some(qwen4_cache::ttl_session_cache::PutOutcome::Stored(
+                qwen4_cache::ttl_session_cache::Tier::HostRam
+            ))
+        );
+    }
+
+    let mut reopened = EngineSessionCaches::new_with_persistence(cfg, 4096, 0xABCD, true).unwrap();
+    let step = reopened
+        .restore_checkpoint_no_io(&contract, &tokens, &[], &[])
+        .unwrap()
+        .expect("HostRam session checkpoint must survive clean restart");
+    let hit = match step {
+        qwen4_cache::ttl_session_cache::LookupStep::NeedSsdRead(pending) => {
+            qwen4_cache::ttl_session_cache::ConversationCheckpointStore::execute_ssd_read(&pending)
+                .unwrap()
+        }
+        qwen4_cache::ttl_session_cache::LookupStep::Hit(h) => h,
+    };
+    assert_eq!(hit.depth, 128);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lcp_radix_guards_prompts_above_32768_from_splitting_recording_and_restoring_without_qsa() {
+    use qwen4_cache::{SectionSpan, StateSnapshotHeader};
+
+    let mut recent = Vec::new();
+    let over_cap: Vec<i32> = (0..32_769).collect();
+    record_recent_prefix_prompt_into(&mut recent, Some("t"), Some("r1"), &over_cap);
+    assert!(recent.is_empty());
+
+    let at_cap: Vec<i32> = (0..32_768).collect();
+    record_recent_prefix_prompt_into(&mut recent, Some("t"), Some("r1"), &at_cap);
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].2.len(), 16_384);
+
+    assert_eq!(
+        compute_lcp_radix_split_depth(&recent, Some("t"), &at_cap, 0),
+        Some(16_384)
+    );
+    assert_eq!(
+        compute_lcp_radix_split_depth(&recent, Some("t"), &over_cap, 0),
+        None
+    );
+    let mut long_533k = at_cap[..16_384].to_vec();
+    long_533k.resize(533_000, 7);
+    assert_eq!(
+        compute_lcp_radix_split_depth(&recent, Some("t"), &long_533k, 0),
+        None
+    );
+
+    let make_hdr = |tool_id: &str, qsa_valid_len: usize| StateSnapshotHeader {
+        version: 1,
+        tool_id: tool_id.to_string(),
+        release: "runtime".to_string(),
+        prompt_hash_fnv1a64: 0x1234,
+        weights_fingerprint: 0,
+        prompt_token_len: 16_384,
+        next_rope_pos: 16_384,
+        kv_dtype: KvCacheDType::FP8E4M3,
+        num_full_layers: 10,
+        has_mtp_kv: false,
+        num_linear_layers: 30,
+        has_ple_conv: false,
+        full_k_bytes: SectionSpan::default(),
+        full_v_bytes: SectionSpan::default(),
+        mtp_k_bytes: SectionSpan::default(),
+        mtp_v_bytes: SectionSpan::default(),
+        mtp_last_hc_bytes: SectionSpan::default(),
+        ssm_bytes: SectionSpan::default(),
+        conv_bytes: SectionSpan::default(),
+        ple_conv_bytes: SectionSpan::default(),
+        prompt_tokens_bytes: SectionSpan::default(),
+        payload_checksum_fnv1a64: 0x5678,
+        payload_checksum_crc32c: None,
+        qsa_pooled_k_bytes: SectionSpan::default(),
+        qsa_valid_len,
+    };
+
+    let lcp_no_qsa = make_hdr(LCP_RADIX_TOOL_ID, 0);
+    let lcp_with_qsa = make_hdr(LCP_RADIX_TOOL_ID, 16_384);
+    let static_no_qsa = make_hdr("auto_static_system", 0);
+    assert!(should_restore_radix_snapshot(32_768, &lcp_no_qsa));
+    assert!(!should_restore_radix_snapshot(32_769, &lcp_no_qsa));
+    assert!(!should_restore_radix_snapshot(533_000, &lcp_no_qsa));
+    assert!(should_restore_radix_snapshot(533_000, &lcp_with_qsa));
+    assert!(should_restore_radix_snapshot(533_000, &static_no_qsa));
+
+    let decode_src = include_str!("../decode_single.rs");
+    let prefill_src = include_str!("../prefill.rs");
+    assert!(decode_src.contains("should_restore_radix_snapshot(prompt_len, st.header())"));
+    assert!(prefill_src.contains("should_restore_radix_snapshot(prompt_len, st.header())"));
+    assert!(prefill_src.contains("should_restore_radix_snapshot(tokens.len(), st.header())"));
 }

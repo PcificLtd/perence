@@ -1,8 +1,3 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! Hybrid BF16/FP8 paged KV cache, BF16 SSM state slot pool, DFlash2 sliding window, and Hybrid Radix tree.
-
 pub mod draft_cache;
 pub mod ephemeral_blind_cache;
 pub mod kv_pool;
@@ -34,7 +29,7 @@ pub use session_patterns::{
     DEFAULT_MAX_PATTERN_SESSIONS, DEFAULT_SESSION_PATTERN_TTL, MAX_SESSION_PATTERN_TOKENS,
     SessionPatternKey, SessionPatternProposal, SessionPatternStore,
 };
-pub use suffix_drafter::{SuffixDrafter, SuffixProposal, merge_suffix_and_dflash2_drafts};
+pub use suffix_drafter::{SuffixDrafter, SuffixProposal};
 
 use qwen4_core::DType;
 use thiserror::Error;

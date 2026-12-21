@@ -1,7 +1,3 @@
-//! Compute backend abstraction, GB10 L2 persistence window configuration, exact CPU reference
-//! backend, and native Rust CUDA Driver API / `cuBLASLt` / `cutile-rs` hooks
-//! (`#[cfg(feature = "cuda")]`).
-
 use qwen4_core::{
     GB10_L2_CACHE_BYTES, GB10_MAX_PERSISTING_L2_BYTES, GB10_SHARED_MEM_PER_SM_BYTES, GB10_SM_COUNT,
     HardwareProfile, RTX_PRO_6000_L2_CACHE_BYTES, RTX_PRO_6000_MAX_PERSISTING_L2_BYTES,
@@ -20,10 +16,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// Maximum distinct CUDA kernel symbols tracked lock-free in [`KernelCoverageTable`].
 pub const MAX_TRACKED_KERNELS: usize = 512;
 
-/// One row in the runtime kernel launch coverage table (`GET /debug/kernel-coverage`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelCoverageEntry {
     pub name: String,
@@ -32,7 +26,6 @@ pub struct KernelCoverageEntry {
     pub max_grid_ctas: u64,
 }
 
-/// Snapshot of runtime performance-invariant and resource-hygiene counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeHealthSnapshot {
     pub graphed_decode_steps: u64,
@@ -50,6 +43,7 @@ pub struct RuntimeHealthSnapshot {
     pub zdr_unscrubbed_exits: u64,
 }
 
+#[repr(align(64))]
 struct CoverageSlot {
     name: OnceLock<String>,
     launches: AtomicU64,
@@ -84,11 +78,6 @@ pub fn graph_break_reason_str(code: u64) -> &'static str {
     }
 }
 
-/// Lock-free, zero-GPU-sync runtime kernel launch coverage and driver health counter table.
-///
-/// Symbols are registered once at module load (`PtxModule::get_function`) into fixed atomic slots;
-/// every launch (`CudaFunction::launch`, `launch_ex`, and `CapturedGraph::launch_on`) executes
-/// only relaxed atomic updates with zero mutexes, allocations, or CUDA synchronization.
 pub struct KernelCoverageTable {
     slots: Box<[CoverageSlot]>,
     next_slot: AtomicUsize,
@@ -145,8 +134,6 @@ impl KernelCoverageTable {
         }
     }
 
-    /// Registers `name` once at module load and returns its fixed slot index (or `usize::MAX` if
-    /// the fixed table is full).
     pub fn register(&self, name: &str) -> usize {
         let mut map = self
             .name_to_slot
@@ -165,13 +152,11 @@ impl KernelCoverageTable {
         idx
     }
 
-    /// Lock-free single kernel launch recording.
     #[inline]
     pub fn record_launch(&self, slot: usize, grid_ctas: u64) {
         self.record_launch_n(slot, grid_ctas, 1);
     }
 
-    /// Lock-free batched kernel launch recording (used by `CapturedGraph::launch_on`).
     #[inline]
     pub fn record_launch_n(&self, slot: usize, grid_ctas: u64, count: u64) {
         if count == 0 || slot >= self.slots.len() {
@@ -208,9 +193,6 @@ impl KernelCoverageTable {
         }
     }
 
-    /// Records a decode step where Stage-2 LM-head verification fell back to `MaskedEager`
-    /// while other stages replayed from CUDA graphs (tracked separately so it never hides
-    /// inside `graphed_decode_steps`).
     #[inline]
     pub fn record_masked_eager_decode_step(&self) {
         self.masked_eager_decode_steps.fetch_add(1, Ordering::Relaxed);
@@ -294,8 +276,6 @@ impl KernelCoverageTable {
         self.zdr_unscrubbed_exits.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Resets launch counts and health counters while preserving all registered symbol slots so
-    /// zero-hit kernels remain visible across per-phase measurements.
     pub fn reset_counts(&self) {
         let len = self.next_slot.load(Ordering::Acquire).min(self.slots.len());
         for s in &self.slots[..len] {
@@ -321,8 +301,6 @@ impl KernelCoverageTable {
         self.zdr_unscrubbed_exits.store(0, Ordering::Relaxed);
     }
 
-    /// Returns a lock-free snapshot of all registered kernels sorted by `launches` descending,
-    /// then `name` ascending.
     pub fn snapshot(&self) -> Vec<KernelCoverageEntry> {
         let len = self.next_slot.load(Ordering::Acquire).min(self.slots.len());
         let mut out = Vec::with_capacity(len);
@@ -373,18 +351,13 @@ impl KernelCoverageTable {
     }
 }
 
-/// Process-wide lock-free kernel launch coverage & runtime health table.
 pub fn global_kernel_coverage() -> &'static KernelCoverageTable {
     static TABLE: OnceLock<KernelCoverageTable> = OnceLock::new();
     TABLE.get_or_init(KernelCoverageTable::new)
 }
 
-/// CUDA 12.4+/13.0 Driver API launch attribute ID enabling Programmatic Dependent Launch (PDL)
-/// stream overlap (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 6` in `cuda.h`).
 pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 0x0000_0006;
 
-/// Host-side launch attributes for Blackwell Programmatic Dependent Launch (PDL) passed to
-/// `cuLaunchKernelEx` via `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PdlLaunchAttrs {
     pub attribute_id: u32,
@@ -423,20 +396,14 @@ impl PdlLaunchAttrs {
     }
 }
 
-/// Hardware cache eviction policy matching CUDA Driver API's `CUaccessProperty`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum L2CachePolicy {
-    /// Standard LRU/normal L2 cache residency (`CU_ACCESS_PROPERTY_NORMAL`).
     Normal = 0,
-    /// Streaming evict-first policy (`CU_ACCESS_PROPERTY_STREAMING`) so one-shot streaming reads
-    /// and writes never evict pinned hot state.
     EvictFirst = 1,
-    /// Persisting L2 residency (`CU_ACCESS_PROPERTY_PERSISTING`).
     Persisting = 2,
 }
 
-/// Configured persisting L2 cache window for GB10 (`sm_121`, 24 MiB L2, 18 MiB max persisting).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct L2PersistenceWindow {
     pub base_ptr: u64,
@@ -447,9 +414,6 @@ pub struct L2PersistenceWindow {
 }
 
 impl L2PersistenceWindow {
-    /// Build a persisting L2 window clamped to an explicit `max_persisting_bytes` hardware limit,
-    /// clamping `hit_ratio` to `[0.0, 1.0]`, and setting `Persisting` hits with `Normal` misses
-    /// (avoiding `EvictFirst`, which degrades non-pinned KV/SSM/router reads on GB10).
     pub fn for_limit(
         base_ptr: u64,
         requested_bytes: usize,
@@ -470,8 +434,6 @@ impl L2PersistenceWindow {
         }
     }
 
-    /// Build a persisting L2 window sized to the ceiling of `profile` (e.g. 18 MiB on GB10 or
-    /// up to 64+ MiB on RTX 5090 so the full 30 MiB SSM recurrent state stays pinned in L2).
     pub fn for_profile(
         profile: &HardwareProfile,
         base_ptr: u64,
@@ -486,8 +448,6 @@ impl L2PersistenceWindow {
         )
     }
 
-    /// Build a GB10 persisting L2 window, clamping size to `GB10_MAX_PERSISTING_L2_BYTES` (18 MiB),
-    /// clamping `hit_ratio` to `[0.0, 1.0]`, and setting `Persisting` hits with `Normal` misses.
     pub fn for_gb10(base_ptr: u64, requested_bytes: usize, hit_ratio: f32) -> Self {
         Self::for_limit(
             base_ptr,
@@ -497,7 +457,6 @@ impl L2PersistenceWindow {
         )
     }
 
-    /// Return a copy of this window clamped to `max_persisting_bytes` and a valid `[0.0, 1.0]` ratio.
     pub fn clamped_to_limit(self, max_persisting_bytes: usize) -> Self {
         let num_bytes = self.num_bytes.min(max_persisting_bytes);
         Self {
@@ -513,18 +472,15 @@ impl L2PersistenceWindow {
         }
     }
 
-    /// Return a copy of this window clamped to GB10's 18 MiB persisting ceiling and valid ratio.
     pub fn clamped_for_gb10(self) -> Self {
         self.clamped_to_limit(GB10_MAX_PERSISTING_L2_BYTES)
     }
 }
 
-/// Clamp a requested persisting L2 window size to GB10's 18 MiB hardware ceiling.
 pub fn clamp_l2_window_bytes(requested_bytes: usize) -> usize {
     requested_bytes.min(GB10_MAX_PERSISTING_L2_BYTES)
 }
 
-/// Hardware properties exposed by a [`ComputeBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceProperties {
     pub name: String,
@@ -535,22 +491,13 @@ pub struct DeviceProperties {
     pub max_persisting_l2_bytes: usize,
     pub shared_mem_per_sm_bytes: usize,
     pub unified_memory: bool,
-    /// `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES` (`100`): GPU accesses
-    /// host `mmap` page tables directly via ATS (NVIDIA GB10 / Grace Blackwell).
     pub uses_host_page_tables: bool,
-    /// `CU_DEVICE_ATTRIBUTE_VIRTUAL_ADDRESS_MANAGEMENT_SUPPORTED` (`102`).
     pub vmm_supported: bool,
-    /// `CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED` (`141`): supports
-    /// `CU_MEM_LOCATION_TYPE_HOST_NUMA` zero-copy CPU+GPU VMM (~235 GB/s GPU / 110 GB/s CPU).
     pub host_numa_vmm_supported: bool,
-    /// `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED` (`103`): supports
-    /// `cuMemExportToShareableHandle` over POSIX FDs for VMM weight-keeper warm restarts.
     pub posix_fd_export_supported: bool,
 }
 
 impl DeviceProperties {
-    /// Derives a [`HardwareProfile`] tuned to this device's live compute capability, L2 capacity,
-    /// and discrete-vs-unified memory subsystem.
     pub fn hardware_profile(&self) -> HardwareProfile {
         HardwareProfile::from_cuda_props(
             self.sm_major,
@@ -563,7 +510,6 @@ impl DeviceProperties {
     }
 }
 
-/// Unified execution backend trait for Qwen4-35B-A3B fused kernels.
 pub trait ComputeBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn is_cuda(&self) -> bool;
@@ -620,7 +566,6 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<Vec<usize>>;
 }
 
-/// Always-available exact CPU reference backend for deterministic numerical TDD and non-CUDA hosts.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CpuBackend;
 
@@ -718,23 +663,40 @@ impl ComputeBackend for CpuBackend {
     }
 }
 
-/// Platform-independent 2 MiB VMM chunk planner for [`ElasticVmmKvPool`]: tracks a fixed virtual
-/// address reservation (preserving permanent pointers for CUDA graphs) and decides which 2 MiB
-/// physical chunks must be mapped on demand or unmapped to reclaim idle memory.
-/// Minimum 2 MiB page granularity for CUDA VMM huge-page TLB backing on Blackwell / GB10.
 pub const VMM_2MIB_GRANULARITY: usize = 2 * 1024 * 1024;
 
-/// Rounds `bytes` up to a multiple of `granularity.max(VMM_2MIB_GRANULARITY)` for 2 MiB VMM
-/// allocations (`cuMemCreate` + `cuMemAddressReserve`). Returns `None` on overflow.
 pub fn vmm_2mib_align_bytes(bytes: usize, granularity: usize) -> Option<usize> {
     let gran = granularity.max(VMM_2MIB_GRANULARITY);
     let rounded = bytes.max(1).checked_add(gran - 1)? / gran;
     rounded.checked_mul(gran)
 }
 
-/// Returns `true` when an allocation should use 2 MiB CUDA VMM backing to reduce GPU TLB pressure
-/// (requires driver VMM support and an allocation of at least 2 MiB so tiny control/flag buffers
-/// do not waste 2 MiB padding).
+pub const VMM_MAP_BATCH_BYTES: usize = 256 * 1024 * 1024;
+
+pub fn vmm_map_batches(
+    start_chunk: usize,
+    end_chunk: usize,
+    max_chunks: usize,
+) -> Vec<(usize, usize)> {
+    let max = max_chunks.max(1);
+    let mut out = Vec::new();
+    let mut cur = start_chunk;
+    while cur < end_chunk {
+        let want = (end_chunk - cur).min(max);
+        out.push((cur, want));
+        cur += want;
+    }
+    out
+}
+
+pub fn vmm_reclaim_full_batches(mappings: &[(usize, usize)], keep_chunk: usize) -> usize {
+    mappings
+        .iter()
+        .rev()
+        .take_while(|&&(start, _)| start >= keep_chunk)
+        .count()
+}
+
 pub fn should_use_2mib_vmm_backing(bytes: usize, vmm_supported: bool) -> bool {
     vmm_supported && bytes >= VMM_2MIB_GRANULARITY
 }
@@ -762,10 +724,6 @@ impl ElasticVmmChunkPlan {
         }
     }
 
-    /// Reserves `elastic_bytes` rounded up to `granularity` for on-demand elastic KV pages PLUS
-    /// one permanently mapped tail chunk at `[total_chunks * gran .. (total_chunks + 1) * gran)`
-    /// for padded CUDA graph dummy KV pages (`dummy_kv_page_id`), keeping the tail disjoint from
-    /// elastic growth and idle reclamation.
     pub fn new_with_pinned_tail(
         elastic_bytes: usize,
         granularity: usize,
@@ -792,8 +750,6 @@ impl ElasticVmmChunkPlan {
             .saturating_mul(self.granularity)
     }
 
-    /// Returns the half-open chunk range `start..end` that must be newly mapped so `[0..needed_bytes)`
-    /// is physically backed, or `None` if already covered.
     pub fn chunks_to_map_for(&self, needed_bytes: usize) -> Option<std::ops::Range<usize>> {
         let target = needed_bytes
             .div_ceil(self.granularity)
@@ -802,8 +758,6 @@ impl ElasticVmmChunkPlan {
         (target > self.mapped_chunks).then_some(self.mapped_chunks..target)
     }
 
-    /// Returns the half-open chunk range `target..mapped_chunks` that can be unmapped to reclaim
-    /// idle physical memory above `active_bytes` (never dropping below `min_resident_chunks`).
     pub fn chunks_to_reclaim_above(&self, active_bytes: usize) -> Option<std::ops::Range<usize>> {
         let keep = active_bytes
             .div_ceil(self.granularity)
@@ -813,8 +767,6 @@ impl ElasticVmmChunkPlan {
     }
 }
 
-/// Spatial SM partition plan for CUDA Green Contexts (`exp-035` 1.90x compute/BW overlap on
-/// 48-SM GB10: 32 SMs for compute-bound ViT / QSA prefill + 16 SMs for BW-bound decode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GreenContextPartitionPlan {
     pub compute_sms: u32,
@@ -822,15 +774,11 @@ pub struct GreenContextPartitionPlan {
 }
 
 impl GreenContextPartitionPlan {
-    /// Plans a compute + decode SM split for `sm_count` (returns `None` on `< 16` SMs).
-    /// On 48-SM GB10, returns `32-SM` compute + `16-SM` decode (`exp-036`: 4-16 SMs saturate the
-    /// full 242-252 GB/s LPDDR5X bus).
     pub fn for_sm_count(sm_count: usize) -> Option<Self> {
         if sm_count < 16 {
             return None;
         }
         let decode_sms = (sm_count / 3).clamp(8, 32) as u32;
-        // Align to 8 SMs for Blackwell SM partition granularity.
         let decode_sms = (decode_sms / 8).max(1) * 8;
         let compute_sms = (sm_count as u32).saturating_sub(decode_sms);
         (compute_sms >= 8 && decode_sms >= 8).then_some(Self {
@@ -840,10 +788,6 @@ impl GreenContextPartitionPlan {
     }
 }
 
-/// Strict safety gate for CUDA Green Context spatial partitioning:
-/// - Requires explicit runtime opt-in (`QWEN4_GREEN_CTX_OVERLAP=1`).
-/// - Forbidden whenever any participating kernel retains a 128-CTA spinlock (deadlock risk).
-/// - Forbidden during BW-bound prefill MoE (`lanes_vmm_sweep.csv`: BW+BW contention hurts 3.3x).
 pub fn should_enable_green_context_overlap(
     flag_enabled: bool,
     sm_count: usize,
@@ -856,17 +800,10 @@ pub fn should_enable_green_context_overlap(
         && GreenContextPartitionPlan::for_sm_count(sm_count).is_some()
 }
 
-/// CUDA primary context scheduling flags (`CUctx_flags`).
 pub const CU_CTX_SCHED_SPIN: u32 = 0x01;
 pub const CU_CTX_SCHED_YIELD: u32 = 0x02;
 pub const CU_CTX_SCHED_BLOCKING_SYNC: u32 = 0x04;
 
-/// Resolves the CUDA primary-context sync scheduling flag.
-///
-/// On integrated unified-memory SoCs (such as GB10 Spark), the GPU worker is pinned onto an
-/// isolated P-core with zero peer threads in its runqueue, so `CU_CTX_SCHED_YIELD` returns
-/// immediately in a 3.9 GHz spin loop. Defaulting to `CU_CTX_SCHED_BLOCKING_SYNC` lets the
-/// core sleep in WFI during 10-20 ms decode and 50-500 ms prefill waits (~3-5 W SoC savings).
 pub fn resolve_cuda_ctx_sched_flag(
     integrated: bool,
     sched_mode_env: Option<&str>,
@@ -982,8 +919,6 @@ mod cuda_impl {
         _pad: [u64; 8],
     }
 
-    /// CUDA Driver API `CUlaunchAttribute` (`#[repr(C)]`, 72 bytes on 64-bit targets) used by
-    /// `cuLaunchKernelEx` to pass PDL stream serialization attributes.
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct CudaLaunchAttribute {
@@ -994,8 +929,6 @@ mod cuda_impl {
 
     impl CudaLaunchAttribute {
         pub fn from_pdl(attrs: PdlLaunchAttrs) -> Self {
-            // Zero-initialize the entire 64-byte union before setting the active field so no
-            // uninitialized padding bytes cross the CUDA Driver FFI boundary.
             let mut value = CuLaunchAttributeValue { _pad: [0; 8] };
             value.programmatic_stream_serialization_allowed = attrs.raw_value() as c_int;
             Self {
@@ -1010,8 +943,6 @@ mod cuda_impl {
         }
 
         pub fn programmatic_stream_serialization_allowed(self) -> i32 {
-            // SAFETY: `CudaLaunchAttribute` is always constructed with the
-            // `programmatic_stream_serialization_allowed` field initialized.
             unsafe { self.value.programmatic_stream_serialization_allowed }
         }
     }
@@ -1086,7 +1017,6 @@ mod cuda_impl {
     type CuGreenCtx = *mut c_void;
     type CuDevResourceDesc = *mut c_void;
 
-    /// Exact CUDA 13.0 `CUdevResource` C ABI (`type` + `_internal_padding[92]` + `_oversize[48]` = 144 B).
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct CuDevResource {
@@ -1142,7 +1072,6 @@ mod cuda_impl {
     }
 
     impl PdlLaunchAttrs {
-        /// Build a `#[repr(C)]` CUDA `CUlaunchAttribute` ready for `cuLaunchKernelEx`.
         pub fn to_cuda_launch_attribute(self) -> CudaLaunchAttribute {
             CudaLaunchAttribute::from_pdl(self)
         }
@@ -1182,6 +1111,8 @@ mod cuda_impl {
     type FnCuMemcpyHtoDAsync =
         unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult;
     type FnCuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult;
+    type FnCuMemcpyDtoHAsync =
+        unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
     type FnCuMemsetD8 = unsafe extern "C" fn(CuDevicePtr, u8, usize) -> CuResult;
     type FnCuMemsetD8Async = unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult;
     type CuGraph = *mut c_void;
@@ -1249,14 +1180,12 @@ mod cuda_impl {
         let c_name = CString::new(name).map_err(|_| {
             KernelError::InvalidArgument(format!("symbol name contains NUL: {name}"))
         })?;
-        // SAFETY: `lib` is a valid dlopen handle and `c_name` is a NUL-terminated symbol name.
         let sym = unsafe { libc::dlsym(lib, c_name.as_ptr()) };
         if sym.is_null() {
             return Err(KernelError::CudaUnavailable(format!(
                 "missing symbol `{name}` in shared library"
             )));
         }
-        // SAFETY: `T` is a C function pointer matching the requested CUDA/cuBLASLt symbol ABI.
         Ok(unsafe { std::mem::transmute_copy(&sym) })
     }
 
@@ -1265,7 +1194,6 @@ mod cuda_impl {
             let Ok(c_path) = CString::new(candidate) else {
                 continue;
             };
-            // SAFETY: `c_path` is a valid NUL-terminated library soname.
             let handle =
                 unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
             if !handle.is_null() {
@@ -1307,6 +1235,7 @@ mod cuda_impl {
         cu_memcpy_htod: FnCuMemcpyHtoD,
         cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
         cu_memcpy_dtoh: FnCuMemcpyDtoH,
+        cu_memcpy_dtoh_async: Option<FnCuMemcpyDtoHAsync>,
         cu_memset_d8: FnCuMemsetD8,
         cu_memset_d8_async: FnCuMemsetD8Async,
         cu_stream_begin_capture: FnCuStreamBeginCapture,
@@ -1340,9 +1269,7 @@ mod cuda_impl {
         cu_green_ctx_stream_create: Option<FnCuGreenCtxStreamCreate>,
     }
 
-    // SAFETY: Function pointers inside `libcuda.so` are immutable process-global addresses.
     unsafe impl Send for CudaDriverApi {}
-    // SAFETY: CUDA Driver API calls are thread-safe once a context is current.
     unsafe impl Sync for CudaDriverApi {}
 
     struct DlHandleGuard(*mut c_void);
@@ -1358,7 +1285,6 @@ mod cuda_impl {
     impl Drop for DlHandleGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: `self.0` was opened by `dlopen` and has not been transferred.
                 unsafe {
                     libc::dlclose(self.0);
                 }
@@ -1370,7 +1296,6 @@ mod cuda_impl {
         fn load() -> Result<Self> {
             let guard = DlHandleGuard(open_any_library(&["libcuda.so.1", "libcuda.so"])?);
             let lib = guard.0;
-            // SAFETY: Symbols correspond to the standard CUDA 13.0 Driver API ABI.
             let api = unsafe {
                 Self {
                     lib_handle: lib,
@@ -1422,6 +1347,9 @@ mod cuda_impl {
                         .or_else(|_| load_symbol(lib, "cuMemcpyHtoDAsync"))?,
                     cu_memcpy_dtoh: load_symbol(lib, "cuMemcpyDtoH_v2")
                         .or_else(|_| load_symbol(lib, "cuMemcpyDtoH"))?,
+                    cu_memcpy_dtoh_async: load_symbol(lib, "cuMemcpyDtoHAsync_v2")
+                        .or_else(|_| load_symbol(lib, "cuMemcpyDtoHAsync"))
+                        .ok(),
                     cu_memset_d8: load_symbol(lib, "cuMemsetD8_v2")
                         .or_else(|_| load_symbol(lib, "cuMemsetD8"))?,
                     cu_memset_d8_async: load_symbol(lib, "cuMemsetD8Async")?,
@@ -1483,7 +1411,6 @@ mod cuda_impl {
     impl Drop for CudaDriverApi {
         fn drop(&mut self) {
             if !self.lib_handle.is_null() {
-                // SAFETY: `self.lib_handle` was opened by `dlopen` and is closed once on drop.
                 unsafe {
                     libc::dlclose(self.lib_handle);
                 }
@@ -1497,9 +1424,7 @@ mod cuda_impl {
         destroy: FnCublasLtDestroy,
     }
 
-    // SAFETY: cuBLASLt handle is owned exclusively by `CudaBackend` and used with external sync.
     unsafe impl Send for CublasLtApi {}
-    // SAFETY: Access to the raw handle is read-only metadata or synchronized via CUDA streams.
     unsafe impl Sync for CublasLtApi {}
 
     impl CublasLtApi {
@@ -1510,12 +1435,9 @@ mod cuda_impl {
                 "libcublasLt.so",
             ])?);
             let lib = guard.0;
-            // SAFETY: Symbols match NVIDIA cuBLASLt 13.0 C ABI.
             let create: FnCublasLtCreate = unsafe { load_symbol(lib, "cublasLtCreate")? };
-            // SAFETY: Symbols match NVIDIA cuBLASLt 13.0 C ABI.
             let destroy: FnCublasLtDestroy = unsafe { load_symbol(lib, "cublasLtDestroy")? };
             let mut handle: CublasLtHandle = ptr::null_mut();
-            // SAFETY: `handle` points to valid stack storage.
             check_cublas("cublasLtCreate", unsafe { create(&mut handle) })?;
             Ok(Self {
                 lib_handle: guard.into_raw(),
@@ -1532,13 +1454,11 @@ mod cuda_impl {
     impl Drop for CublasLtApi {
         fn drop(&mut self) {
             if !self.handle.is_null() {
-                // SAFETY: `self.handle` was created by `cublasLtCreate`.
                 unsafe {
                     let _ = (self.destroy)(self.handle);
                 }
             }
             if !self.lib_handle.is_null() {
-                // SAFETY: `self.lib_handle` was opened by `dlopen`.
                 unsafe {
                     libc::dlclose(self.lib_handle);
                 }
@@ -1546,8 +1466,6 @@ mod cuda_impl {
         }
     }
 
-    /// Descriptor connecting our `sm_121` PTX kernels to `NVIDIA/cuda-rust` (`cutile-rs`) tile
-    /// scheduling metadata.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct CuTileKernelSpec {
         pub entry: &'static str,
@@ -1558,8 +1476,6 @@ mod cuda_impl {
         pub swizzle_group_m: u32,
     }
 
-    /// Unified-memory buffer allocated via `cuMemAllocManaged` for zero-copy host/GPU access on
-    /// GB10's 121 GiB unified LPDDR5X subsystem.
     pub struct ManagedBuffer<T: bytemuck::Pod> {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
@@ -1568,9 +1484,7 @@ mod cuda_impl {
         _marker: PhantomData<T>,
     }
 
-    // SAFETY: Unified memory pointer can be transferred across threads when uniquely owned.
     unsafe impl<T: bytemuck::Pod + Send> Send for ManagedBuffer<T> {}
-    // SAFETY: Shared references only permit immutable slice views.
     unsafe impl<T: bytemuck::Pod + Sync> Sync for ManagedBuffer<T> {}
 
     impl<T: bytemuck::Pod> ManagedBuffer<T> {
@@ -1590,8 +1504,6 @@ mod cuda_impl {
             if self.len == 0 {
                 return &[];
             }
-            // SAFETY: `self.ptr` was allocated via `cuMemAllocManaged` with `CU_MEM_ATTACH_GLOBAL`
-            // for `self.len * size_of::<T>()` bytes and zero-initialized.
             unsafe { std::slice::from_raw_parts(self.ptr as *const T, self.len) }
         }
 
@@ -1599,7 +1511,6 @@ mod cuda_impl {
             if self.len == 0 {
                 return &mut [];
             }
-            // SAFETY: `&mut self` guarantees exclusive host access to the managed allocation.
             unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut T, self.len) }
         }
     }
@@ -1607,7 +1518,6 @@ mod cuda_impl {
     impl<T: bytemuck::Pod> Drop for ManagedBuffer<T> {
         fn drop(&mut self) {
             if self.ptr != 0 {
-                // SAFETY: Best-effort bind context and free `self.ptr` allocated by `cuMemAllocManaged`.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_mem_free)(self.ptr);
@@ -1616,9 +1526,6 @@ mod cuda_impl {
         }
     }
 
-    /// Architecture A: Zero-Copy `HOST_NUMA` VMM buffer accessible simultaneously from BOTH the
-    /// Grace/Arm CPU (~110 GB/s) and Blackwell GPU (~235 GB/s on GB10) with zero copy-engine
-    /// transfers, zero `cudaMallocManaged` page migration, and zero hardware compression overhead.
     pub struct HostNumaVmmBuffer {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
@@ -1628,7 +1535,6 @@ mod cuda_impl {
         logical_bytes: usize,
     }
 
-    // SAFETY: `HostNumaVmmBuffer` owns a unique VMM reservation + physical handle freed once on drop.
     unsafe impl Send for HostNumaVmmBuffer {}
     unsafe impl Sync for HostNumaVmmBuffer {}
 
@@ -1653,7 +1559,6 @@ mod cuda_impl {
             if self.logical_bytes == 0 {
                 return &[];
             }
-            // SAFETY: `self.va_ptr` is mapped with `HOST_NUMA` read-write access for `mapped_bytes >= logical_bytes`.
             unsafe { std::slice::from_raw_parts(self.va_ptr as *const u8, self.logical_bytes) }
         }
 
@@ -1661,7 +1566,6 @@ mod cuda_impl {
             if self.logical_bytes == 0 {
                 return &mut [];
             }
-            // SAFETY: `&mut self` guarantees exclusive host access to the mapped VMM region.
             unsafe { std::slice::from_raw_parts_mut(self.va_ptr as *mut u8, self.logical_bytes) }
         }
     }
@@ -1669,7 +1573,6 @@ mod cuda_impl {
     impl Drop for HostNumaVmmBuffer {
         fn drop(&mut self) {
             if self.va_ptr != 0 && self.mapped_bytes > 0 {
-                // SAFETY: Reverses `cuMemMap`, `cuMemRelease`, and `cuMemAddressFree` once on drop.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     if let Some(unmap) = self.driver.cu_mem_unmap {
@@ -1686,9 +1589,6 @@ mod cuda_impl {
         }
     }
 
-    /// Unified buffer that uses zero-copy `HOST_NUMA` VMM (~235 GB/s GPU / 110 GB/s CPU) on GB10
-    /// and standard `DeviceBuffer` on discrete GPUs, allowing per-step metadata and readbacks to
-    /// bypass the 53 GB/s copy engine automatically on UMA SoCs.
     pub enum UmaDeviceOrVmmBuffer {
         HostNumaVmm(HostNumaVmmBuffer),
         Device(DeviceBuffer),
@@ -1728,10 +1628,6 @@ mod cuda_impl {
         }
     }
 
-    /// 2 MiB CUDA Virtual Memory Management (VMM) device buffer supporting both:
-    /// - Architecture F POSIX FD export/import (`CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`) for
-    ///   sub-second `.q4bin` weight handoff via `qwen4_weight_keeper`, and
-    /// - Elastic multi-chunk growth via [`Self::grow`] without copying existing device pages.
     pub struct VmmDeviceBuffer {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
@@ -1744,9 +1640,7 @@ mod cuda_impl {
         posix_exportable: bool,
     }
 
-    // SAFETY: `VmmDeviceBuffer` uniquely owns its VA reservation and physical VMM handles.
     unsafe impl Send for VmmDeviceBuffer {}
-    // SAFETY: Device pointer reads are synchronized externally via CUDA streams.
     unsafe impl Sync for VmmDeviceBuffer {}
 
     impl VmmDeviceBuffer {
@@ -1774,8 +1668,6 @@ mod cuda_impl {
             self.posix_exportable
         }
 
-        /// Exports the physical VMM allocation handle as a Linux POSIX file descriptor
-        /// (`cuMemExportToShareableHandle`, ~0.075 ms on GB10). Caller owns the returned FD.
         pub fn export_posix_fd(&self) -> Result<i32> {
             if !self.posix_exportable || self.chunks.len() != 1 {
                 return Err(KernelError::CudaUnavailable(
@@ -1792,7 +1684,6 @@ mod cuda_impl {
             })?;
             let mut fd: c_int = -1;
             let handle = self.chunks[0].1;
-            // SAFETY: For `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, `shareableHandle` is `*mut c_int`.
             check_cu("cuMemExportToShareableHandle", unsafe {
                 export_fn(
                     ptr::from_mut(&mut fd).cast::<c_void>(),
@@ -1804,7 +1695,6 @@ mod cuda_impl {
             Ok(fd)
         }
 
-        /// Elastically backs additional 2 MiB physical chunks so `[0..target_bytes)` is mapped.
         pub fn grow(&mut self, target_bytes: usize) -> Result<usize> {
             let Some(delta) = self.plan.growth_bytes_needed(self.mapped_bytes, target_bytes) else {
                 return Err(KernelError::OutOfBounds {
@@ -1846,7 +1736,6 @@ mod cuda_impl {
                 },
             };
             let mut handle: CuMemGenericAllocationHandle = 0;
-            // SAFETY: `prop` matches CUDA VMM `CUmemAllocationProp` ABI; `delta` is granularity-aligned.
             check_cu("cuMemCreate", unsafe { cu_create(&mut handle, delta, &prop, 0) })?;
             let map_addr = self.va_ptr + self.mapped_bytes as u64;
             if let Err(err) = check_cu("cuMemMap", unsafe { cu_map(map_addr, delta, 0, handle, 0) })
@@ -1884,7 +1773,6 @@ mod cuda_impl {
             if self.va_ptr == 0 {
                 return;
             }
-            // SAFETY: Reverses `cuMemMap`, `cuMemRelease`, and `cuMemAddressFree` once on drop.
             unsafe {
                 let _ = (self.driver.cu_ctx_set_current)(self.context);
                 if let (Some(cu_unmap), Some(cu_release)) =
@@ -1904,20 +1792,22 @@ mod cuda_impl {
         }
     }
 
-    /// Architecture F: Elastic 2 MiB VMM KV cache pool with a fixed virtual address reservation
-    /// (`cuMemAddressReserve`) so CUDA graphs keep permanent virtual pointers while idle physical
-    /// 2 MiB chunks are unmapped and released on demand (reclaiming 5-8 GiB of idle unified memory).
     pub struct ElasticVmmKvPool {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
         device: CuDevice,
         va_base: CuDevicePtr,
         plan: ElasticVmmChunkPlan,
-        handles: Vec<CuMemGenericAllocationHandle>,
+        mappings: Vec<VmmMapping>,
         pinned_tail_handle: Option<CuMemGenericAllocationHandle>,
     }
 
-    // SAFETY: `ElasticVmmKvPool` uniquely owns its fixed VA reservation and chunk handles.
+    struct VmmMapping {
+        start_chunk: usize,
+        chunk_count: usize,
+        handle: CuMemGenericAllocationHandle,
+    }
+
     unsafe impl Send for ElasticVmmKvPool {}
     unsafe impl Sync for ElasticVmmKvPool {}
 
@@ -1938,8 +1828,6 @@ mod cuda_impl {
             self.plan.granularity
         }
 
-        /// Ensures at least `needed_bytes` from `va_base` are physically mapped in 2 MiB chunks.
-        /// Returns the number of newly mapped bytes.
         pub fn ensure_mapped(&mut self, needed_bytes: usize) -> Result<usize> {
             let Some(range) = self.plan.chunks_to_map_for(needed_bytes) else {
                 return Ok(0);
@@ -1980,39 +1868,41 @@ mod cuda_impl {
                 flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
             };
             let gran = self.plan.granularity;
+            let max_chunks = (VMM_MAP_BATCH_BYTES / gran).max(1);
             let mut added = 0usize;
-            for chunk_idx in range {
+            for (start_chunk, chunk_count) in vmm_map_batches(range.start, range.end, max_chunks) {
+                let bytes = chunk_count * gran;
                 let mut handle: CuMemGenericAllocationHandle = 0;
-                // SAFETY: `prop` is zero-initialized with compression disabled and valid device id.
-                check_cu("cuMemCreate", unsafe { create_fn(&mut handle, gran, &prop, 0) })?;
-                let chunk_va = self.va_base + (chunk_idx * gran) as u64;
-                if let Err(err) = check_cu("cuMemMap", unsafe { map_fn(chunk_va, gran, 0, handle, 0) }) {
+                check_cu("cuMemCreate", unsafe { create_fn(&mut handle, bytes, &prop, 0) })?;
+                let chunk_va = self.va_base + (start_chunk * gran) as u64;
+                if let Err(err) = check_cu("cuMemMap", unsafe { map_fn(chunk_va, bytes, 0, handle, 0) }) {
                     unsafe {
                         let _ = release_fn(handle);
                     }
                     return Err(err);
                 }
                 if let Err(err) =
-                    check_cu("cuMemSetAccess", unsafe { access_fn(chunk_va, gran, &access, 1) })
+                    check_cu("cuMemSetAccess", unsafe { access_fn(chunk_va, bytes, &access, 1) })
                 {
                     unsafe {
                         if let Some(unmap_fn) = self.driver.cu_mem_unmap {
-                            let _ = unmap_fn(chunk_va, gran);
+                            let _ = unmap_fn(chunk_va, bytes);
                         }
                         let _ = release_fn(handle);
                     }
                     return Err(err);
                 }
-                self.handles.push(handle);
-                self.plan.mapped_chunks += 1;
-                added += gran;
+                self.mappings.push(VmmMapping {
+                    start_chunk,
+                    chunk_count,
+                    handle,
+                });
+                self.plan.mapped_chunks += chunk_count;
+                added += bytes;
             }
             Ok(added)
         }
 
-        /// Unmaps and releases idle physical 2 MiB chunks above `active_bytes` (never below
-        /// `min_resident_chunks`), keeping `va_base` unchanged so captured CUDA graphs remain valid.
-        /// Returns the number of reclaimed physical bytes.
         pub fn reclaim_idle_above(&mut self, active_bytes: usize) -> Result<usize> {
             let Some(range) = self.plan.chunks_to_reclaim_above(active_bytes) else {
                 return Ok(0);
@@ -2028,16 +1918,28 @@ mod cuda_impl {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
             let gran = self.plan.granularity;
+            let keep_chunk = range.start;
+            let spans: Vec<(usize, usize)> = self
+                .mappings
+                .iter()
+                .map(|m| (m.start_chunk, m.chunk_count))
+                .collect();
+            let to_drop = vmm_reclaim_full_batches(&spans, keep_chunk);
             let mut reclaimed = 0usize;
-            for chunk_idx in range.rev() {
-                let chunk_va = self.va_base + (chunk_idx * gran) as u64;
-                // SAFETY: `chunk_idx` was previously mapped at `chunk_va` with size `gran`.
-                check_cu("cuMemUnmap", unsafe { unmap_fn(chunk_va, gran) })?;
-                if let Some(handle) = self.handles.pop() {
-                    check_cu("cuMemRelease", unsafe { release_fn(handle) })?;
-                }
-                self.plan.mapped_chunks -= 1;
-                reclaimed += gran;
+            for _ in 0..to_drop {
+                let Some(last) = self.mappings.last() else {
+                    break;
+                };
+                let start = last.start_chunk;
+                let old_count = last.chunk_count;
+                let old_handle = last.handle;
+                let old_bytes = old_count * gran;
+                let old_va = self.va_base + (start * gran) as u64;
+                check_cu("cuMemUnmap", unsafe { unmap_fn(old_va, old_bytes) })?;
+                self.mappings.pop();
+                self.plan.mapped_chunks -= old_count;
+                check_cu("cuMemRelease", unsafe { release_fn(old_handle) })?;
+                reclaimed += old_bytes;
             }
             Ok(reclaimed)
         }
@@ -2046,17 +1948,17 @@ mod cuda_impl {
     impl Drop for ElasticVmmKvPool {
         fn drop(&mut self) {
             if self.va_base != 0 {
-                // SAFETY: Unmaps every live chunk, releases every handle, and frees the VA range.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let gran = self.plan.granularity;
-                    for (idx, handle) in self.handles.drain(..).enumerate() {
-                        let chunk_va = self.va_base + (idx * gran) as u64;
+                    for mapping in self.mappings.drain(..) {
+                        let bytes = mapping.chunk_count * gran;
+                        let chunk_va = self.va_base + (mapping.start_chunk * gran) as u64;
                         if let Some(unmap_fn) = self.driver.cu_mem_unmap {
-                            let _ = unmap_fn(chunk_va, gran);
+                            let _ = unmap_fn(chunk_va, bytes);
                         }
                         if let Some(release_fn) = self.driver.cu_mem_release {
-                            let _ = release_fn(handle);
+                            let _ = release_fn(mapping.handle);
                         }
                     }
                     if let (Some(tail_off), Some(handle)) =
@@ -2078,9 +1980,6 @@ mod cuda_impl {
         }
     }
 
-    /// Spatially partitioned CUDA 13.0 Green Context pair (`compute_ctx` for 32-SM ViT/QSA
-    /// prefill + `decode_ctx` for 16-SM BW-bound decode) with dedicated non-blocking streams.
-    /// Streams are always destroyed before their owning Green Contexts per CUDA 13.0 rules.
     pub struct CudaGreenContextPair {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
@@ -2092,7 +1991,6 @@ mod cuda_impl {
         decode_sms: u32,
     }
 
-    // SAFETY: Green Context and stream handles are uniquely owned and destroyed once on drop.
     unsafe impl Send for CudaGreenContextPair {}
     unsafe impl Sync for CudaGreenContextPair {}
 
@@ -2116,7 +2014,6 @@ mod cuda_impl {
 
     impl Drop for CudaGreenContextPair {
         fn drop(&mut self) {
-            // SAFETY: Destroys streams first, then green contexts, matching CUDA 13.0 contract.
             unsafe {
                 let _ = (self.driver.cu_ctx_set_current)(self.context);
                 if !self.compute_stream.is_null() {
@@ -2137,7 +2034,6 @@ mod cuda_impl {
         }
     }
 
-    /// Raw GPU device memory allocation (`cuMemAlloc_v2`) with explicit host<->device copies.
     pub struct DeviceBuffer {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
@@ -2146,7 +2042,6 @@ mod cuda_impl {
         vmm_backing: Option<VmmDeviceBuffer>,
     }
 
-    // SAFETY: `DeviceBuffer` owns a unique GPU allocation freed once on drop.
     unsafe impl Send for DeviceBuffer {}
     unsafe impl Sync for DeviceBuffer {}
 
@@ -2174,11 +2069,9 @@ mod cuda_impl {
             if src.is_empty() {
                 return Ok(());
             }
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            // SAFETY: `self.ptr` holds at least `src.len()` bytes of valid device memory.
             check_cu("cuMemcpyHtoD_v2", unsafe {
                 (self.driver.cu_memcpy_htod)(self.ptr, src.as_ptr().cast(), src.len())
             })
@@ -2198,11 +2091,9 @@ mod cuda_impl {
             if src.is_empty() {
                 return Ok(());
             }
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            // SAFETY: `[self.ptr + dst_offset .. self.ptr + end]` is within allocation bounds.
             check_cu("cuMemcpyHtoD_v2", unsafe {
                 (self.driver.cu_memcpy_htod)(
                     self.ptr + dst_offset as u64,
@@ -2223,13 +2114,46 @@ mod cuda_impl {
             if dst.is_empty() {
                 return Ok(());
             }
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            // SAFETY: `self.ptr` holds at least `dst.len()` bytes of valid device memory.
             check_cu("cuMemcpyDtoH_v2", unsafe {
                 (self.driver.cu_memcpy_dtoh)(dst.as_mut_ptr().cast(), self.ptr, dst.len())
+            })
+        }
+
+        /// # Safety
+        /// `dst_pinned` must be valid page-locked memory kept alive until `stream` completes, and `stream` must belong to this context.
+        pub unsafe fn copy_to_host_async(
+            &self,
+            dst_pinned: &mut [u8],
+            stream: *mut c_void,
+        ) -> Result<()> {
+            if dst_pinned.len() > self.bytes {
+                return Err(KernelError::OutOfBounds {
+                    name: "DeviceBuffer::copy_to_host_async",
+                    index: dst_pinned.len(),
+                    limit: self.bytes,
+                });
+            }
+            if dst_pinned.is_empty() {
+                return Ok(());
+            }
+            let Some(dtoh_async) = self.driver.cu_memcpy_dtoh_async else {
+                return Err(KernelError::CudaUnavailable(
+                    "cuMemcpyDtoHAsync_v2 symbol unavailable".into(),
+                ));
+            };
+            check_cu("cuCtxSetCurrent", unsafe {
+                (self.driver.cu_ctx_set_current)(self.context)
+            })?;
+            check_cu("cuMemcpyDtoHAsync_v2", unsafe {
+                dtoh_async(
+                    dst_pinned.as_mut_ptr().cast(),
+                    self.ptr,
+                    dst_pinned.len(),
+                    stream,
+                )
             })
         }
     }
@@ -2237,11 +2161,9 @@ mod cuda_impl {
     impl Drop for DeviceBuffer {
         fn drop(&mut self) {
             if self.vmm_backing.is_some() {
-                // Physical handles and VA reservation are released cleanly by `VmmDeviceBuffer::drop`.
                 return;
             }
             if self.ptr != 0 {
-                // SAFETY: Best-effort bind context and free `self.ptr` allocated by `cuMemAlloc_v2`.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_mem_free)(self.ptr);
@@ -2250,7 +2172,6 @@ mod cuda_impl {
         }
     }
 
-    /// Page-locked host buffer allocated via `cuMemHostAlloc` for maximum PCIe 5.0 async HtoD DMA.
     pub struct PinnedHostBuffer {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
@@ -2258,9 +2179,7 @@ mod cuda_impl {
         len: usize,
     }
 
-    // SAFETY: `PinnedHostBuffer` uniquely owns its page-locked host allocation.
     unsafe impl Send for PinnedHostBuffer {}
-    // SAFETY: Shared references only expose immutable slices.
     unsafe impl Sync for PinnedHostBuffer {}
 
     impl PinnedHostBuffer {
@@ -2284,7 +2203,6 @@ mod cuda_impl {
             if self.len == 0 {
                 return &[];
             }
-            // SAFETY: `self.ptr` is a valid page-locked host allocation of `self.len` bytes.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
 
@@ -2292,7 +2210,6 @@ mod cuda_impl {
             if self.len == 0 {
                 return &mut [];
             }
-            // SAFETY: Unique `&mut self` grants exclusive host write access to `self.len` bytes.
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
     }
@@ -2312,7 +2229,6 @@ mod cuda_impl {
     impl Drop for PinnedHostBuffer {
         fn drop(&mut self) {
             if !self.ptr.is_null() {
-                // SAFETY: Best-effort bind context and free `self.ptr` allocated via `cuMemHostAlloc`.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_mem_free_host)(self.ptr.cast());
@@ -2321,10 +2237,6 @@ mod cuda_impl {
         }
     }
 
-    /// Zero-copy host-mapped pinned buffer allocated with
-    /// `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP` and mapped via
-    /// `cuMemHostGetDevicePointer_v2`, so the GPU can publish verify/token outputs directly into
-    /// host-readable RAM via `st.release.sys.global.u32` with minimal CPU-GPU sync latency.
     pub struct PinnedMappedBuffer {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
@@ -2333,9 +2245,7 @@ mod cuda_impl {
         len: usize,
     }
 
-    // SAFETY: `PinnedMappedBuffer` uniquely owns its page-locked mapped host allocation.
     unsafe impl Send for PinnedMappedBuffer {}
-    // SAFETY: Atomic/read-only accessors are safe across threads with proper GPU release/acquire ordering.
     unsafe impl Sync for PinnedMappedBuffer {}
 
     impl PinnedMappedBuffer {
@@ -2363,7 +2273,6 @@ mod cuda_impl {
             if self.len == 0 {
                 return &[];
             }
-            // SAFETY: `self.host_ptr` is a valid page-locked host allocation of `self.len` bytes.
             unsafe { std::slice::from_raw_parts(self.host_ptr, self.len) }
         }
 
@@ -2371,11 +2280,9 @@ mod cuda_impl {
             if self.len == 0 {
                 return &mut [];
             }
-            // SAFETY: Unique `&mut self` grants exclusive host write access to `self.len` bytes.
             unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.len) }
         }
 
-        /// Acquire-ordered 32-bit host read pairing with GPU `st.release.sys.global.u32`.
         pub fn read_u32_acquire(&self, byte_offset: usize) -> Result<u32> {
             if !byte_offset.is_multiple_of(4) || byte_offset.saturating_add(4) > self.len {
                 return Err(KernelError::OutOfBounds {
@@ -2384,14 +2291,12 @@ mod cuda_impl {
                     limit: self.len,
                 });
             }
-            // SAFETY: Range and 4-byte alignment verified above on a live host-mapped allocation.
             let atom = unsafe {
                 &*(self.host_ptr.add(byte_offset) as *const std::sync::atomic::AtomicU32)
             };
             Ok(atom.load(std::sync::atomic::Ordering::Acquire))
         }
 
-        /// Release-ordered 32-bit host write visible to GPU kernels reading `device_ptr()`.
         pub fn write_u32_release(&mut self, byte_offset: usize, val: u32) -> Result<()> {
             if !byte_offset.is_multiple_of(4) || byte_offset.saturating_add(4) > self.len {
                 return Err(KernelError::OutOfBounds {
@@ -2400,7 +2305,6 @@ mod cuda_impl {
                     limit: self.len,
                 });
             }
-            // SAFETY: Range and 4-byte alignment verified above on a live host-mapped allocation.
             let atom = unsafe {
                 &*(self.host_ptr.add(byte_offset) as *const std::sync::atomic::AtomicU32)
             };
@@ -2412,7 +2316,6 @@ mod cuda_impl {
     impl Drop for PinnedMappedBuffer {
         fn drop(&mut self) {
             if !self.host_ptr.is_null() {
-                // SAFETY: Best-effort bind context and free host-mapped memory allocated by `cuMemHostAlloc`.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_mem_free_host)(self.host_ptr.cast());
@@ -2421,37 +2324,29 @@ mod cuda_impl {
         }
     }
 
-    /// Owned non-blocking CUDA stream (`CUstream`) for overlapping async DMA and compute.
     pub struct CudaStream {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
         stream: CuStream,
     }
 
-    // SAFETY: CUDA stream handles can be moved and synchronized across threads in the same context.
     unsafe impl Send for CudaStream {}
-    // SAFETY: Operations bind the primary context and delegate synchronization to the CUDA driver.
     unsafe impl Sync for CudaStream {}
 
     impl CudaStream {
-        /// Expose the raw `CUstream` handle for kernel launches and async copies.
         pub fn raw(&self) -> *mut c_void {
             self.stream
         }
 
-        /// Block the calling host thread until all queued work on this stream completes.
         pub fn synchronize(&self) -> Result<()> {
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            // SAFETY: `self.stream` is a live CUDA stream owned by `self`.
             check_cu("cuStreamSynchronize", unsafe {
                 (self.driver.cu_stream_synchronize)(self.stream)
             })
         }
 
-        /// Make this stream wait on `event` without stalling the host CPU.
         pub fn wait_event(&self, event: &CudaEvent) -> Result<()> {
             event.wait_on_stream(self)
         }
@@ -2460,7 +2355,6 @@ mod cuda_impl {
     impl Drop for CudaStream {
         fn drop(&mut self) {
             if !self.stream.is_null() {
-                // SAFETY: Best-effort bind context and destroy the owned CUDA stream once.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_stream_destroy)(self.stream);
@@ -2469,76 +2363,56 @@ mod cuda_impl {
         }
     }
 
-    /// Owned CUDA event (`CUevent`) for lightweight cross-stream GPU dependencies.
     pub struct CudaEvent {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
         event: CuEvent,
     }
 
-    // SAFETY: CUDA event handles remain valid across threads in the same primary context.
     unsafe impl Send for CudaEvent {}
-    // SAFETY: Driver-side event recording and stream waits are thread-safe.
     unsafe impl Sync for CudaEvent {}
 
     impl CudaEvent {
-        /// Expose the raw `CUevent` handle.
         pub fn raw(&self) -> *mut c_void {
             self.event
         }
 
-        /// Record this event on `stream` (signals once all prior work on `stream` finishes).
         pub fn record_on(&self, stream: &CudaStream) -> Result<()> {
-            // SAFETY: `stream.raw()` is a live `CUstream` owned by `stream`.
             unsafe { self.record_on_raw(stream.raw()) }
         }
 
-        /// Enqueue a GPU-side dependency making `stream` wait until this event has been signaled.
         pub fn wait_on_stream(&self, stream: &CudaStream) -> Result<()> {
-            // SAFETY: `stream.raw()` is a live `CUstream` owned by `stream`.
             unsafe { self.wait_on_raw_stream(stream.raw()) }
         }
 
-        /// Record this event on a raw `CUstream` (for example `CudaBackend::raw_stream()`).
-        ///
         /// # Safety
-        /// `stream` must be a valid `CUstream` handle (or null for the default stream) belonging
-        /// to the same CUDA context.
+        /// `stream` must be a valid CUDA stream handle belonging to this context (or null for the default stream).
         pub unsafe fn record_on_raw(&self, stream: *mut c_void) -> Result<()> {
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            // SAFETY: `self.event` is a valid CUDA event and caller guarantees `stream` is valid.
             check_cu("cuEventRecord", unsafe {
                 (self.driver.cu_event_record)(self.event, stream)
             })
         }
 
-        /// Block the calling host thread until this CUDA event has been signaled.
         pub fn synchronize(&self) -> Result<()> {
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            // SAFETY: `self.event` is a valid CUDA event owned by `self`.
             check_cu("cuEventSynchronize", unsafe {
                 (self.driver.cu_event_synchronize)(self.event)
             })
         }
 
-        /// Non-blocking check (`cuEventQuery`) returning `true` when all work recorded before this
-        /// event has completed, or `false` while work is still executing on the GPU.
         pub fn is_ready(&self) -> Result<bool> {
             let Some(query) = self.driver.cu_event_query else {
                 self.synchronize()?;
                 return Ok(true);
             };
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            // SAFETY: `self.event` is a valid CUDA event owned by `self`.
             let rc = unsafe { query(self.event) };
             if rc == CUDA_SUCCESS {
                 Ok(true)
@@ -2550,17 +2424,12 @@ mod cuda_impl {
             }
         }
 
-        /// Enqueue a GPU-side dependency making a raw `CUstream` wait until this event is signaled.
-        ///
         /// # Safety
-        /// `stream` must be a valid `CUstream` handle (or null for the default stream) belonging
-        /// to the same CUDA context.
+        /// `stream` must be a valid CUDA stream handle belonging to this context (or null for the default stream).
         pub unsafe fn wait_on_raw_stream(&self, stream: *mut c_void) -> Result<()> {
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            // SAFETY: `self.event` is a valid CUDA event and caller guarantees `stream` is valid.
             check_cu("cuStreamWaitEvent", unsafe {
                 (self.driver.cu_stream_wait_event)(stream, self.event, 0)
             })
@@ -2570,7 +2439,6 @@ mod cuda_impl {
     impl Drop for CudaEvent {
         fn drop(&mut self) {
             if !self.event.is_null() {
-                // SAFETY: Best-effort bind context and destroy the owned CUDA event once.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_event_destroy)(self.event);
@@ -2615,7 +2483,6 @@ mod cuda_impl {
             .collect()
     }
 
-    /// Instantiated executable CUDA Graph (`CUgraphExec`) for single-call multi-layer replay.
     pub struct CapturedGraph {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
@@ -2623,19 +2490,16 @@ mod cuda_impl {
         replay_entries: Vec<(usize, u64, u64)>,
     }
 
-    // SAFETY: `CUgraphExec` is owned exclusively and launched on a synchronized CUDA stream.
     unsafe impl Send for CapturedGraph {}
     unsafe impl Sync for CapturedGraph {}
 
     impl CapturedGraph {
-        /// Replay the captured CUDA graph on `backend`'s stream with a single driver call.
         pub fn launch_on(&self, backend: &CudaBackend) -> Result<()> {
             backend.make_current()?;
             let cov = super::global_kernel_coverage();
             for &(slot, ctas, count) in &self.replay_entries {
                 cov.record_launch_n(slot, ctas, count);
             }
-            // SAFETY: `self.exec` is a valid instantiated graph and `backend.raw_stream()` is valid.
             let stream = backend.raw_stream();
             check_cu("cuGraphLaunch", unsafe {
                 (self.driver.cu_graph_launch)(self.exec, stream)
@@ -2646,7 +2510,6 @@ mod cuda_impl {
     impl Drop for CapturedGraph {
         fn drop(&mut self) {
             if !self.exec.is_null() {
-                // SAFETY: Best-effort bind context and destroy `self.exec`.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_graph_exec_destroy)(self.exec);
@@ -2655,22 +2518,17 @@ mod cuda_impl {
         }
     }
 
-    /// Loaded `sm_121` PTX module managed by the CUDA Driver API.
     pub struct PtxModule {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
         module: CuModule,
     }
 
-    // SAFETY: Loaded CUDA module handles remain valid across threads in the same context.
     unsafe impl Send for PtxModule {}
-    // SAFETY: Resolving entry points from a loaded CUDA module is thread-safe.
     unsafe impl Sync for PtxModule {}
 
     impl PtxModule {
-        /// Resolve a `.visible .entry` kernel function from this PTX module.
         pub fn get_function(&self, entry_name: &str) -> Result<CudaFunction> {
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
@@ -2678,7 +2536,6 @@ mod cuda_impl {
                 KernelError::InvalidArgument(format!("entry name contains NUL: {entry_name}"))
             })?;
             let mut func: CuFunction = ptr::null_mut();
-            // SAFETY: `self.module` is a valid loaded `CUmodule` and `c_name` is NUL-terminated.
             check_cu("cuModuleGetFunction", unsafe {
                 (self.driver.cu_module_get_function)(&mut func, self.module, c_name.as_ptr())
             })?;
@@ -2690,10 +2547,7 @@ mod cuda_impl {
             })
         }
 
-        /// Resolves a `__device__` global of this module to `(device_ptr, size_bytes)`, so the
-        /// host can bind it (e.g. `g_perence_trace_ring`) with a plain `cuMemcpyHtoD`.
         pub fn get_global(&self, name: &str) -> Result<(u64, usize)> {
-            // SAFETY: `self.context` is a valid retained primary context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
@@ -2702,8 +2556,6 @@ mod cuda_impl {
             })?;
             let mut dptr: CuDevicePtr = 0;
             let mut bytes = 0usize;
-            // SAFETY: `self.module` is a valid loaded `CUmodule`, both out-pointers are valid
-            // stack locals, and `c_name` is NUL-terminated.
             check_cu("cuModuleGetGlobal_v2", unsafe {
                 (self.driver.cu_module_get_global)(
                     &mut dptr,
@@ -2719,7 +2571,6 @@ mod cuda_impl {
     impl Drop for PtxModule {
         fn drop(&mut self) {
             if !self.module.is_null() {
-                // SAFETY: Best-effort bind context and unload `self.module`.
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_module_unload)(self.module);
@@ -2728,24 +2579,18 @@ mod cuda_impl {
         }
     }
 
-    /// Callable kernel handle resolved from a [`PtxModule`].
     pub struct CudaFunction {
         driver: Arc<CudaDriverApi>,
         func: CuFunction,
         coverage_slot: usize,
     }
 
-    // SAFETY: `CUfunction` handles are immutable opaque pointers owned by the CUDA context.
     unsafe impl Send for CudaFunction {}
-    // SAFETY: Launching a `CUfunction` on synchronized streams is thread-safe.
     unsafe impl Sync for CudaFunction {}
 
     impl CudaFunction {
-        /// Launch this PTX kernel on `stream` with raw kernel parameter pointers.
-        ///
         /// # Safety
-        /// `kernel_params` must point to an array of pointers matching the exact parameter layout
-        /// of the `.entry` signature in PTX.
+        /// `stream` must be valid for this context and `kernel_params` must match the kernel's exact ABI and remain valid until launch returns.
         pub unsafe fn launch(
             &self,
             grid_dim: (u32, u32, u32),
@@ -2755,7 +2600,6 @@ mod cuda_impl {
             kernel_params: &mut [*mut c_void],
         ) -> Result<()> {
             record_cuda_function_launch(self.coverage_slot, grid_dim);
-            // SAFETY: Caller upholds ABI match between `kernel_params` and the PTX entry signature.
             check_cu("cuLaunchKernel", unsafe {
                 (self.driver.cu_launch_kernel)(
                     self.func,
@@ -2773,12 +2617,8 @@ mod cuda_impl {
             })
         }
 
-        /// Launch this PTX kernel via `cuLaunchKernelEx` with Blackwell PDL launch attributes so
-        /// consecutive kernels on the same stream can overlap tail cleanup with next-kernel setup.
-        ///
         /// # Safety
-        /// `kernel_params` must point to an array of pointers matching the exact parameter layout
-        /// of the `.entry` signature in PTX.
+        /// `stream` must be valid for this context and `kernel_params` must match the kernel's exact ABI and remain valid until launch returns.
         pub unsafe fn launch_ex(
             &self,
             grid_dim: (u32, u32, u32),
@@ -2789,7 +2629,6 @@ mod cuda_impl {
             kernel_params: &mut [*mut c_void],
         ) -> Result<()> {
             if !pdl_attrs.is_enabled() {
-                // SAFETY: Caller upholds ABI match between `kernel_params` and the PTX entry signature.
                 return unsafe {
                     self.launch(grid_dim, block_dim, shared_mem_bytes, stream, kernel_params)
                 };
@@ -2813,15 +2652,12 @@ mod cuda_impl {
                 num_attrs: 1,
             };
             record_cuda_function_launch(self.coverage_slot, grid_dim);
-            // SAFETY: `config` and `attr` live for the duration of the `cuLaunchKernelEx` call and
-            // caller guarantees `kernel_params` matches the PTX entry signature.
             check_cu("cuLaunchKernelEx", unsafe {
                 launch_ex_fn(&config, self.func, kernel_params.as_mut_ptr(), ptr::null_mut())
             })
         }
     }
 
-    /// Native Rust CUDA Driver API + `cuBLASLt` + PTX (`sm_121`) backend targeting NVIDIA GB10.
     pub struct CudaBackend {
         driver: Arc<CudaDriverApi>,
         device: CuDevice,
@@ -2834,33 +2670,21 @@ mod cuda_impl {
         props: DeviceProperties,
     }
 
-    // SAFETY: Context and stream handles are owned by `CudaBackend` and synchronized on access.
     unsafe impl Send for CudaBackend {}
-    // SAFETY: Context activation and driver API calls synchronize through CUDA stream semantics.
     unsafe impl Sync for CudaBackend {}
 
     impl CudaBackend {
-        /// Initialize the CUDA Driver API on `device_ordinal`, retain the primary context, create
-        /// a non-blocking stream, query GB10 properties, and opportunistically initialize cuBLASLt.
         pub fn new(device_ordinal: i32) -> Result<Self> {
             let driver = Arc::new(CudaDriverApi::load()?);
-            // SAFETY: `cuInit(0)` initializes the CUDA driver once per process.
             check_cu("cuInit", unsafe { (driver.cu_init)(0) })?;
 
             let mut device: CuDevice = 0;
-            // SAFETY: `device` points to valid stack storage.
             check_cu("cuDeviceGet", unsafe {
                 (driver.cu_device_get)(&mut device, device_ordinal)
             })?;
 
-            // On integrated unified-memory SoCs (e.g. GB10 Spark), default to
-            // `CU_CTX_SCHED_BLOCKING_SYNC` so the isolated GPU worker P-core sleeps in WFI
-            // during stream/event waits instead of spinning at 3.9 GHz under `CU_CTX_SCHED_YIELD`.
-            // Override with `QWEN4_CUDA_SCHED_MODE=blocking|yield|spin|auto` (or legacy
-            // `QWEN4_CUDA_SCHED_YIELD=0|1`). Must be set before retaining the primary context.
             if let Some(set_flags) = driver.cu_device_primary_ctx_set_flags {
                 let mut integrated: c_int = 0;
-                // SAFETY: `integrated` points to valid stack storage.
                 let _ = unsafe {
                     (driver.cu_device_get_attribute)(
                         &mut integrated,
@@ -2875,8 +2699,6 @@ mod cuda_impl {
                     sched_mode_env.as_deref(),
                     legacy_yield_env.as_deref(),
                 ) {
-                    // Best-effort: returns CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE if already active.
-                    // SAFETY: `device` is a valid CUDA device handle.
                     unsafe {
                         let _ = set_flags(device, flag as c_uint);
                     }
@@ -2884,15 +2706,12 @@ mod cuda_impl {
             }
 
             let mut context: CuContext = ptr::null_mut();
-            // SAFETY: Retains the primary context for `device`.
             check_cu("cuDevicePrimaryCtxRetain", unsafe {
                 (driver.cu_device_primary_ctx_retain)(&mut context, device)
             })?;
-            // SAFETY: Activates the retained primary context on the calling thread.
             if let Err(err) = check_cu("cuCtxSetCurrent", unsafe {
                 (driver.cu_ctx_set_current)(context)
             }) {
-                // SAFETY: Releases the primary context retained above on init failure.
                 unsafe {
                     let _ = (driver.cu_device_primary_ctx_release)(device);
                 }
@@ -2900,11 +2719,9 @@ mod cuda_impl {
             }
 
             let mut stream: CuStream = ptr::null_mut();
-            // SAFETY: Creates a non-blocking CUDA stream in the current context.
             if let Err(err) = check_cu("cuStreamCreate", unsafe {
                 (driver.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING)
             }) {
-                // SAFETY: Releases the primary context retained above on init failure.
                 unsafe {
                     let _ = (driver.cu_device_primary_ctx_release)(device);
                 }
@@ -2914,7 +2731,6 @@ mod cuda_impl {
             let props = match Self::query_device_properties(&driver, device) {
                 Ok(props) => props,
                 Err(err) => {
-                    // SAFETY: Destroy created stream and release retained primary context on failure.
                     unsafe {
                         let _ = (driver.cu_stream_destroy)(stream);
                         let _ = (driver.cu_device_primary_ctx_release)(device);
@@ -2944,7 +2760,6 @@ mod cuda_impl {
             device: CuDevice,
         ) -> Result<DeviceProperties> {
             let mut name_buf = [0u8; 256];
-            // SAFETY: `name_buf` is 256 writable bytes for the NUL-terminated device name.
             check_cu("cuDeviceGetName", unsafe {
                 (driver.cu_device_get_name)(
                     name_buf.as_mut_ptr().cast::<c_char>(),
@@ -2960,7 +2775,6 @@ mod cuda_impl {
 
             let attr = |code: c_int| -> Result<c_int> {
                 let mut val: c_int = 0;
-                // SAFETY: `val` is valid stack storage.
                 check_cu("cuDeviceGetAttribute", unsafe {
                     (driver.cu_device_get_attribute)(&mut val, code, device)
                 })?;
@@ -2971,8 +2785,6 @@ mod cuda_impl {
             let sm_minor = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?.max(0) as u32;
             let sm_count = attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?.max(0) as usize;
             let l2_cache_bytes = attr(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?.max(0) as usize;
-            // `CU_DEVICE_ATTRIBUTE_INTEGRATED` (18) distinguishes unified SoCs like GB10 (`1`)
-            // from discrete GPUs with dedicated VRAM like RTX 5090 (`0`).
             let integrated = attr(CU_DEVICE_ATTRIBUTE_INTEGRATED).unwrap_or(0) != 0;
             let unified_addressing = attr(CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING).unwrap_or(0) != 0;
             let managed_memory = attr(CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY).unwrap_or(0) != 0;
@@ -3022,20 +2834,16 @@ mod cuda_impl {
             })
         }
 
-        /// Bind this backend's primary CUDA context to the calling thread.
         pub fn make_current(&self) -> Result<()> {
-            // SAFETY: `self.context` is a retained primary CUDA context.
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })
         }
 
-        /// Synchronize the currently active CUDA stream (or primary stream when no override is set).
         pub fn synchronize(&self) -> Result<()> {
             self.synchronize_raw_stream(self.raw_stream())
         }
 
-        /// Synchronize an explicit raw `CUstream` (e.g. a Green Context decode or compute stream).
         pub fn synchronize_raw_stream(&self, raw_stream: *mut c_void) -> Result<()> {
             self.make_current()?;
             let target = if raw_stream.is_null() {
@@ -3043,13 +2851,11 @@ mod cuda_impl {
             } else {
                 raw_stream
             };
-            // SAFETY: `target` is a valid CUDA stream in this context.
             check_cu("cuStreamSynchronize", unsafe {
                 (self.driver.cu_stream_synchronize)(target)
             })
         }
 
-        /// Allocate unified memory (`cuMemAllocManaged`) zero-initialized for `len` elements.
         pub fn alloc_managed<T: bytemuck::Pod>(&self, len: usize) -> Result<ManagedBuffer<T>> {
             self.make_current()?;
             let bytes = len
@@ -3065,11 +2871,9 @@ mod cuda_impl {
                 });
             }
             let mut ptr: CuDevicePtr = 0;
-            // SAFETY: `ptr` points to valid stack storage and `bytes > 0`.
             check_cu("cuMemAllocManaged", unsafe {
                 (self.driver.cu_mem_alloc_managed)(&mut ptr, bytes, CU_MEM_ATTACH_GLOBAL)
             })?;
-            // SAFETY: `ptr` is valid managed host-accessible memory of `bytes` length.
             unsafe {
                 ptr::write_bytes(ptr as *mut u8, 0, bytes);
             }
@@ -3082,9 +2886,6 @@ mod cuda_impl {
             })
         }
 
-        /// Allocate unified memory (`cuMemAllocManaged`) for `bytes` raw bytes without an eager
-        /// single-threaded zero-fill pass (ideal when parallel `O_DIRECT` or 20-core packing
-        /// immediately initializes every byte in parallel).
         pub fn alloc_managed_bytes_raw(&self, bytes: usize) -> Result<ManagedBuffer<u8>> {
             self.make_current()?;
             if bytes == 0 {
@@ -3097,7 +2898,6 @@ mod cuda_impl {
                 });
             }
             let mut ptr: CuDevicePtr = 0;
-            // SAFETY: `ptr` points to valid stack storage and `bytes > 0`.
             check_cu("cuMemAllocManaged", unsafe {
                 (self.driver.cu_mem_alloc_managed)(&mut ptr, bytes, CU_MEM_ATTACH_GLOBAL)
             })?;
@@ -3110,14 +2910,12 @@ mod cuda_impl {
             })
         }
 
-        /// JIT-load a `sm_121` PTX module via `cuModuleLoadDataEx`.
         pub fn load_ptx_module(&self, ptx_source: &str) -> Result<PtxModule> {
             self.make_current()?;
             let c_ptx = CString::new(ptx_source).map_err(|_| {
                 KernelError::InvalidArgument("PTX source contains interior NUL byte".into())
             })?;
             let mut module: CuModule = ptr::null_mut();
-            // SAFETY: `c_ptx` is NUL-terminated PTX source passed with 0 JIT options.
             check_cu("cuModuleLoadDataEx", unsafe {
                 (self.driver.cu_module_load_data_ex)(
                     &mut module,
@@ -3134,14 +2932,12 @@ mod cuda_impl {
             })
         }
 
-        /// Load a pre-compiled `sm_121` CUBIN binary via `cuModuleLoadDataEx`.
         pub fn load_cubin_module(&self, cubin: &[u8]) -> Result<PtxModule> {
             self.make_current()?;
             if cubin.is_empty() {
                 return Err(KernelError::InvalidArgument("empty cubin image".into()));
             }
             let mut module: CuModule = ptr::null_mut();
-            // SAFETY: `cubin` is a valid ELF cubin byte slice.
             check_cu("cuModuleLoadDataEx", unsafe {
                 (self.driver.cu_module_load_data_ex)(
                     &mut module,
@@ -3158,8 +2954,6 @@ mod cuda_impl {
             })
         }
 
-        /// Allocate GPU-native device memory (`cuMemAlloc_v2`) WITHOUT an eager zeroing pass
-        /// (returns in ~1 ms for 21 GiB when immediately filled by overlapped `O_DIRECT` chunks).
         pub fn alloc_device_bytes_raw(&self, bytes: usize) -> Result<DeviceBuffer> {
             self.make_current()?;
             if bytes == 0 {
@@ -3172,7 +2966,6 @@ mod cuda_impl {
                 });
             }
             let mut ptr: CuDevicePtr = 0;
-            // SAFETY: `bytes > 0` and `ptr` points to valid stack storage.
             check_cu("cuMemAlloc_v2", unsafe {
                 (self.driver.cu_mem_alloc)(&mut ptr, bytes)
             })?;
@@ -3185,9 +2978,6 @@ mod cuda_impl {
             })
         }
 
-        /// Allocates GPU device memory backed by 2 MiB CUDA VMM huge pages whenever VMM is
-        /// supported and `bytes >= 2 MiB` (dramatically reducing GPU TLB misses on large weights,
-        /// KV slabs, and scratch buffers), falling back cleanly to `cuMemAlloc_v2` otherwise.
         pub fn alloc_device_bytes_vmm_or_raw(&self, bytes: usize) -> Result<DeviceBuffer> {
             if super::should_use_2mib_vmm_backing(bytes, self.props.vmm_supported)
                 && let Ok(vmm) = self.alloc_vmm_device_bytes(bytes, false)
@@ -3204,8 +2994,6 @@ mod cuda_impl {
             self.alloc_device_bytes_raw(bytes)
         }
 
-        /// `true` when this device and loaded CUDA driver support zero-copy `HOST_NUMA` VMM
-        /// (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = 1`).
         pub fn supports_host_numa_vmm(&self) -> bool {
             self.props.host_numa_vmm_supported
                 && self.driver.cu_mem_create.is_some()
@@ -3215,9 +3003,6 @@ mod cuda_impl {
                 && self.driver.cu_mem_get_allocation_granularity.is_some()
         }
 
-        /// Allocates zero-initialized zero-copy `HOST_NUMA` VMM memory accessible at full UMA
-        /// bandwidth (~235 GB/s GPU / 110 GB/s CPU on GB10) with both DEVICE and HOST_NUMA RW
-        /// access enabled. Never enables hardware compression (`compressionType = 0`).
         pub fn alloc_host_numa_vmm(&self, bytes: usize) -> Result<HostNumaVmmBuffer> {
             self.make_current()?;
             if bytes == 0 {
@@ -3269,7 +3054,6 @@ mod cuda_impl {
                 },
             };
             let mut gran: usize = 0;
-            // SAFETY: `gran` and `prop` are valid stack values.
             check_cu("cuMemGetAllocationGranularity", unsafe {
                 gran_fn(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
             })?;
@@ -3333,7 +3117,6 @@ mod cuda_impl {
                 return Err(err);
             }
 
-            // SAFETY: `va_ptr` has `HOST_NUMA` RW access for `mapped_bytes >= bytes`.
             unsafe {
                 ptr::write_bytes(va_ptr as *mut u8, 0, bytes);
             }
@@ -3348,8 +3131,6 @@ mod cuda_impl {
             })
         }
 
-        /// Allocates a zero-copy `HOST_NUMA` VMM buffer on UMA devices that support it (GB10),
-        /// falling back cleanly to a zeroed `DeviceBuffer` on discrete GPUs.
         pub fn alloc_uma_or_device_bytes(&self, bytes: usize) -> Result<UmaDeviceOrVmmBuffer> {
             if self.supports_host_numa_vmm()
                 && let Ok(vmm) = self.alloc_host_numa_vmm(bytes)
@@ -3360,8 +3141,6 @@ mod cuda_impl {
             Ok(UmaDeviceOrVmmBuffer::Device(dev))
         }
 
-        /// Allocates a 2 MiB VMM `DEVICE` buffer (optionally exportable as a POSIX FD for the
-        /// Architecture F weight-keeper daemon).
         pub fn alloc_vmm_device_bytes(
             &self,
             bytes: usize,
@@ -3477,8 +3256,6 @@ mod cuda_impl {
             })
         }
 
-        /// Imports a POSIX file descriptor exported by another process's [`VmmDeviceBuffer`]
-        /// (`cuMemImportFromShareableHandle`) and maps it into this process's GPU VA space.
         pub fn import_vmm_device_from_posix_fd(
             &self,
             fd: i32,
@@ -3513,7 +3290,6 @@ mod cuda_impl {
             }
 
             let mut handle: CuMemGenericAllocationHandle = 0;
-            // SAFETY: For `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, `osHandle` is `(void*)(uintptr_t)fd`.
             check_cu("cuMemImportFromShareableHandle", unsafe {
                 import_fn(
                     &mut handle,
@@ -3574,9 +3350,6 @@ mod cuda_impl {
             })
         }
 
-        /// Creates a spatially partitioned [`CudaGreenContextPair`] splitting the device SMs into
-        /// a `plan.decode_sms` decode partition (e.g. 16 SMs on GB10) and a remainder compute
-        /// partition (e.g. 32 SMs on GB10 for ViT / QSA prefill).
         pub fn create_green_context_pair(
             &self,
             plan: GreenContextPartitionPlan,
@@ -3611,11 +3384,6 @@ mod cuda_impl {
             let mut decode_res = CuDevResource::zeroed();
             let mut compute_res = CuDevResource::zeroed();
             let mut nb_groups: c_uint = 1;
-            // On 188-SM Blackwell (188 % 8 == 4), when `plan.compute_sms` is a clean 8-SM multiple
-            // (e.g. 16..128) while `plan.decode_sms` is not (172..60), splitting compute first
-            // preserves exact 8-SM ladder rungs (`16/172` .. `128/60`) with zero rounding collapse.
-            // If the driver rejects a remainder below its minimum (e.g. rem=60), gracefully fall
-            // back to splitting decode first (e.g. 64 decode / 124 compute).
             let compute_first = plan.compute_sms >= 8
                 && plan.compute_sms.is_multiple_of(8)
                 && !plan.decode_sms.is_multiple_of(8);
@@ -3720,8 +3488,6 @@ mod cuda_impl {
             })
         }
 
-        /// Creates an [`ElasticVmmKvPool`] reserving `total_bytes` of permanent virtual address
-        /// space and initially mapping `initial_mapped_bytes` in 2 MiB chunks.
         pub fn alloc_elastic_vmm_kv_pool(
             &self,
             total_bytes: usize,
@@ -3736,9 +3502,6 @@ mod cuda_impl {
             )
         }
 
-        /// Allocates an [`ElasticVmmKvPool`] with an extra permanently mapped 2 MiB tail chunk
-        /// at `plan.pinned_tail_byte_offset()` so padded CUDA graph dummy KV pages are always
-        /// writable without pinning the entire elastic KV range.
         pub fn alloc_elastic_vmm_kv_pool_with_pinned_tail(
             &self,
             elastic_bytes: usize,
@@ -3804,7 +3567,7 @@ mod cuda_impl {
                 device: self.device,
                 va_base,
                 plan,
-                handles: Vec::new(),
+                mappings: Vec::new(),
                 pinned_tail_handle: None,
             };
             if let Some(tail_off) = pool.plan.pinned_tail_byte_offset() {
@@ -3855,8 +3618,6 @@ mod cuda_impl {
             Ok(pool)
         }
 
-        /// Allocates a 2 MiB VMM-backed device buffer reserving `max_bytes` of contiguous GPU VA
-        /// space and initially backing `initial_bytes` with 2 MiB physical chunks (`cuMemCreate`).
         pub fn alloc_vmm_bytes(
             &self,
             initial_bytes: usize,
@@ -3922,10 +3683,8 @@ mod cuda_impl {
             Ok(buf)
         }
 
-        /// Copies `dst.len()` bytes from raw device pointer `src_ptr` into host memory.
-        ///
         /// # Safety
-        /// `src_ptr` must be valid device memory of at least `dst.len()` bytes in this context.
+        /// `src_ptr` must be a valid device allocation of at least `dst.len()` bytes readable in this context.
         pub unsafe fn copy_dtoh_raw(&self, dst: &mut [u8], src_ptr: u64) -> Result<()> {
             if dst.is_empty() {
                 return Ok(());
@@ -3936,7 +3695,33 @@ mod cuda_impl {
             })
         }
 
-        /// Allocate page-locked host memory (`cuMemHostAlloc`) for peak PCIe 5.0 async HtoD DMA.
+        /// # Safety
+        /// `src_ptr` must hold at least `dst_pinned.len()` readable device bytes, `dst_pinned` must stay pinned until `stream` completes, and `stream` must belong to this context.
+        pub unsafe fn copy_dtoh_async_on_stream(
+            &self,
+            dst_pinned: &mut [u8],
+            src_ptr: u64,
+            stream: *mut c_void,
+        ) -> Result<()> {
+            if dst_pinned.is_empty() {
+                return Ok(());
+            }
+            let Some(dtoh_async) = self.driver.cu_memcpy_dtoh_async else {
+                return Err(KernelError::CudaUnavailable(
+                    "cuMemcpyDtoHAsync_v2 symbol unavailable".into(),
+                ));
+            };
+            self.make_current()?;
+            check_cu("cuMemcpyDtoHAsync_v2", unsafe {
+                dtoh_async(
+                    dst_pinned.as_mut_ptr().cast(),
+                    src_ptr,
+                    dst_pinned.len(),
+                    stream,
+                )
+            })
+        }
+
         pub fn alloc_pinned_host_bytes(&self, bytes: usize) -> Result<PinnedHostBuffer> {
             self.make_current()?;
             if bytes == 0 {
@@ -3948,7 +3733,6 @@ mod cuda_impl {
                 });
             }
             let mut raw: *mut c_void = ptr::null_mut();
-            // SAFETY: `raw` points to valid stack storage and `bytes > 0`.
             check_cu("cuMemHostAlloc", unsafe {
                 (self.driver.cu_mem_host_alloc)(&mut raw, bytes, CU_MEMHOSTALLOC_PORTABLE)
             })?;
@@ -3960,8 +3744,6 @@ mod cuda_impl {
             })
         }
 
-        /// Allocate zero-copy host-mapped pinned memory (`CU_MEMHOSTALLOC_PORTABLE |
-        /// CU_MEMHOSTALLOC_DEVICEMAP` + `cuMemHostGetDevicePointer_v2`) zero-initialized on the host.
         pub fn alloc_pinned_mapped_bytes(&self, bytes: usize) -> Result<PinnedMappedBuffer> {
             self.make_current()?;
             if bytes == 0 {
@@ -3974,7 +3756,6 @@ mod cuda_impl {
                 });
             }
             let mut raw: *mut c_void = ptr::null_mut();
-            // SAFETY: `raw` points to valid stack storage and `bytes > 0`.
             check_cu("cuMemHostAlloc", unsafe {
                 (self.driver.cu_mem_host_alloc)(
                     &mut raw,
@@ -3986,13 +3767,11 @@ mod cuda_impl {
             if let Err(err) = check_cu("cuMemHostGetDevicePointer_v2", unsafe {
                 (self.driver.cu_mem_host_get_device_pointer)(&mut dev_ptr, raw, 0)
             }) {
-                // SAFETY: Free host allocation on device-pointer query failure.
                 unsafe {
                     let _ = (self.driver.cu_mem_free_host)(raw);
                 }
                 return Err(err);
             }
-            // SAFETY: `raw` is a newly allocated writable host buffer of `bytes` bytes.
             unsafe {
                 ptr::write_bytes(raw.cast::<u8>(), 0, bytes);
             }
@@ -4005,20 +3784,16 @@ mod cuda_impl {
             })
         }
 
-        /// Asynchronously zero-initialize a `DeviceBuffer` on the backend's primary stream via
-        /// `cuMemsetD8Async` (avoids host stalls during cold KV/scratch initialization).
         pub fn memset_zero_async(&self, buf: &DeviceBuffer) -> Result<()> {
             if buf.bytes == 0 || buf.ptr == 0 {
                 return Ok(());
             }
             self.make_current()?;
-            // SAFETY: `buf.ptr` is a valid device allocation of `buf.bytes` bytes and `self.stream` is live.
             check_cu("cuMemsetD8Async", unsafe {
                 (self.driver.cu_memset_d8_async)(buf.ptr, 0, buf.bytes, self.stream)
             })
         }
 
-        /// Asynchronously zero-initialize a `DeviceBuffer` on an explicit `CudaStream`.
         pub fn memset_zero_async_on_stream(
             &self,
             buf: &DeviceBuffer,
@@ -4028,17 +3803,13 @@ mod cuda_impl {
                 return Ok(());
             }
             self.make_current()?;
-            // SAFETY: `buf.ptr` and `stream.raw()` are valid in the current primary context.
             check_cu("cuMemsetD8Async", unsafe {
                 (self.driver.cu_memset_d8_async)(buf.ptr, 0, buf.bytes, stream.raw())
             })
         }
 
-        /// Asynchronously zero-initialize `[ptr .. ptr + bytes)` on a raw `CUstream`.
-        ///
         /// # Safety
-        /// `ptr` must reference at least `bytes` bytes of valid device memory and `stream` must
-        /// be a valid stream in this context.
+        /// `ptr` must be a valid device allocation of at least `bytes` writable bytes and `stream` must belong to this context.
         pub unsafe fn memset_zero_raw_async(
             &self,
             ptr: u64,
@@ -4049,17 +3820,14 @@ mod cuda_impl {
                 return Ok(());
             }
             self.make_current()?;
-            // SAFETY: Caller guarantees `ptr`, `bytes`, and `stream` are valid in this context.
             check_cu("cuMemsetD8Async", unsafe {
                 (self.driver.cu_memset_d8_async)(ptr, 0, bytes, stream)
             })
         }
 
-        /// Create a dedicated non-blocking CUDA stream for overlapping async HtoD DMA with compute.
         pub fn create_stream(&self) -> Result<CudaStream> {
             self.make_current()?;
             let mut stream: CuStream = ptr::null_mut();
-            // SAFETY: Creates a non-blocking stream in the retained primary context.
             check_cu("cuStreamCreate", unsafe {
                 (self.driver.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING)
             })?;
@@ -4070,16 +3838,13 @@ mod cuda_impl {
             })
         }
 
-        /// Alias for [`CudaBackend::create_stream`] emphasizing `CU_STREAM_NON_BLOCKING`.
         pub fn create_nonblocking_stream(&self) -> Result<CudaStream> {
             self.create_stream()
         }
 
-        /// Create a lightweight CUDA event (`CU_EVENT_DISABLE_TIMING`) for cross-stream signaling.
         pub fn create_event(&self) -> Result<CudaEvent> {
             self.make_current()?;
             let mut event: CuEvent = ptr::null_mut();
-            // SAFETY: Creates a timing-disabled CUDA event in the retained primary context.
             check_cu("cuEventCreate", unsafe {
                 (self.driver.cu_event_create)(&mut event, CU_EVENT_DISABLE_TIMING)
             })?;
@@ -4090,13 +3855,8 @@ mod cuda_impl {
             })
         }
 
-        /// Enqueue an asynchronous HtoD DMA copy from page-locked `src_pinned` into device pointer
-        /// `dst_dev` on `stream`.
-        ///
         /// # Safety
-        /// Caller must ensure `dst_dev` references at least `src_pinned.len()` valid device bytes,
-        /// `stream` is a valid `CUstream`, and `src_pinned`'s backing memory remains alive and
-        /// unmodified until the async copy on `stream` completes.
+        /// `dst_dev` must hold at least `src_pinned.len()` writable device bytes, `src_pinned` must stay pinned until `stream` completes, and `stream` must belong to this context.
         pub unsafe fn copy_htod_async_on_stream(
             &self,
             dst_dev: u64,
@@ -4107,7 +3867,6 @@ mod cuda_impl {
                 return Ok(());
             }
             self.make_current()?;
-            // SAFETY: Caller guarantees valid device range, valid stream, and pinned source lifetime.
             check_cu("cuMemcpyHtoDAsync_v2", unsafe {
                 (self.driver.cu_memcpy_htod_async)(
                     dst_dev,
@@ -4118,12 +3877,8 @@ mod cuda_impl {
             })
         }
 
-        /// Thread-safe HtoD copy into a disjoint offset of a `DeviceBuffer` (binds the CUDA
-        /// primary context on worker threads so 16 `O_DIRECT` readers overlap DMA cleanly).
-        ///
         /// # Safety
-        /// Caller must ensure `[dst_base_ptr + dst_offset .. + src.len()]` is a valid, disjoint
-        /// region of an active `DeviceBuffer`.
+        /// `dst_base_ptr + dst_offset` must be a valid device allocation of at least `src.len()` writable bytes disjoint from concurrent accesses.
         pub unsafe fn copy_htod_disjoint(
             &self,
             dst_base_ptr: u64,
@@ -4134,7 +3889,6 @@ mod cuda_impl {
                 return Ok(());
             }
             self.make_current()?;
-            // SAFETY: Caller guarantees disjoint valid range inside a live `DeviceBuffer`.
             check_cu("cuMemcpyHtoD_v2", unsafe {
                 (self.driver.cu_memcpy_htod)(
                     dst_base_ptr + dst_offset as u64,
@@ -4144,7 +3898,6 @@ mod cuda_impl {
             })
         }
 
-        /// Allocate device memory (`cuMemAlloc_v2`) zeroed for static weights and scratch buffers.
         pub fn alloc_device_bytes(&self, bytes: usize) -> Result<DeviceBuffer> {
             self.make_current()?;
             if bytes == 0 {
@@ -4157,7 +3910,6 @@ mod cuda_impl {
                 });
             }
             let mut ptr: CuDevicePtr = 0;
-            // SAFETY: `bytes > 0` and `ptr` points to valid stack storage.
             check_cu("cuMemAlloc_v2", unsafe {
                 (self.driver.cu_mem_alloc)(&mut ptr, bytes)
             })?;
@@ -4178,14 +3930,10 @@ mod cuda_impl {
             })
         }
 
-        /// Begin CUDA Graph capture on `self.raw_stream()` (`CU_STREAM_CAPTURE_MODE_GLOBAL = 0` on
-        /// primary stream, `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1` on Green Context override streams
-        /// so concurrent prefill on a sibling Green Context is unaffected).
         pub fn begin_graph_capture(&self) -> Result<()> {
             self.make_current()?;
             let stream = self.raw_stream();
             let mode = if stream == self.stream { 0 } else { 1 };
-            // SAFETY: `stream` is a valid non-default CUDA stream (primary or Green Context decode).
             let res = check_cu("cuStreamBeginCapture_v2", unsafe {
                 (self.driver.cu_stream_begin_capture)(stream, mode)
             });
@@ -4197,8 +3945,6 @@ mod cuda_impl {
             res
         }
 
-        /// End CUDA Graph capture on `self.raw_stream()` and instantiate an executable
-        /// `CapturedGraph` for 1-call replay.
         pub fn end_graph_capture(&self) -> Result<CapturedGraph> {
             self.make_current()?;
             let stream = self.raw_stream();
@@ -4206,7 +3952,6 @@ mod cuda_impl {
                 .with(|cell| cell.borrow_mut().take())
                 .unwrap_or_default();
             let mut graph: CuGraph = ptr::null_mut();
-            // SAFETY: `stream` is currently capturing.
             check_cu("cuStreamEndCapture", unsafe {
                 (self.driver.cu_stream_end_capture)(stream, &mut graph)
             })?;
@@ -4214,21 +3959,17 @@ mod cuda_impl {
             let inst_res = check_cu("cuGraphInstantiateWithFlags", unsafe {
                 (self.driver.cu_graph_instantiate)(&mut exec, graph, 0)
             });
-            // SAFETY: destroy graph template after instantiation (exec owns the compiled nodes).
             unsafe {
                 let _ = (self.driver.cu_graph_destroy)(graph);
             }
             inst_res?;
-            if let Some(upload) = self.driver.cu_graph_upload {
-                // Pre-upload graph allocations right after instantiation so low-VRAM GPUs (e.g.
-                // 32 GiB discrete cards) fail gracefully into eager fallback rather than OOM mid-launch.
-                if let Err(err) = check_cu("cuGraphUpload", unsafe { upload(exec, stream) }) {
-                    // SAFETY: `exec` was instantiated above and is destroyed on upload failure.
-                    unsafe {
-                        let _ = (self.driver.cu_graph_exec_destroy)(exec);
-                    }
-                    return Err(err);
+            if let Some(upload) = self.driver.cu_graph_upload
+                && let Err(err) = check_cu("cuGraphUpload", unsafe { upload(exec, stream) })
+            {
+                unsafe {
+                    let _ = (self.driver.cu_graph_exec_destroy)(exec);
                 }
+                return Err(err);
             }
             Ok(CapturedGraph {
                 driver: Arc::clone(&self.driver),
@@ -4238,8 +3979,6 @@ mod cuda_impl {
             })
         }
 
-        /// Lazily load `libcublasLt.so` on first call and expose the raw `cublasLtHandle_t` if
-        /// available on this host (avoids ~150+ ms eager `dlopen` boot overhead when unused).
         pub fn cublaslt_handle(&self) -> Option<*mut c_void> {
             self.cublas_lt
                 .get_or_init(|| {
@@ -4263,8 +4002,6 @@ mod cuda_impl {
             Ok(slot.get().expect("ptx module slot initialized"))
         }
 
-        /// Expose the currently active raw `CUstream` handle (Green Context override when set,
-        /// otherwise the primary non-blocking stream).
         pub fn raw_stream(&self) -> *mut c_void {
             let ov = self
                 .active_stream_override
@@ -4272,21 +4009,15 @@ mod cuda_impl {
             if ov.is_null() { self.stream } else { ov }
         }
 
-        /// Expose the primary (full-GPU) raw `CUstream` handle regardless of active overrides.
         pub fn primary_raw_stream(&self) -> *mut c_void {
             self.stream
         }
 
-        /// Swap the active stream override (`null` restores the primary full-GPU stream) and
-        /// return the previous override handle.
         pub fn set_stream_override(&self, raw_stream: *mut c_void) -> *mut c_void {
             self.active_stream_override
                 .swap(raw_stream, std::sync::atomic::Ordering::AcqRel)
         }
 
-        /// Configure an explicit raw `CUstream` (e.g., a prefill Green Context stream) with
-        /// `CU_ACCESS_PROPERTY_STREAMING` (evict-first) over `[base_ptr, base_ptr + num_bytes)`
-        /// so cold weight sweeps do not evict another stream's persisting L2 arena.
         pub fn set_raw_stream_l2_streaming(
             &self,
             raw_stream: *mut c_void,
@@ -4299,8 +4030,6 @@ mod cuda_impl {
             } else {
                 raw_stream
             };
-            // CUDA caps `accessPolicyWindow.num_bytes` to the device's `maxAccessPolicyWindowSize`
-            // (typically 128 MiB-4 GiB; clamp cleanly to 128 MiB so drivers never reject it).
             let win_bytes = num_bytes.min(128 * 1024 * 1024);
             let mut attr = CuStreamAttrValue { _pad: [0; 8] };
             attr.access_policy_window = if win_bytes == 0 || base_ptr == 0 {
@@ -4320,7 +4049,6 @@ mod cuda_impl {
                     miss_prop: L2CachePolicy::EvictFirst as c_uint,
                 }
             };
-            // SAFETY: `attr` matches CUDA 13.0 `CUstreamAttrValue` ABI for access policy windows.
             check_cu("cuStreamSetAttribute(streaming)", unsafe {
                 (self.driver.cu_stream_set_attribute)(
                     target,
@@ -4330,9 +4058,6 @@ mod cuda_impl {
             })
         }
 
-        /// Sets a persisting L2 access policy window on `raw_stream` WITHOUT calling
-        /// `cuCtxSetLimit` (which is a context-wide synchronizing operation that would drain
-        /// concurrent Green Context streams). Caller relies on boot-time `cuCtxSetLimit`.
         pub fn set_raw_stream_l2_persist_only(
             &self,
             raw_stream: *mut c_void,
@@ -4358,7 +4083,6 @@ mod cuda_impl {
                 hit_prop: L2CachePolicy::Persisting as c_uint,
                 miss_prop: L2CachePolicy::Normal as c_uint,
             };
-            // SAFETY: `attr` matches CUDA 13.0 `CUstreamAttrValue` ABI for access policy windows.
             check_cu("cuStreamSetAttribute(persist_only)", unsafe {
                 (self.driver.cu_stream_set_attribute)(
                     target,
@@ -4369,7 +4093,6 @@ mod cuda_impl {
             Ok(effective_bytes)
         }
 
-        /// Return `NVIDIA/cuda-rust` (`cutile-rs`) tile launch descriptors for all 6 `sm_121` kernels.
         pub fn cutile_specs(&self) -> Vec<CuTileKernelSpec> {
             all_kernel_specs()
                 .into_iter()
@@ -4387,9 +4110,6 @@ mod cuda_impl {
                 .collect()
         }
 
-        /// Apply a persisting L2 cache window via `cuCtxSetLimit` + `cuStreamSetAttribute`,
-        /// clamping to this GPU's live `max_persisting_l2_bytes` ceiling (e.g. 18 MiB on GB10 or
-        /// up to 64+ MiB on RTX 5090) with `evict_first` streaming miss policy.
         pub fn set_stream_l2_window(
             &self,
             window: L2PersistenceWindow,
@@ -4406,7 +4126,6 @@ mod cuda_impl {
 
             if hw_cap > 0 {
                 super::global_kernel_coverage().record_cu_ctx_set_limit();
-                // SAFETY: Reserves up to `hw_cap` bytes of device L2 cache for persisting accesses.
                 check_cu("cuCtxSetLimit", unsafe {
                     (self.driver.cu_ctx_set_limit)(
                         CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
@@ -4415,9 +4134,6 @@ mod cuda_impl {
                 })?;
             }
 
-            // Zero-initialize full 64-byte union before writing active field so no uninitialized
-            // padding crosses the CUDA Driver FFI boundary. When `effective_bytes == 0`, CUDA
-            // requires `hit_ratio == 0.0` (and null `base_ptr`) to reset the access policy window.
             let mut attr = CuStreamAttrValue { _pad: [0; 8] };
             attr.access_policy_window = if effective_bytes == 0 {
                 CuAccessPolicyWindow {
@@ -4436,7 +4152,6 @@ mod cuda_impl {
                     miss_prop: clamped.miss_prop as c_uint,
                 }
             };
-            // SAFETY: `attr` matches CUDA 13.0 `CUstreamAttrValue` ABI for access policy windows.
             check_cu("cuStreamSetAttribute", unsafe {
                 (self.driver.cu_stream_set_attribute)(
                     self.raw_stream(),
@@ -4451,11 +4166,6 @@ mod cuda_impl {
             })
         }
 
-        /// Pin a device memory range `[ptr, ptr + bytes)` in persisting L2 cache on this backend's
-        /// stream using `cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE)` (gracefully ignoring
-        /// non-zero status on older/unsupported drivers) + `cuStreamSetAttribute`
-        /// (`CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1`, `CU_ACCESS_PROPERTY_PERSISTING`,
-        /// `CU_ACCESS_PROPERTY_NORMAL`).
         pub fn set_stream_l2_persist_window(
             &self,
             ptr: u64,
@@ -4473,7 +4183,6 @@ mod cuda_impl {
 
             if effective_bytes > 0 {
                 super::global_kernel_coverage().record_cu_ctx_set_limit();
-                // SAFETY: Best-effort L2 persisting reservation; ignore non-zero return on older drivers.
                 let _ = unsafe {
                     (self.driver.cu_ctx_set_limit)(
                         CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
@@ -4506,7 +4215,6 @@ mod cuda_impl {
                     miss_prop: L2CachePolicy::Normal as c_uint,
                 }
             };
-            // SAFETY: `attr` matches CUDA Driver API `CUstreamAttrValue` ABI for access policy windows.
             check_cu("cuStreamSetAttribute", unsafe {
                 (self.driver.cu_stream_set_attribute)(
                     self.raw_stream(),
@@ -4516,8 +4224,6 @@ mod cuda_impl {
             })
         }
 
-        /// Clear the active persisting L2 access policy window on this backend's stream and reset
-        /// `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` to 0 (ignoring driver errors on the limit reset).
         pub fn reset_stream_l2_persist_window(&self) -> Result<()> {
             self.make_current()?;
             let mut attr = CuStreamAttrValue { _pad: [0; 8] };
@@ -4528,7 +4234,6 @@ mod cuda_impl {
                 hit_prop: L2CachePolicy::Normal as c_uint,
                 miss_prop: L2CachePolicy::Normal as c_uint,
             };
-            // SAFETY: Resets stream access policy window to Normal / 0 bytes.
             check_cu("cuStreamSetAttribute", unsafe {
                 (self.driver.cu_stream_set_attribute)(
                     self.raw_stream(),
@@ -4536,7 +4241,6 @@ mod cuda_impl {
                     &attr,
                 )
             })?;
-            // SAFETY: Best-effort release of persisting L2 reservation; ignore unsupported-driver status.
             let _ = unsafe {
                 (self.driver.cu_ctx_set_limit)(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 0)
             };
@@ -4547,17 +4251,14 @@ mod cuda_impl {
     impl Drop for CudaBackend {
         fn drop(&mut self) {
             let _ = self.make_current();
-            // Unload cached PTX modules and cuBLASLt handle while the primary CUDA context is active.
             let _ = self.ptx_rmsnorm_hc_mix.take();
             let _ = self.ptx_ple_gate_value.take();
             let _ = self.cublas_lt.take();
             if !self.stream.is_null() {
-                // SAFETY: `self.stream` was created by `cuStreamCreate`.
                 unsafe {
                     let _ = (self.driver.cu_stream_destroy)(self.stream);
                 }
             }
-            // SAFETY: Releases the primary context retained in `CudaBackend::new`.
             unsafe {
                 let _ = (self.driver.cu_device_primary_ctx_release)(self.device);
             }
@@ -4566,7 +4267,7 @@ mod cuda_impl {
 
     impl ComputeBackend for CudaBackend {
         fn name(&self) -> &'static str {
-            "cuda-sm121-driver"
+            super::cuda_backend_name(self.props.sm_major, self.props.sm_minor)
         }
 
         fn is_cuda(&self) -> bool {
@@ -4654,13 +4355,12 @@ mod cuda_impl {
                     ptr::from_mut(&mut p_out).cast(),
                     ptr::from_mut(&mut eps).cast(),
                 ];
-                // SAFETY: Parameter types match `fused_rmsnorm_hc_mix_h2048` PTX signature.
                 unsafe {
                     func.launch(
                         (params.num_tokens as u32, 1, 1),
                         (256, 1, 1),
                         0,
-                        self.stream,
+                        self.raw_stream(),
                         &mut args,
                     )?;
                 }
@@ -4738,13 +4438,12 @@ mod cuda_impl {
                     ptr::from_mut(&mut p_out).cast(),
                     ptr::from_mut(&mut eps).cast(),
                 ];
-                // SAFETY: Parameter types match `fused_ple_gate_value_h2048` PTX signature.
                 unsafe {
                     func.launch(
                         (params.num_tokens as u32, 1, 1),
                         (256, 1, 1),
                         0,
-                        self.stream,
+                        self.raw_stream(),
                         &mut args,
                     )?;
                 }
@@ -4813,12 +4512,15 @@ mod cuda_impl {
     }
 }
 
-/// Canonical `nvcc` argument list for compiling `qwen4_sm120.cu` to a Blackwell `.cubin`.
-///
-/// Uses `-gencode arch=compute_121a,code=sm_121a` on GB10 (`sm_121a`) instead of `-arch=sm_121a`
-/// because CUDA 13.0 rejects `-arch=sm_121a` for `mma.sync.aligned.block_scale` PTX instructions.
-/// Passes `-DQWEN4_ENABLE_PDL` so `sm_120a` emits `GRIDDEPCONTROL` while `qwen4_sm120.cu`
-/// excludes `__CUDA_ARCH__ == 1210` in its PDL helper macros.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn cuda_backend_name(sm_major: u32, sm_minor: u32) -> &'static str {
+    match (sm_major, sm_minor) {
+        (12, 0) => "cuda-sm120-driver",
+        (12, 1) => "cuda-sm121-driver",
+        _ => "cuda-driver",
+    }
+}
+
 pub fn nvcc_cubin_args(sm_major: u32, sm_minor: u32) -> Vec<String> {
     let gencode = if sm_major == 12 && sm_minor >= 1 {
         "arch=compute_121a,code=sm_121a"
@@ -4835,11 +4537,8 @@ pub fn nvcc_cubin_args(sm_major: u32, sm_minor: u32) -> Vec<String> {
     ]
 }
 
-/// 2 MiB CUDA Virtual Memory Management (VMM) physical backing granularity.
 pub const VMM_DEFAULT_GRANULARITY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Pure geometry planner for 2 MiB CUDA VMM (`cuMemAddressReserve` / `cuMemCreate`) allocations,
-/// enabling elastic KV/SSM backing growth without reallocating or copying existing device pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmmAllocationPlan {
     pub granularity: usize,
@@ -4860,7 +4559,6 @@ impl VmmAllocationPlan {
         }
     }
 
-    /// Bytes to map in an additional `cuMemCreate` chunk to cover `target_bytes`.
     pub fn growth_bytes_needed(&self, current_mapped_bytes: usize, target_bytes: usize) -> Option<usize> {
         if target_bytes <= current_mapped_bytes {
             return Some(0);
@@ -4873,9 +4571,6 @@ impl VmmAllocationPlan {
     }
 }
 
-/// Persisting-L2 ceiling used when the driver does not report
-/// `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`: 96 MiB on RTX PRO 6000 class L2 (128 MiB),
-/// 64 MiB on RTX 5090 class L2 (96 MiB), otherwise the GB10 18 MiB ceiling clamped to the L2 size.
 pub fn default_persisting_l2_bytes(l2_cache_bytes: usize, unified_memory: bool) -> usize {
     if !unified_memory && l2_cache_bytes >= RTX_PRO_6000_L2_CACHE_BYTES {
         RTX_PRO_6000_MAX_PERSISTING_L2_BYTES
@@ -4899,24 +4594,20 @@ mod tests {
         let rtx = HardwareProfile::rtx_5090();
         let gb10 = HardwareProfile::gb10_spark();
 
-        // RTX 5090 must NOT clamp 30 MiB SSM state to GB10's 18 MiB ceiling.
         let w_rtx = L2PersistenceWindow::for_profile(&rtx, 0x1000, ssm_30_mib, 1.0);
         assert_eq!(w_rtx.num_bytes, ssm_30_mib);
         assert_eq!(w_rtx.hit_prop, L2CachePolicy::Persisting);
         assert_eq!(w_rtx.miss_prop, L2CachePolicy::Normal);
 
-        // Requesting beyond RTX 5090 ceiling clamps to 64 MiB.
         let w_rtx_over =
             L2PersistenceWindow::for_profile(&rtx, 0x2000, 80 * 1024 * 1024, 1.5);
         assert_eq!(w_rtx_over.num_bytes, RTX5090_MAX_PERSISTING_L2_BYTES);
         assert_eq!(w_rtx_over.hit_ratio, 1.0);
 
-        // Explicit limit helper clamps cleanly and handles NaN hit_ratio.
         let w_lim = L2PersistenceWindow::for_limit(0x3000, 50 * 1024 * 1024, 48 * 1024 * 1024, f32::NAN);
         assert_eq!(w_lim.num_bytes, 48 * 1024 * 1024);
         assert_eq!(w_lim.hit_ratio, 0.0);
 
-        // GB10 profile and for_gb10 still clamp to 18 MiB.
         let w_gb10 = L2PersistenceWindow::for_profile(&gb10, 0x4000, ssm_30_mib, 0.8);
         assert_eq!(w_gb10.num_bytes, GB10_MAX_PERSISTING_L2_BYTES);
         assert_eq!(w_gb10, L2PersistenceWindow::for_gb10(0x4000, ssm_30_mib, 0.8));
@@ -4961,12 +4652,10 @@ mod tests {
             default_persisting_l2_bytes(GB10_L2_CACHE_BYTES, true),
             GB10_MAX_PERSISTING_L2_BYTES
         );
-        // Unified memory never takes the discrete ceilings, even with a large L2.
         assert_eq!(
             default_persisting_l2_bytes(RTX_PRO_6000_L2_CACHE_BYTES, true),
             GB10_MAX_PERSISTING_L2_BYTES
         );
-        // Small discrete L2 clamps the GB10 fallback to the L2 size.
         assert_eq!(default_persisting_l2_bytes(8 * 1024 * 1024, false), 8 * 1024 * 1024);
     }
 
@@ -5008,7 +4697,6 @@ mod tests {
         assert_send_sync::<CudaStream>();
         assert_send_sync::<CudaEvent>();
 
-        // Verify method signatures compile cleanly against the CUDA driver backend.
         let _alloc: fn(&CudaBackend, usize) -> Result<PinnedHostBuffer> =
             CudaBackend::alloc_pinned_host_bytes;
         let _mk_stream: fn(&CudaBackend) -> Result<CudaStream> = CudaBackend::create_stream;
@@ -5026,8 +4714,6 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_ptx_module_exposes_device_globals_as_ptr_and_size() {
-        // `cuModuleGetGlobal_v2` resolves a `__device__` variable (e.g. `g_perence_trace_ring`)
-        // to its `(CUdeviceptr, bytes)` pair so the host can bind it with one `cuMemcpyHtoD`.
         let _get_global: fn(&PtxModule, &str) -> Result<(u64, usize)> = PtxModule::get_global;
     }
 
@@ -5055,19 +4741,36 @@ mod tests {
     }
 
     #[test]
+    fn elastic_vmm_mapping_batches_coalesce_large_spans_and_preserve_bounds() {
+        assert_eq!(vmm_map_batches(0, 0, 128), vec![]);
+        assert_eq!(vmm_map_batches(4, 9, 128), vec![(4, 5)]);
+        assert_eq!(vmm_map_batches(0, 300, 128), vec![(0, 128), (128, 128), (256, 44)]);
+        assert_eq!(vmm_map_batches(0, 5, 0), vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+        assert_eq!(VMM_MAP_BATCH_BYTES / VMM_2MIB_GRANULARITY, 128);
+    }
+
+    #[test]
+    fn elastic_vmm_reclaim_full_batches_preserves_partially_active_batch() {
+        let batches = vec![(0usize, 128usize), (128, 128), (256, 44)];
+        assert_eq!(vmm_reclaim_full_batches(&batches, 260), 0);
+        assert_eq!(vmm_reclaim_full_batches(&batches, 256), 1);
+        assert_eq!(vmm_reclaim_full_batches(&batches, 150), 1);
+        assert_eq!(vmm_reclaim_full_batches(&batches, 128), 2);
+        assert_eq!(vmm_reclaim_full_batches(&batches, 0), 3);
+        assert_eq!(vmm_reclaim_full_batches(&[], 0), 0);
+    }
+
+    #[test]
     fn elastic_vmm_chunk_plan_supports_disjoint_pinned_tail_chunk_for_dummy_kv_page() {
         let mib = 1024 * 1024;
-        // 384 MiB elastic KV pool + 1 permanently pinned 2 MiB tail chunk for dummy_kv_page_id.
         let mut plan = ElasticVmmChunkPlan::new_with_pinned_tail(384 * mib, 2 * mib, 8 * mib);
         assert_eq!(plan.total_chunks, 192);
         assert_eq!(plan.pinned_tail_chunks, 1);
         assert_eq!(plan.reserved_bytes(), 386 * mib);
         assert_eq!(plan.pinned_tail_byte_offset(), Some(384 * mib));
-        // Growing elastic pages to full 384 MiB maps chunks 0..192 and NEVER touches chunk 192.
         assert_eq!(plan.chunks_to_map_for(384 * mib), Some(0..192));
         plan.mapped_chunks = 192;
         assert_eq!(plan.chunks_to_map_for(386 * mib), None);
-        // Reclaiming idle memory shrinks elastic chunks down to floor 4..192 and preserves tail.
         assert_eq!(plan.chunks_to_reclaim_above(0), Some(4..192));
         plan.mapped_chunks = 4;
         assert_eq!(plan.pinned_tail_chunks, 1);
@@ -5081,11 +4784,9 @@ mod tests {
         assert_eq!(gb10.decode_sms, 16);
         assert_eq!(GreenContextPartitionPlan::for_sm_count(8), None);
 
-        // Must be gated OFF when flag is off, when 128-CTA spinlock is active, or during BW prefill MoE.
         assert!(!should_enable_green_context_overlap(false, 48, false, false));
         assert!(!should_enable_green_context_overlap(true, 48, true, false));
         assert!(!should_enable_green_context_overlap(true, 48, false, true));
-        // Only enabled when explicitly opted in, spinlock removed, and compute+BW (not BW+BW).
         assert!(should_enable_green_context_overlap(true, 48, false, false));
     }
 
@@ -5107,17 +4808,12 @@ mod tests {
 
     #[test]
     fn integrated_soc_defaults_to_blocking_sync_and_honors_overrides() {
-        // Integrated unified-memory SoCs (GB10 Spark) pin the GPU worker onto an isolated P-core
-        // with zero peer threads, so `CU_CTX_SCHED_YIELD` still spins at 100% / 3.9 GHz. Default
-        // to `CU_CTX_SCHED_BLOCKING_SYNC` (0x04) so the core sleeps in WFI during GPU waits.
         assert_eq!(
             resolve_cuda_ctx_sched_flag(true, None, None),
             Some(CU_CTX_SCHED_BLOCKING_SYNC)
         );
-        // Discrete GPUs keep the driver default unless explicitly overridden.
         assert_eq!(resolve_cuda_ctx_sched_flag(false, None, None), None);
 
-        // Explicit `QWEN4_CUDA_SCHED_MODE` overrides win over legacy env and hardware default.
         assert_eq!(
             resolve_cuda_ctx_sched_flag(true, Some("spin"), None),
             Some(CU_CTX_SCHED_SPIN)
@@ -5132,11 +4828,23 @@ mod tests {
         );
         assert_eq!(resolve_cuda_ctx_sched_flag(true, Some("auto"), None), None);
 
-        // Legacy `QWEN4_CUDA_SCHED_YIELD` still works when `QWEN4_CUDA_SCHED_MODE` is unset.
         assert_eq!(resolve_cuda_ctx_sched_flag(true, None, Some("0")), None);
         assert_eq!(
             resolve_cuda_ctx_sched_flag(false, None, Some("1")),
             Some(CU_CTX_SCHED_YIELD)
         );
+    }
+
+    #[test]
+    fn coverage_slot_is_cache_line_aligned() {
+        assert!(std::mem::align_of::<CoverageSlot>() >= 64);
+        assert_eq!(std::mem::size_of::<CoverageSlot>() % 64, 0);
+    }
+
+    #[test]
+    fn cuda_backend_name_matches_compute_capability() {
+        assert_eq!(cuda_backend_name(12, 0), "cuda-sm120-driver");
+        assert_eq!(cuda_backend_name(12, 1), "cuda-sm121-driver");
+        assert_eq!(cuda_backend_name(9, 0), "cuda-driver");
     }
 }

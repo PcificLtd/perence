@@ -80,7 +80,6 @@ fn make_temp_engram_table(num_rows: usize, row_bytes: usize) -> (std::path::Path
     let mut file = File::create(&path).unwrap();
     let mut data = vec![0u8; num_rows * row_bytes];
     for (i, b) in data.iter_mut().enumerate() {
-        // Non-zero FP8 E4M3 pattern (values around +/- 0.125..0.5, never NaN)
         let code = ((i * 37 + 11) % 32) as u8;
         *b = if i % 2 == 0 { 0x20 | code } else { 0xA0 | code };
     }
@@ -124,12 +123,10 @@ fn full_hybrid_layers_produce_finite_logits_and_fire_kv_callbacks_in_exact_order
         )
         .unwrap();
 
-    // Full-attention layers in an 8-layer 3:1 hybrid are strictly [3, 7]
     let fired_layers: Vec<usize> = callback_order.iter().map(|(l, _)| *l).collect();
     assert_eq!(fired_layers, vec![3, 7]);
     assert_eq!(out.kv_layers_completed, vec![3, 7]);
     for (_, pages) in &callback_order {
-        // 10 tokens with page_size=8 => 2 KV pages allocated
         assert_eq!(pages.len(), 2);
     }
 
@@ -167,7 +164,6 @@ fn qwen4_35b_a3b_40_layer_geometry_and_cuda_graph_plan_under_1gb() {
     assert_eq!(summary.num_experts, 256);
     assert_eq!(summary.num_experts_per_tok, 8);
 
-    // Compact CUDA Graph Capture Plan: Decode [1, 2, 4, 8, 12, 16], Prefill [2048, 4096, 8192]
     let decode_plan = GraphCapturePlan::for_role(EngineRole::Decode, &full_cfg);
     assert_eq!(decode_plan.decode_batch_sizes(), &[1, 2, 4, 8, 12, 16]);
     assert!(decode_plan.prefill_chunk_sizes().is_empty());
@@ -209,7 +205,6 @@ fn prefill_12_tokens_matches_prefill_8_plus_4_decode_steps_tightly() {
     let tokens: Vec<u32> = vec![7, 19, 42, 8, 121, 63, 14, 200, 91, 37, 155, 11];
     assert_eq!(tokens.len(), 12);
 
-    // Path A: Single 12-token prefill
     let kv_cfg = KvPoolConfig::from_qwen4_config_with_page_size(&cfg, 4).unwrap();
     let ssm_cfg = SsmPoolConfig::from_qwen4_config(&cfg, 4).unwrap();
     let mut kv_a = KvCacheStorage::new(kv_cfg.clone()).unwrap();
@@ -220,7 +215,6 @@ fn prefill_12_tokens_matches_prefill_8_plus_4_decode_steps_tightly() {
         .prefill_tokens(&tokens, &mut seq_a, &mut kv_a, &mut ssm_a, &[], |_, _| {})
         .unwrap();
 
-    // Path B: 8-token prefill followed by 4 individual 1-token decode steps
     let mut kv_b = KvCacheStorage::new(kv_cfg).unwrap();
     let mut ssm_b = SsmStatePool::new(ssm_cfg).unwrap();
     let mut seq_b = model.allocate_sequence(&mut kv_b, &mut ssm_b).unwrap();
@@ -278,7 +272,6 @@ fn dflash2_verify_3_matching_1_mismatch_accepts_4_rolls_back_and_matches_unspecu
     let kv_cfg = KvPoolConfig::from_qwen4_config_with_page_size(&cfg, 4).unwrap();
     let ssm_cfg = SsmPoolConfig::from_qwen4_config(&cfg, 8).unwrap();
 
-    // Reference Path: Unspeculated step-by-step greedy decoding for 6 generated tokens
     let mut kv_ref = KvCacheStorage::new(kv_cfg.clone()).unwrap();
     let mut ssm_ref = SsmStatePool::new(ssm_cfg.clone()).unwrap();
     let mut seq_ref = model.allocate_sequence(&mut kv_ref, &mut ssm_ref).unwrap();
@@ -308,10 +301,7 @@ fn dflash2_verify_3_matching_1_mismatch_accepts_4_rolls_back_and_matches_unspecu
         ref_tokens.push(next_tok);
         cur_tok = next_tok;
     }
-    // ref_tokens = [t0 (first_token), t1, t2, t3, t4, t5, t6]
 
-    // Speculative Path: Prefill, then construct 8 draft tokens where first 3 match [t1, t2, t3]
-    // and 4th mismatches t4!
     let mut kv_spec = KvCacheStorage::new(kv_cfg).unwrap();
     let mut ssm_spec = SsmStatePool::new(ssm_cfg).unwrap();
     let mut seq_spec = model.allocate_sequence(&mut kv_spec, &mut ssm_spec).unwrap();
@@ -330,7 +320,6 @@ fn dflash2_verify_3_matching_1_mismatch_accepts_4_rolls_back_and_matches_unspecu
     assert_eq!(prefill_spec.first_token, ref_tokens[0]);
     draft_cache.append_tokens(&prompt);
 
-    // Also verify draft_model.propose_block produces 8 valid candidate tokens using sliding window
     let proposed = draft_model
         .propose_block(
             prefill_spec.first_token,
@@ -340,10 +329,8 @@ fn dflash2_verify_3_matching_1_mismatch_accepts_4_rolls_back_and_matches_unspecu
         .unwrap();
     assert_eq!(proposed.len(), draft_cfg.block_size);
     assert!(proposed.iter().all(|&t| (t as usize) < cfg.vocab_size));
-    // Roll back speculative draft proposal cache back to prompt length before controlled verification test
     draft_cache.rollback_to(prompt.len()).unwrap();
 
-    // Craft exact 8-token draft block: 3 matching [t1, t2, t3] + 1 mismatching + 4 suffix tokens
     let wrong_tok = (ref_tokens[4] + 1) % (cfg.vocab_size as u32);
     let controlled_draft = vec![
         ref_tokens[1],
@@ -372,18 +359,15 @@ fn dflash2_verify_3_matching_1_mismatch_accepts_4_rolls_back_and_matches_unspecu
         )
         .unwrap();
 
-    // Must accept EXACTLY 4 tokens: [t1, t2, t3, t4] (3 matched + 1 corrected target token)!
     assert_eq!(verified.matched_draft_count, 3);
     assert_eq!(verified.rejected_draft_count, 5);
     assert_eq!(verified.bonus_token, ref_tokens[4]);
     assert_eq!(verified.accepted_tokens, vec![ref_tokens[1], ref_tokens[2], ref_tokens[3], ref_tokens[4]]);
 
-    // Rollback snapshot slot must be freed (zero leaks), seq_len & draft_cache cleanly rolled back!
     assert_eq!(ssm_spec.used_slots(), ssm_used_before);
     assert_eq!(seq_spec.seq_len, prompt.len() + 4);
     assert_eq!(draft_cache.total_tokens_seen(), prompt.len() + 4);
 
-    // Continue 2 more unspeculated steps from bonus_token (t4) -> must produce IDENTICAL t5, t6 and logits!
     let step4 = model
         .decode_verify_block(
             &[verified.bonus_token],
@@ -418,12 +402,10 @@ fn dflash2_verify_3_matching_1_mismatch_accepts_4_rolls_back_and_matches_unspecu
 fn hack2_prompt_lookup_drafter_extracts_verbatim_multi_token_suffix_match_on_repeated_code() {
     let drafter = PromptLookupDrafter::new(3, 8);
 
-    // Simulated tokenized code snippet:
-    // "fn process(x: u32) -> u32 { x + 1 } ... fn process(x" -> should draft ": u32) -> u32 { x + 1 }"
     let snippet: Vec<u32> = vec![
-        10, 20, 30, 40, 50, 60, 70, 80, 90, 100, // original code block
-        200, 201, 202, // unrelated middle tokens
-        10, 20, // repeated prefix right before anchor_token = 30
+        10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
+        200, 201, 202,
+        10, 20,
     ];
     let anchor_token = 30;
 
@@ -432,15 +414,13 @@ fn hack2_prompt_lookup_drafter_extracts_verbatim_multi_token_suffix_match_on_rep
         .expect("should match 3-gram [10, 20, 30] in earlier history");
     assert_eq!(draft, vec![40, 50, 60, 70, 80, 90]);
 
-    // When no matching 3-gram exists, returns None so caller falls back to DFlash2
     let no_match = drafter.propose_from_history(&snippet, 250, 6);
     assert_eq!(no_match, None);
 
-    // Prefers the MOST RECENT occurrence when a 3-gram appears twice with different continuations
     let multi_history: Vec<u32> = vec![
-        1, 2, 3, 11, 12, 13, 14, // older occurrence
-        99, 1, 2, 3, 21, 22, 23, 24, // newer occurrence
-        88, 1, 2, // trailing prefix before anchor = 3
+        1, 2, 3, 11, 12, 13, 14,
+        99, 1, 2, 3, 21, 22, 23, 24,
+        88, 1, 2,
     ];
     let recent_draft = drafter
         .propose_from_history(&multi_history, 3, 4)
@@ -452,27 +432,22 @@ fn hack2_prompt_lookup_drafter_extracts_verbatim_multi_token_suffix_match_on_rep
 fn hack3_adaptive_draft_controller_scales_depth_8_to_2_to_0_by_confidence_and_acceptance() {
     let mut ctrl = AdaptiveDraftController::default();
 
-    // High confidence + optimistic/high acceptance -> full depth 8
     assert_eq!(ctrl.recommend_draft_len(0.85), 8);
 
-    // Record strong acceptance (6/8, 7/8) -> still drafts 8 when confident, 2 when moderately uncertain
     ctrl.record_verification(6, 8);
     ctrl.record_verification(7, 8);
     assert!(ctrl.rolling_acceptance_rate() > 0.75);
     assert_eq!(ctrl.recommend_draft_len(0.80), 8);
     assert_eq!(ctrl.recommend_draft_len(0.45), 2);
 
-    // Very low draft confidence -> immediately skips speculation (0)
     assert_eq!(ctrl.recommend_draft_len(0.15), 0);
 
-    // Sustained low acceptance (0/8, 1/8, 0/8) on hard reasoning steps -> shrinks to 0 even at medium confidence
     let mut low_ctrl = AdaptiveDraftController::default();
     low_ctrl.record_verification(0, 8);
     low_ctrl.record_verification(1, 8);
     low_ctrl.record_verification(0, 8);
     assert!(low_ctrl.rolling_acceptance_rate() < 0.10);
     assert_eq!(low_ctrl.recommend_draft_len(0.45), 0);
-    // Even if a single step looks confident, depressed rolling acceptance throttles down to 2 (not 8)
     assert_eq!(low_ctrl.recommend_draft_len(0.85), 2);
 }
 
@@ -492,7 +467,6 @@ fn hack6_prefill_slices_last_token_lm_head_and_dflash2_shortlists_vocab_candidat
         .allocate_sequence(&mut kv_storage, &mut ssm_pool)
         .unwrap();
 
-    // Multi-token prompt (12 tokens): prefill MUST invoke lm_head ONLY ONCE (on token N - 1)!
     let prompt: Vec<u32> = (10..22).collect();
     let before = model.lm_head_invocation_count();
     let prefill_out = model
@@ -513,7 +487,6 @@ fn hack6_prefill_slices_last_token_lm_head_and_dflash2_shortlists_vocab_candidat
     );
     assert_eq!(prefill_out.lm_head_invocations, 1);
 
-    // DFlash2 draft proposal MUST use low-rank selector shortlisting (selector_top_k < vocab_size)
     let mut draft_cache = DFlash2StreamCache::new(draft_cfg.clone()).unwrap();
     draft_cache.append_tokens(&prompt);
     let proposal = draft_model
@@ -561,13 +534,10 @@ fn dflash2_zero_match_and_all_eight_match_across_page_boundary_have_exact_state_
     let draft_model =
         DFlash2DraftModel::new_synthetic(draft_cfg.clone(), cfg.vocab_size, 5050).unwrap();
 
-    // Prompt length = 3 with page_size = 4: 1 page initially; verifying 1 anchor + 8 draft tokens
-    // pushes seq_len from 3 -> 12 (3 pages!), crossing TWO page boundaries!
     let prompt = vec![11u32, 22, 33];
     let kv_cfg = KvPoolConfig::from_qwen4_config_with_page_size(&cfg, 4).unwrap();
     let ssm_cfg = SsmPoolConfig::from_qwen4_config(&cfg, 8).unwrap();
 
-    // Unspeculated greedy reference for 10 generated tokens
     let mut kv_ref = KvCacheStorage::new(kv_cfg.clone()).unwrap();
     let mut ssm_ref = SsmStatePool::new(ssm_cfg.clone()).unwrap();
     let mut seq_ref = model.allocate_sequence(&mut kv_ref, &mut ssm_ref).unwrap();
@@ -585,7 +555,6 @@ fn dflash2_zero_match_and_all_eight_match_across_page_boundary_have_exact_state_
         cur = next;
     }
 
-    // Case A: 0 draft tokens match -> must roll back extra KV pages, SSM, PLE conv, and match ref!
     {
         let mut kv_a = KvCacheStorage::new(kv_cfg.clone()).unwrap();
         let mut ssm_a = SsmStatePool::new(ssm_cfg.clone()).unwrap();
@@ -613,7 +582,7 @@ fn dflash2_zero_match_and_all_eight_match_across_page_boundary_have_exact_state_
         assert_eq!(res.matched_draft_count, 0);
         assert_eq!(res.rejected_draft_count, 8);
         assert_eq!(res.accepted_tokens, vec![ref_tokens[1]]);
-        assert_eq!(seq_a.seq_len, prompt.len() + 1); // 4 tokens -> fits in 1 page!
+        assert_eq!(seq_a.seq_len, prompt.len() + 1);
         assert_eq!(
             seq_a.kv_pages.len(),
             1,
@@ -627,14 +596,12 @@ fn dflash2_zero_match_and_all_eight_match_across_page_boundary_have_exact_state_
         assert_eq!(ssm_a.used_slots(), 1);
         assert_eq!(dc_a.total_tokens_seen(), prompt.len() + 1);
 
-        // Next unspeculated step must match ref_tokens[2] identically!
         let next_step = model
             .decode_verify_block(&[res.bonus_token], &mut seq_a, &mut kv_a, &mut ssm_a, &[])
             .unwrap();
         assert_eq!(Qwen4Model::argmax_token(&next_step.token_logits[0]), ref_tokens[2]);
     }
 
-    // Case B: All 8 draft tokens match -> must accept 9 tokens (8 matched + 1 bonus) and match ref!
     {
         let mut kv_b = KvCacheStorage::new(kv_cfg.clone()).unwrap();
         let mut ssm_b = SsmStatePool::new(ssm_cfg.clone()).unwrap();
@@ -666,21 +633,19 @@ fn dflash2_zero_match_and_all_eight_match_across_page_boundary_have_exact_state_
         assert_eq!(res.rejected_draft_count, 0);
         assert_eq!(res.bonus_token, ref_tokens[9]);
         assert_eq!(res.accepted_tokens, ref_tokens[1..10].to_vec());
-        assert_eq!(seq_b.seq_len, prompt.len() + 9); // 12 tokens -> 3 pages
+        assert_eq!(seq_b.seq_len, prompt.len() + 9);
         assert_eq!(kv_b.pool.used_pages(), 3);
         assert_eq!(ssm_b.used_slots(), 1);
 
-        // Next unspeculated step after 9-token acceptance must match ref_tokens[10]!
         let next_step = model
             .decode_verify_block(&[res.bonus_token], &mut seq_b, &mut kv_b, &mut ssm_b, &[])
             .unwrap();
         assert_eq!(Qwen4Model::argmax_token(&next_step.token_logits[0]), ref_tokens[10]);
     }
 
-    // Case C: KV OOM during verify_and_accept_block must release SSM rollback snapshot and roll back draft_cache!
     {
         let mut tiny_kv_cfg = kv_cfg;
-        tiny_kv_cfg.capacity_tokens = 4; // strictly 1 page total!
+        tiny_kv_cfg.capacity_tokens = 4;
         let mut kv_c = KvCacheStorage::new(tiny_kv_cfg).unwrap();
         let mut ssm_c = SsmStatePool::new(ssm_cfg).unwrap();
         let mut seq_c = model.allocate_sequence(&mut kv_c, &mut ssm_c).unwrap();
@@ -723,11 +688,10 @@ fn dflash2_zero_match_and_all_eight_match_across_page_boundary_have_exact_state_
 #[test]
 fn allocate_page_avoiding_does_not_leak_skipped_pages_on_oom() {
     let mut cfg = tiny_qwen4_config();
-    cfg.max_context_tokens = 8; // 2 pages of page_size=4
+    cfg.max_context_tokens = 8;
     let kv_cfg = KvPoolConfig::from_qwen4_config_with_page_size(&cfg, 4).unwrap();
     let mut kv = KvCacheStorage::new(kv_cfg).unwrap();
 
-    // Avoid BOTH page 0 and page 1 -> must fail with OutOfKvPages and leave free_pages() == 2!
     let res = kv.allocate_page_avoiding(&[KvPageId(0), KvPageId(1)]);
     assert!(res.is_err());
     assert_eq!(
@@ -770,7 +734,6 @@ fn from_safetensors_dir_hydrates_language_model_prefixed_and_tied_embeddings() {
                 &[cfg.hidden_size],
                 &norm_bytes,
             ),
-            // Visual tensor should be skipped by LoadFilter::text_only_dflash2()
             (
                 "model.visual.patch_embed.weight",
                 qwen4_core::DType::F32,
@@ -782,10 +745,187 @@ fn from_safetensors_dir_hydrates_language_model_prefixed_and_tied_embeddings() {
     .unwrap();
 
     let loaded = Qwen4Model::from_safetensors_dir(&dir, cfg, None).unwrap();
-    assert_eq!(loaded.embed_tokens, emb_vals);
+    assert_eq!(loaded.embed_tokens.as_ref(), emb_vals.as_slice());
     assert_eq!(loaded.final_norm_weight, norm_vals);
-    // When lm_head.weight is absent, tied embeddings should hydrate lm_head from embed_tokens!
-    assert_eq!(loaded.lm_head, emb_vals);
+    assert_eq!(loaded.lm_head.as_ref(), emb_vals.as_slice());
+    assert!(
+        std::sync::Arc::ptr_eq(&loaded.embed_tokens, &loaded.lm_head),
+        "tied lm_head must share embed_tokens allocation instead of cloning"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dflash2_select_shortlist_matches_full_sort_and_handles_edge_k() {
+    let cfg = tiny_qwen4_config();
+    let mut draft_cfg = tiny_dflash2_config(&cfg);
+    draft_cfg.selector_top_k = 7;
+    let draft = DFlash2DraftModel::new_synthetic(draft_cfg.clone(), cfg.vocab_size, 9091).unwrap();
+    let query: Vec<f32> = (0..cfg.hidden_size)
+        .map(|i| ((i as f32) * 0.37).sin())
+        .collect();
+    let shortlist = draft.select_shortlist(&query);
+    assert_eq!(shortlist.len(), 7);
+
+    let mut full_cfg = draft_cfg.clone();
+    full_cfg.selector_top_k = cfg.vocab_size;
+    let full_draft =
+        DFlash2DraftModel::new_synthetic(full_cfg, cfg.vocab_size, 9091).unwrap();
+    let full_order = full_draft.select_shortlist(&query);
+    assert_eq!(full_order.len(), cfg.vocab_size);
+    assert_eq!(shortlist, full_order[..7]);
+
+    let mut zero_cfg = draft_cfg;
+    zero_cfg.selector_top_k = 0;
+    assert!(DFlash2DraftModel::new_synthetic(zero_cfg, cfg.vocab_size, 9091).is_err());
+}
+
+#[test]
+fn dflash2_partial_rejection_replays_accepted_prefix_in_one_lm_head_pass() {
+    let cfg = tiny_qwen4_config();
+    let draft_cfg = tiny_dflash2_config(&cfg);
+    let model = Qwen4Model::new_synthetic(cfg.clone(), 4242).unwrap();
+    let draft_model =
+        DFlash2DraftModel::new_synthetic(draft_cfg.clone(), cfg.vocab_size, 5252).unwrap();
+
+    let prompt = vec![5u32, 9, 13];
+    let kv_cfg = KvPoolConfig::from_qwen4_config_with_page_size(&cfg, 4).unwrap();
+    let ssm_cfg = SsmPoolConfig::from_qwen4_config(&cfg, 8).unwrap();
+
+    let mut kv_ref = KvCacheStorage::new(kv_cfg.clone()).unwrap();
+    let mut ssm_ref = SsmStatePool::new(ssm_cfg.clone()).unwrap();
+    let mut seq_ref = model.allocate_sequence(&mut kv_ref, &mut ssm_ref).unwrap();
+    let pre_ref = model
+        .prefill_tokens(&prompt, &mut seq_ref, &mut kv_ref, &mut ssm_ref, &[], |_, _| {})
+        .unwrap();
+    let mut ref_tokens = vec![pre_ref.first_token];
+    let mut cur = pre_ref.first_token;
+    for _ in 0..10 {
+        let step = model
+            .decode_verify_block(&[cur], &mut seq_ref, &mut kv_ref, &mut ssm_ref, &[])
+            .unwrap();
+        let next = Qwen4Model::argmax_token(&step.token_logits[0]);
+        ref_tokens.push(next);
+        cur = next;
+    }
+
+    let mut kv = KvCacheStorage::new(kv_cfg).unwrap();
+    let mut ssm = SsmStatePool::new(ssm_cfg).unwrap();
+    let mut seq = model.allocate_sequence(&mut kv, &mut ssm).unwrap();
+    let mut dc = DFlash2StreamCache::new(draft_cfg).unwrap();
+    let pre = model
+        .prefill_tokens(&prompt, &mut seq, &mut kv, &mut ssm, &[], |_, _| {})
+        .unwrap();
+    dc.append_tokens(&prompt);
+
+    let wrong = (ref_tokens[4] + 1) % (cfg.vocab_size as u32);
+    let draft = vec![
+        ref_tokens[1],
+        ref_tokens[2],
+        ref_tokens[3],
+        wrong,
+        1,
+        2,
+        3,
+        4,
+    ];
+    let before_lm = model.lm_head_invocation_count();
+    let mut pools = VerifyPools {
+        kv_storage: &mut kv,
+        ssm_pool: &mut ssm,
+        draft_cache: &mut dc,
+    };
+    let res = draft_model
+        .verify_and_accept_block(&model, pre.first_token, &draft, &mut seq, &mut pools)
+        .unwrap();
+    let lm_delta = model.lm_head_invocation_count() - before_lm;
+
+    assert_eq!(res.matched_draft_count, 3);
+    assert_eq!(res.rejected_draft_count, 5);
+    assert_eq!(res.accepted_tokens, ref_tokens[1..=4]);
+    assert_eq!(
+        lm_delta,
+        (1 + draft.len()) + 1,
+        "partial rejection must replay accepted_prefix in one pass with only_last_token_logits"
+    );
+    assert_eq!(seq.seq_len, prompt.len() + 4);
+    assert_eq!(ssm.used_slots(), 1);
+    assert_eq!(dc.total_tokens_seen(), prompt.len() + 4);
+
+    let next_step = model
+        .decode_verify_block(&[res.bonus_token], &mut seq, &mut kv, &mut ssm, &[])
+        .unwrap();
+    assert_eq!(Qwen4Model::argmax_token(&next_step.token_logits[0]), ref_tokens[5]);
+}
+
+#[test]
+fn qsa_full_attention_prefill_matches_token_by_token_with_cached_indexer() {
+    let mut cfg = tiny_qwen4_config();
+    cfg.indexer_compress_ratio = 4;
+    cfg.indexer_budget = 8;
+    let model = Qwen4Model::new_synthetic(cfg.clone(), 7777).unwrap();
+    let full = model
+        .layers
+        .iter()
+        .find_map(|l| match &l.attention {
+            qwen4_model::layers::AttentionSublayer::Full(f) => Some(f),
+            _ => None,
+        })
+        .expect("tiny config has a full-attention layer");
+
+    let page_size = 4usize;
+    let kv_cfg = KvPoolConfig::from_qwen4_config_with_page_size(&cfg, page_size).unwrap();
+    let num_tokens = 10usize;
+    let page_table = vec![0usize, 1, 2];
+    let kv_pages = vec![
+        KvPageId(0),
+        KvPageId(1),
+        KvPageId(2),
+    ];
+    let x: Vec<f32> = (0..(num_tokens * cfg.hidden_size))
+        .map(|i| ((i as f32) * 0.13).cos())
+        .collect();
+    let positions: Vec<u32> = (0..num_tokens as u32).collect();
+
+    let mut kv_batch = KvCacheStorage::new(kv_cfg.clone()).unwrap();
+    let (k_b, v_b) = kv_batch.layer_kv_mut(full.full_slot_idx).unwrap();
+    let mut ctx_b = qwen4_model::FullAttnContext {
+        positions: &positions,
+        page_table: &page_table,
+        kv_pages: &kv_pages,
+        page_size,
+        kv_dtype: kv_cfg.kv_dtype,
+        k_cache: k_b,
+        v_cache: v_b,
+    };
+    let out_batch = full.forward(&x, &mut ctx_b, &mut |_, _| {}).unwrap();
+
+    let mut kv_seq = KvCacheStorage::new(kv_cfg.clone()).unwrap();
+    let (k_s, v_s) = kv_seq.layer_kv_mut(full.full_slot_idx).unwrap();
+    let mut out_seq = Vec::with_capacity(out_batch.len());
+    for t in 0..num_tokens {
+        let mut ctx_s = qwen4_model::FullAttnContext {
+            positions: &positions[t..t + 1],
+            page_table: &page_table,
+            kv_pages: &kv_pages,
+            page_size,
+            kv_dtype: kv_cfg.kv_dtype,
+            k_cache: k_s,
+            v_cache: v_s,
+        };
+        let step = full
+            .forward(
+                &x[t * cfg.hidden_size..(t + 1) * cfg.hidden_size],
+                &mut ctx_s,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        out_seq.extend_from_slice(&step);
+    }
+
+    assert_eq!(out_batch.len(), out_seq.len());
+    for (i, (a, b)) in out_batch.iter().zip(out_seq.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "QSA output mismatch at index {i}: {a} vs {b}");
+    }
 }

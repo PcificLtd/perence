@@ -76,7 +76,6 @@ const MAX_PREFIX_INDEX_BLOCKS: usize = 65_536;
 const MAX_METRIC_SAMPLES: usize = 4_096;
 const MAX_RETAINED_HANDOFFS: usize = 4_096;
 
-/// Prefix-aware page-block hash index mapping cached prompt prefixes to Prefill workers.
 #[derive(Debug, Clone)]
 pub struct PrefixCacheIndex {
     page_size: usize,
@@ -529,8 +528,6 @@ impl Router {
             )
             .await;
 
-            // Keep `tx` alive until final metrics and handoff stage are committed so draining `rx`
-            // strictly observes completed state with no race.
             let mut guard = state.lock().expect("router state lock");
             guard.metrics.active_requests = guard.metrics.active_requests.saturating_sub(1);
             for w in &mut guard.workers {
@@ -585,8 +582,6 @@ async fn run_1p1d_request(
     )
     .await;
 
-    // Always notify the backend to release active decode streams, DFlash2 caches, and KV/SSM slots
-    // whether the request completed normally, hit an error, or the client disconnected early.
     let cleanup_diff = crate::scheduler::StepDiff {
         step_id: 0,
         slot: crate::scheduler::BufferSlot::SlotA,
@@ -613,7 +608,6 @@ async fn run_1p1d_request_inner(
 ) -> Result<(), RouterError> {
     let request_start = Instant::now();
 
-    // Stage 1: Chunked Prefill on Prefill Scheduler profile.
     {
         let mut guard = state.lock().expect("router state lock");
         if let Some(rec) = guard.handoffs.get_mut(&request_id) {
@@ -650,7 +644,6 @@ async fn run_1p1d_request_inner(
         ))
     })?;
 
-    // Stage 2: KV + SSM RDMA Handoff Transition.
     {
         let mut guard = state.lock().expect("router state lock");
         if let Some(rec) = guard.handoffs.get_mut(&request_id) {
@@ -660,7 +653,6 @@ async fn run_1p1d_request_inner(
         }
     }
 
-    // Stage 3: Pure Decode on Decode Scheduler profile (zero prefill stalls).
     {
         let mut guard = state.lock().expect("router state lock");
         if let Some(rec) = guard.handoffs.get_mut(&request_id) {
@@ -747,7 +739,6 @@ async fn run_1p1d_request_inner(
 
         decode_sched.commit_step_output(output)?;
         if finished {
-            // Drain final removal diff cleanly if any.
             let _ = decode_sched.prepare_next_step()?;
             break;
         }
@@ -773,7 +764,6 @@ mod tests {
         let shared: Vec<TokenId> = (0..12).collect();
         index.record_prefix("prefill-0", &shared);
 
-        // First 8 tokens match prefill-0 (2 full 4-token pages).
         let mut query = shared[..8].to_vec();
         query.extend([99, 100, 101, 102]);
         let hit = index.lookup_best_worker(&query);
@@ -886,7 +876,6 @@ mod tests {
                                 prefilled_tokens: added.num_computed_tokens,
                             });
                         } else if added.phase == RequestPhase::Decode {
-                            // Simulate a 5-token DFlash2 accepted speculative block
                             sampled_tokens.push(SampledToken {
                                 request_id: added.request_id,
                                 token_ids: vec![10, 11, 12, 13, 14],

@@ -1,4 +1,3 @@
-// Dense NVFP4/FP8/BF16 GEMV/GEMM, activation row quantizers, and elementwise conversion kernels.
 #pragma once
 
 extern "C" __global__ void f32_to_bf16_vec(
@@ -26,8 +25,6 @@ extern "C" __global__ void swiglu_vec(
     if (i < total) out[i] = silu_f(gate[i]) * up[i];
 }
 
-// Fast vectorized float4 -> half2 x 2 conversion with Blackwell PDL hooks.
-// Grid: ((total + 1023) / 1024, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void f32_to_fp16_vec(
     const float* __restrict__ src,
     __half* __restrict__ dst,
@@ -54,10 +51,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void f32_to_fp16_vec(
     pdl_launch_dependents();
 }
 
-// V11-P1: Compile-time B=1 4 KiB SMEM-staged low-register NVFP4 FP16x GEMV (8 blocks/SM, 0 spills):
-//   - All 4 warps share ONE coalesced X_fp16 load into swizzled `s_x[1][256]` (eliminates 4x L1/L2 replays!).
-//   - Hoists k0=0..2047 read-only weight+scale prefetch ABOVE `pdl_wait_primary()`!
-// Grid: ((N + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_fp16x_b1_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
@@ -76,16 +69,10 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_fp16x_b1_sm120(
 
     const Nvfp4K0PrefetchSm120 pre = prefetch_nvfp4_k0_sm120(W_u8, W_scale, N, K, row, lane);
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
     gemv_nvfp4_fp16x_constb_impl_smem_prefetched<1, 1>(W_u8, W_scale, tensor_scale, X_fp16, Y, N, K, row, tid, lane, s_x, pre);;
 }
 
-// V11-P1: Compile-time B=2 8 KiB SMEM-staged low-register NVFP4 FP16x GEMV (8 blocks/SM, 0 spills):
-//   - Fixes V10 B=2 20-44% regression vs B=4 caused by uncoalesced X_fp16 L1/L2 replays across 4 warps!
-//   - Hoists k0=0..2047 read-only weight+scale prefetch ABOVE `pdl_wait_primary()`!
-// Grid: ((N + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_fp16x_b2_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
@@ -104,15 +91,10 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_fp16x_b2_sm120(
 
     const Nvfp4K0PrefetchSm120 pre = prefetch_nvfp4_k0_sm120(W_u8, W_scale, N, K, row, lane);
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
     gemv_nvfp4_fp16x_constb_impl_smem_prefetched<2, 2>(W_u8, W_scale, tensor_scale, X_fp16, Y, N, K, row, tid, lane, s_x, pre);;
 }
 
-// Compile-time B=3 SMEM-staged low-register NVFP4 FP16x GEMV (12 KiB SMEM, 8 blocks/SM, 0 spills).
-// V10-P4: Hoists k0=0..2047 read-only weight+scale prefetch ABOVE `pdl_wait_primary()`!
-// Grid: ((N + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_fp16x_b3_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
@@ -135,9 +117,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_fp16x_b3_sm120(
     pdl_launch_dependents();
 }
 
-// Compile-time B=4 SMEM-staged low-register NVFP4 FP16x GEMV (16 KiB SMEM, 6 blocks/SM, 0 spills).
-// V10-P4: Hoists k0=0..2047 read-only weight+scale prefetch ABOVE `pdl_wait_primary()`!
-// Grid: ((N + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 6) void gemv_nvfp4_fp16x_b4_exact_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
@@ -160,16 +139,12 @@ extern "C" __global__ __launch_bounds__(128, 6) void gemv_nvfp4_fp16x_b4_exact_s
     pdl_launch_dependents();
 }
 
-// Universal B = 1..=8+ dispatcher reading W strictly ONCE across up to 8 tokens:
-//   - B=1, 2: zero-SMEM direct L1 path
-//   - B=3..=8: single-W-read bank-conflict-free SMEM-staged path (32 KiB SMEM, 0 spills!)
-// Grid: ((N + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 3) void gemv_nvfp4_fp16x_b8_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16, // [B, K]
-    float* __restrict__ Y,             // [B, N]
+    const __half* __restrict__ X_fp16,
+    float* __restrict__ Y,
     int N,
     int K,
     int B
@@ -207,19 +182,12 @@ extern "C" __global__ __launch_bounds__(128, 3) void gemv_nvfp4_fp16x_b8_sm120(
     pdl_launch_dependents();
 }
 
-// V9: SMEM-staged batched small-N (e.g. hc.down [256, 8192] reading hc_normed_fp16) NVFP4 FP16x GEMV
-// for B = 1..=8:
-//   - Stages 2048-elem K-tiles of `X_fp16` into 32 KiB SMEM `s_x[8][256]` via 100% coalesced `uint4`
-//     loads AND stages vectorized 128-bit `uint4` weights (`ld_cs_u4_sm120`) + deduplicated 2-byte
-//     `uint16_t` scales (`ld_cs_u16_sm120`) into 1.125 KiB SMEM `s_w[64]` / `s_sc[64]` in the SAME
-//     barrier (eliminates 32-bit/1-byte load waste, 4x fewer weight & scale load instructions, 0 spills!).
-// Grid: (N, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_fp16x_small_n_batched_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16, // [B, K]
-    float* __restrict__ Y,             // [B, N]
+    const __half* __restrict__ X_fp16,
+    float* __restrict__ Y,
     int N,
     int K,
     int B
@@ -227,19 +195,18 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_fp16x_small_n_ba
     const int row = blockIdx.x;
     if (row >= N || B <= 0) return;
 
-    const int tid = threadIdx.x;  // 0..255
-    const int warp_id = tid >> 5; // 0..7
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int scales_per_row = K >> 4;
     const uint4* w_row_u4 = reinterpret_cast<const uint4*>(W_u8 + (size_t)row * (K >> 1));
     const uint16_t* s_row_u16 = reinterpret_cast<const uint16_t*>(W_scale + (size_t)row * scales_per_row);
 
-    __shared__ __align__(16) uint4 s_x[8][128]; // 16 KiB SMEM: 8 tokens x 1024 FP16 (< 34 KiB total at LB(256,3))
-    __shared__ __align__(16) uint4 s_w[32];     // 512 B SMEM: 32 vectorized uint4 weight chunks
-    __shared__ uint16_t s_sc[32];               // 64 B SMEM: 32 deduplicated FP8x2 scale pairs
-    __shared__ float s_red[8][8];               // 256 B -> 17,216 B total (3 CTAs/SM = 51.6 KiB <= 100 KiB)
+    __shared__ __align__(16) uint4 s_x[8][128];
+    __shared__ __align__(16) uint4 s_w[32];
+    __shared__ uint16_t s_sc[32];
+    __shared__ float s_red[8][8];
 
-    // V10-P1: Hoist first k0=0 read-only weight & scale prefetch ABOVE pdl_wait_primary()!
     const int tile_vec0 = min(1024, K) >> 5;
     uint4 pre_w0{};
     uint16_t pre_sc0 = 0u;
@@ -258,8 +225,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_fp16x_small_n_ba
 
         for (int k0 = 0; k0 < K; k0 += 1024) {
             const int tile_k = min(1024, K - k0);
-            const int tile_u4 = tile_k >> 3;  // 8 FP16 per uint4 (<= 128)
-            const int tile_vec = tile_k >> 5; // 32 NVFP4 weights per uint4 (<= 32)
+            const int tile_u4 = tile_k >> 3;
+            const int tile_vec = tile_k >> 5;
             const int vec_base = k0 >> 5;
 
             if (tid < tile_u4) {
@@ -280,8 +247,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_fp16x_small_n_ba
             __syncthreads();
 
             if (tid < tile_u4) {
-                const int chunk = tid >> 2; // 0..31
-                const int q = tid & 3;      // 0..3 (8 NVFP4 weights = 4 bytes)
+                const int chunk = tid >> 2;
+                const int q = tid & 3;
                 const uint32_t raw_w = reinterpret_cast<const uint32_t*>(&s_w[chunk])[q];
                 const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&raw_w);
                 const float2 sc2 = fp8x2_to_f2(s_sc[chunk]);
@@ -328,16 +295,10 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_fp16x_small_n_ba
     pdl_launch_dependents();
 }
 
-// V7-P5: Zero-padded cuBLASLt block-16 NVFP4 prefill activation quantization:
-//   - Quantizes rows 0..B-1 from `src [B, K]` into `dst_packed [eff_M_padded, K/2]`
-//   - Explicitly zero-pads `dst_packed[row]` for `B <= row < max(B, M_padded)` so bucketed
-//     `b_gemm % 16 == 0` cuBLASLt prefill never reads stale padding nibbles!
-//   - Zero-pads all `dst_swizzled_scales` padding slots up to `pad128(max(B, M_padded))`.
-// Grid: ((pad4(K / 16) + 15) / 16, pad128(max(B, M_padded)), 1), Block: (256, 1, 1).
 extern "C" __global__ void quantize_f32_to_nvfp4_block16_swizzled_padded(
-    const float* __restrict__ src,             // [B, K] f32
-    uint8_t* __restrict__ dst_packed,          // [max(B, M_padded), K/2] nvfp4 e2m1
-    uint8_t* __restrict__ dst_swizzled_scales, // [pad128(max(B, M_padded)), pad4(K/16)] fp8 e4m3
+    const float* __restrict__ src,
+    uint8_t* __restrict__ dst_packed,
+    uint8_t* __restrict__ dst_swizzled_scales,
     float tensor_scale,
     int B,
     int M_padded,
@@ -351,8 +312,8 @@ extern "C" __global__ void quantize_f32_to_nvfp4_block16_swizzled_padded(
 
     pdl_wait_primary();
 
-    const int half_id = threadIdx.x >> 4; // 0..15
-    const int hlane = threadIdx.x & 15;   // 0..15
+    const int half_id = threadIdx.x >> 4;
+    const int hlane = threadIdx.x & 15;
     const int k_block = blockIdx.x * 16 + half_id;
     const int k_blocks = K >> 4;
     const int k_blocks_padded = (k_blocks + 3) & ~3;
@@ -396,14 +357,12 @@ extern "C" __global__ void quantize_f32_to_nvfp4_block16_swizzled_padded(
     pdl_launch_dependents();
 }
 
-// 1. NVFP4 x FP16 Tensor Core GEMV, 16 rows x B <= 8 tokens per block.
-// Grid: ((N + 15) / 16, 1, 1), Block: (128, 1, 1). N % 16 == 0, K % 64 == 0, 1 <= B <= 8.
 extern "C" __global__ __launch_bounds__(128, 4) void gemv_nvfp4_tc_b8_v17_sm120(
-    const uint8_t* __restrict__ W_u8,    // [N, K/2] packed NVFP4
-    const uint8_t* __restrict__ W_scale, // [N, K/16] FP8 E4M3
+    const uint8_t* __restrict__ W_u8,
+    const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,   // [B, K]
-    float* __restrict__ Y,               // [B, N]
+    const __half* __restrict__ X_fp16,
+    float* __restrict__ Y,
     int N,
     int K,
     int B
@@ -423,20 +382,12 @@ extern "C" __global__ __launch_bounds__(128, 4) void gemv_nvfp4_tc_b8_v17_sm120(
     tc_tile_store_f32_v17_sm120(s_red, acc, Y, tensor_scale, N, B, row_base, tid);
 }
 
-// ============================================================================
-// V26-1: per-row NVFP4 activation quantization (FP32 or BF16 input).
-// ============================================================================
-// g = amax / (6 * 448) (row_gs), block scale = ue4m3(blk_amax / 6 / g), nibble =
-// e2m1_rne(x / (ue4m3 * g)). Every step uses round-to-nearest intrinsics so the result does not
-// depend on --use_fast_math and matches the CPU reference bit for bit. One warp per row; lane l
-// owns 16-element blocks l, l + 32, ... (K = 2048 -> 4 blocks/lane, K = 512 -> 1 block/lane).
-// Grid: ((num_rows + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void nvfp4_quantize_rows_v26_sm120(
-    const float* __restrict__ src_f32,          // [num_rows, K] f32 (read when src_bf16 == nullptr)
-    const __nv_bfloat16* __restrict__ src_bf16, // [num_rows, K] bf16 (nullable)
-    uint8_t* __restrict__ dst_packed,           // [num_rows, K / 2] e2m1
-    uint8_t* __restrict__ dst_scales,           // [num_rows, K / 16] ue4m3
-    float* __restrict__ row_gs,                 // [num_rows] f32
+    const float* __restrict__ src_f32,
+    const __nv_bfloat16* __restrict__ src_bf16,
+    uint8_t* __restrict__ dst_packed,
+    uint8_t* __restrict__ dst_scales,
+    float* __restrict__ row_gs,
     int num_rows,
     int K
 ) {
@@ -493,28 +444,12 @@ extern "C" __global__ __launch_bounds__(128, 8) void nvfp4_quantize_rows_v26_sm1
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V28-1: NVFP4 x BF16 Tensor Core GEMM (shared_down_proj and spike-prone dense projections)
-// ============================================================================
-// Y[M, N] = (X[M, K] . dequant(W)[N, K]^T) * tensor_scale for any M >= 1, N % 16 == 0,
-// K % 64 == 0. CTA tile BM = 32 x BN = 64 x BK = 64; warp w owns output columns 16 w .. 16 w + 15
-// (2 n8 tiles) over 2 m16 tiles (the second is skipped, warp-uniformly, when the CTA has <= 16
-// valid rows, which is every decode launch with M <= 16).
-// Pipeline (2 stages): the weight / scale slices of k-tile kt + 1 stream in with cp.async
-// (L2::evict_first) and its FP32 X slice is loaded into registers while the MMAs of k-tile kt
-// run; the X registers are then converted to BF16 and stored to the free stage, so no separate
-// FP32 -> BF16 conversion kernel exists. Rows >= M load zeros; columns >= N (N % 64 != 0) load
-// a clamped valid weight row and are never stored.
-// Launch geometry at N = 2048: M = 256 -> 32 x 8 = 256 CTAs (1.5 waves on 170 SMs),
-// M = 2048 -> 32 x 64 = 2048 CTAs.
-// Static SMEM: 15,872 B. Registers: 16 accumulators + 16 prefetched X floats + 8 A words.
-// Grid: ((N + 63) / 64, (M + 31) / 32, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_gemm_bf16_tc_v28_sm120(
-    const uint8_t* __restrict__ w_packed, // [N, K / 2] e2m1
-    const uint8_t* __restrict__ w_scales, // [N, K / 16] ue4m3
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ w_scales,
     float tensor_scale,
-    const float* __restrict__ X,          // [M, K] f32
-    float* __restrict__ Y,                // [M, N] f32
+    const float* __restrict__ X,
+    float* __restrict__ Y,
     int M,
     int N,
     int K
@@ -538,8 +473,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_gemm_bf16_tc_v28_sm12
     const bool two_m = m_blk + 16 < M;
     const int num_k_tiles = K >> 6;
 
-    // Weight slice: row w_r, 16-byte half w_c of its 32-byte BK slice (one cp.async per thread).
-    // Scales: threads 0..63 copy the 4 block scales of row tid.
     const int w_r = tid >> 1;
     const int w_c = (tid & 1) << 4;
     const int n_glob = n_blk + w_r;
@@ -547,7 +480,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_gemm_bf16_tc_v28_sm12
     const uint8_t* sc_src = w_scales + (size_t)min(n_blk + (tid & 63), N - 1) * (size_t)(K >> 4);
     const uint64_t policy = v9p_make_evict_first_policy();
 
-    // X slice: 32 rows x 64 f32 = 512 float4, 4 per thread (row idx >> 4, float4 column idx & 15).
     float4 xr[4];
     auto load_x = [&](int kt) {
         #pragma unroll
@@ -639,7 +571,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_gemm_bf16_tc_v28_sm12
                 }
             }
         }
-        // Stage cur ^ 1 was last read in iteration kt - 1, before the barrier above.
         if (has_next) store_x(cur ^ 1);
         __syncthreads();
     }
@@ -667,15 +598,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_gemm_bf16_tc_v28_sm12
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V33-4: FP16 -> NVFP4 block-16 row quantizer (for DFlash2 W4A4 shortlist lm_head).
-// Grid: (ceil(num_rows / 4), 1, 1), Block: (128, 1, 1).
-// ============================================================================
 extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_quantize_rows_fp16_v33_sm120(
-    const __half* __restrict__ src_fp16, // [num_rows, K]
-    uint8_t* __restrict__ dst_packed,    // [num_rows, K / 2] e2m1
-    uint8_t* __restrict__ dst_scales,    // [num_rows, K / 16] ue4m3
-    float* __restrict__ row_gs,          // [num_rows] f32
+    const __half* __restrict__ src_fp16,
+    uint8_t* __restrict__ dst_packed,
+    uint8_t* __restrict__ dst_scales,
+    float* __restrict__ row_gs,
     int num_rows,
     int K
 ) {
@@ -749,25 +676,13 @@ extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_quantize_rows_fp16_v3
     pdl_launch_dependents();
 }
 
-// 8. 188-SM Small-N Blackwell Native NVFP4 W4A4 GEMM (`hc.down [256, 8192]`, `k_proj/v_proj [512, 2048]`):
-//    Replaces 2-CTA / 4-CTA `cuBLASLt` launches at `B = 16..512` with `grid = (N / 8, ceil(B / 16), 1)`
-//    (128..1024 CTAs across all 188 SMs!). Each CTA uses 4 independent warps splitting K in 128-elem
-//    tiles with ZERO `__syncthreads()` inside the K-loop and reads `x_scales_128x4` directly.
-//    Grid: (N / 8, ceil(B / 16), 1), Block: (128, 1, 1). Requires N % 8 == 0, K % 128 == 0.
-// 8. 188-SM Small-N / Small-M Native NVFP4 W4A4 GEMM (`nvfp4_w4a4_small_n_v36_sm120`):
-//    Eliminates 16..32-CTA `cuBLASLt 128x128` + `splitKreduce` under-fill at `B = 9..64`
-//    (`N <= 4096`) and narrow `N <= 512` (`B = 9..512`, e.g., `hc.down`, `k_proj`, `v_proj`).
-//    Uses 8 warps (256 threads) splitting `K` 8 ways (`kt += 8`) to halve serial K-iterations on
-//    `hc.down` (`K = 8192`: 8 iters vs 16!). When `gridDim.y == 1` (`N > 512, B <= 64`), each CTA
-//    processes all `m_tiles = ceil(B / 16)` (`<= 4`, `BM <= 64`) reusing each `W` tile in registers.
-//    Grid: (N / 8, grid_y, 1), Block: (256, 1, 1). Requires N % 8 == 0, K % 128 == 0.
 extern "C" __global__ __launch_bounds__(256, 3) void nvfp4_w4a4_small_n_v36_sm120(
-    const uint8_t* __restrict__ w_u8,            // [N, K/2] packed E2M1
-    const uint8_t* __restrict__ w_sc,            // [N, K/16] row-major UE4M3
-    const uint8_t* __restrict__ x_packed,        // [B_pad, K/2] packed E2M1
-    const uint8_t* __restrict__ x_scales_128x4,  // cuBLASLt 128x4 swizzled UE4M3
-    float* __restrict__ y_f32,                   // [B, N] FP32
-    float alpha,                                 // w_ts * act_ts
+    const uint8_t* __restrict__ w_u8,
+    const uint8_t* __restrict__ w_sc,
+    const uint8_t* __restrict__ x_packed,
+    const uint8_t* __restrict__ x_scales_128x4,
+    float* __restrict__ y_f32,
+    float alpha,
     int N,
     int K,
     int B

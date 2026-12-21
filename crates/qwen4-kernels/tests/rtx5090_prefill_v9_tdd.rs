@@ -15,17 +15,13 @@ use qwen4_kernels::{
 };
 
 const EXPECTED_V9_PREFILL_KERNELS: &[(&str, usize)] = &[
-    // Family 1: Grouped MoE reduction
     ("moe_reduce_8slots_shared_sm120", 5),
-    // Family 2: Chunkwise Parallel WY Gated DeltaNet + 2D Conv1d
     ("gdn_conv1d_silu_prefill_2d_sm120", 5),
     ("gdn_conv1d_update_state_sm120", 3),
     ("gdn_prefill_wy_chunk64_prep_sm120", 12),
     ("gdn_prefill_wy_chunk64_recur_out_sm120", 9),
-    // Family 3: BF16 TC FlashAttention-2 (QSA D=256 & ViT D=72)
     ("full_attn_flash_fp8_tc_prefill_d256_sm120", 9),
     ("vit_2d_rope_attn_tc_bf16_sm120", 7),
-    // Family 4: Parallel Layer-1 PLE Prefill + Pure-BF16 ViT
     ("ple_engram_layer1_prep_gate_prefill_sm120", 9),
     ("ple_engram_layer1_prefill_2d_sm120", 7),
     ("ple_engram_layer1_update_conv_sm120", 5),
@@ -97,7 +93,6 @@ fn extract_kernel_param_count(source: &str, kernel_name: &str) -> Option<usize> 
         }
     }
     let body = &rest[..end?];
-    // Strip single-line comments before counting comma-separated params.
     let cleaned: String = body
         .lines()
         .map(|l| l.split("//").next().unwrap_or(""))
@@ -151,10 +146,6 @@ fn round_f16(x: f32) -> f32 {
     f16::from_f32(x).to_f32()
 }
 
-// ============================================================================
-// STRUCTURAL, SYMBOL, PTX, AND SMEM INVARIANT TESTS
-// ============================================================================
-
 #[test]
 fn tdd_v9_prefill_cu_exists_with_all_symbols_exact_args_and_zero_collisions() {
     for hdr in common::SM120_DOMAIN_HEADERS {
@@ -188,7 +179,6 @@ fn tdd_v9_prefill_cu_exists_with_all_symbols_exact_args_and_zero_collisions() {
         );
     }
 
-    // Internal v9p_ device helpers live in sm120/common.cuh.
     let common_src = std::fs::read_to_string(kernel_file_path("sm120/common.cuh"))
         .expect("sm120/common.cuh must exist");
     let v9p_helpers: Vec<String> = extract_device_helper_names(&common_src)
@@ -340,10 +330,6 @@ fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
     );
 }
 
-// ============================================================================
-// FAMILY 1: W4A16 MIXED-PRECISION TENSOR CORE GROUPED MOE PARITY & >65504 SPIKE
-// ============================================================================
-
 struct W4A16GroupedMoeOut {
     mid_bf16: Vec<f32>,
     slot_out_bf16: Vec<f32>,
@@ -365,10 +351,6 @@ struct W4A16MoeRefIn<'a> {
     b_tokens: usize,
 }
 
-/// CPU reference modeling the exact W4A16 TC MoE prefill pipeline:
-///   1. `moe_nvfp4_gate_up_swiglu_tc_prefill_sm120` (FP16 activations x FP4->FP16 scaled weights -> FP32 MMA -> SiLU*up -> BF16 mid)
-///   2. `moe_nvfp4_down_tc_prefill_sm120` (BF16 mid x FP4->BF16 scaled weights -> FP32 MMA -> * topk_w -> BF16 slot_out)
-///   3. `moe_reduce_8slots_shared_sm120` (deterministic fixed-order 0..7 sum + shared_out * sigmoid(shared_gate))
 fn w4a16_tc_grouped_moe_ref(inp: &W4A16MoeRefIn<'_>) -> W4A16GroupedMoeOut {
     let W4A16MoeRefIn {
         gate_experts,
@@ -392,7 +374,6 @@ fn w4a16_tc_grouped_moe_ref(inp: &W4A16MoeRefIn<'_>) -> W4A16GroupedMoeOut {
     let mut mid_bf16 = vec![0.0f32; b_tokens * 8 * inter_dim];
     let mut slot_out_bf16 = vec![0.0f32; b_tokens * 8 * out_dim];
 
-    // Stage 1: W4A16 FP16 TC gate + up + SwiGLU (tiling M in 32-token tiles).
     for &e_i32 in &active_experts[..num_active] {
         let e = e_i32 as usize;
         let start = expert_offsets[e] as usize;
@@ -403,7 +384,6 @@ fn w4a16_tc_grouped_moe_ref(inp: &W4A16MoeRefIn<'_>) -> W4A16GroupedMoeOut {
         let mut u_row = vec![0.0f32; k_dim];
 
         for row in 0..inter_dim {
-            // Dequantize NVFP4 row with per-block-16 FP8 scale rounded to FP16 (exact mma.f16 weight input).
             let k_blocks = k_dim / NVFP4_GROUP_SIZE;
             for kb in 0..k_blocks {
                 let g_sc = decode_fp8_e4m3(g_mat.block_scales[row * k_blocks + kb]);
@@ -446,7 +426,6 @@ fn w4a16_tc_grouped_moe_ref(inp: &W4A16MoeRefIn<'_>) -> W4A16GroupedMoeOut {
         }
     }
 
-    // Stage 2: W4A16 BF16 TC down_proj -> slot_out_bf16 (no atomicAdd!).
     for &e_i32 in &active_experts[..num_active] {
         let e = e_i32 as usize;
         let start = expert_offsets[e] as usize;
@@ -483,7 +462,6 @@ fn w4a16_tc_grouped_moe_ref(inp: &W4A16MoeRefIn<'_>) -> W4A16GroupedMoeOut {
         }
     }
 
-    // Stage 3: Deterministic non-atomic 8-slot + shared reducer.
     let mut final_out = vec![0.0f32; b_tokens * out_dim];
     for b in 0..b_tokens {
         let sg = sigmoid_f32(shared_gate[b]);
@@ -544,8 +522,6 @@ fn group_experts_cpu(
 
 #[test]
 fn tdd_v9_family1_w4a16_tc_moe_parity_determinism_and_swiglu_spike_safety() {
-    // Use compact dims (K=128, inter=64, out=128, 12 experts) with B=37 so some experts have cnt > 32
-    // (multi-BM tile) and others have cnt < 32 (partial tile).
     let num_experts = 12usize;
     let k_dim = 128usize;
     let inter_dim = 64usize;
@@ -574,7 +550,6 @@ fn tdd_v9_family1_w4a16_tc_moe_parity_determinism_and_swiglu_spike_safety() {
     let mut topk_ids = vec![0i32; b_tokens * 8];
     let mut topk_weights = vec![0.0f32; b_tokens * 8];
     for b in 0..b_tokens {
-        // Force expert 0 to receive all 37 tokens (> BM=32!) to exercise multi-tile BM=32 loop.
         topk_ids[b * 8] = 0;
         topk_weights[b * 8] = 0.25;
         for slot in 1..8 {
@@ -621,7 +596,6 @@ fn tdd_v9_family1_w4a16_tc_moe_parity_determinism_and_swiglu_spike_safety() {
         b_tokens,
     });
 
-    // 100% bit-exact determinism regardless of atomic scatter order inside sorted_tok_slot!
     for idx in 0..out_fwd.final_out.len() {
         assert_eq!(
             out_fwd.final_out[idx].to_bits(),
@@ -630,7 +604,6 @@ fn tdd_v9_family1_w4a16_tc_moe_parity_determinism_and_swiglu_spike_safety() {
         );
     }
 
-    // Compare against exact FP32 NVFP4 GEMV reference across all B=37 tokens.
     let mut direct_out = vec![0.0f32; b_tokens * out_dim];
     let mut g_buf = vec![0.0f32; inter_dim];
     let mut u_buf = vec![0.0f32; inter_dim];
@@ -671,7 +644,6 @@ fn tdd_v9_family1_w4a16_tc_moe_parity_determinism_and_swiglu_spike_safety() {
         "W4A16 TC grouped MoE rel RMSE vs direct ref too high: {rel_rmse}"
     );
 
-    // Explicit > 65,504 SwiGLU spike fidelity test: BF16 mid_out + BF16 TC down_proj must NOT overflow!
     let x_spike: Vec<f32> = vec![round_f16(120.0); b_tokens * k_dim];
     let gate_pos = vec![
         Nvfp4Matrix::quantize(inter_dim, k_dim, &vec![1.0f32; inter_dim * k_dim]).unwrap();
@@ -718,10 +690,6 @@ fn tdd_v9_family1_w4a16_tc_moe_parity_determinism_and_swiglu_spike_safety() {
     );
 }
 
-// ============================================================================
-// FAMILY 2: 2D GDN CONV1D + CHUNKWISE PARALLEL WY GDN (C = 64) PARITY
-// ============================================================================
-
 fn gdn_conv1d_serial_ref(
     qkv: &mut [f32],
     conv_w_bf16: &[bf16],
@@ -760,7 +728,6 @@ fn gdn_conv1d_2d_parallel_ref(
     b_tokens: usize,
     channels: usize,
 ) {
-    // Kernel 1: gdn_conv1d_silu_prefill_2d_sm120 (independent over all (ch, t)).
     for t in 0..b_tokens {
         for ch in 0..channels {
             let w0 = conv_w_bf16[ch * 4].to_f32();
@@ -787,7 +754,6 @@ fn gdn_conv1d_2d_parallel_ref(
             qkv_out[t * channels + ch] = silu_f32(y);
         }
     }
-    // Kernel 2: gdn_conv1d_update_state_sm120 (handles B < 3 and B >= 3).
     for ch in 0..channels {
         let old0 = conv_state[ch * 3];
         let old1 = conv_state[ch * 3 + 1];
@@ -864,10 +830,6 @@ fn tdd_v9_family2_gdn_conv1d_2d_matches_serial_bit_exact_for_all_b() {
     }
 }
 
-/// CPU reference for Chunkwise Parallel WY Gated DeltaNet (`C = 64`):
-/// Models BOTH the exact FP32 WY algebra (`quantize_bf16 = false`) and the BF16 Tensor Core
-/// (`mma.m16n8k16.bf16`) precision (`quantize_bf16 = true`) matching `gdn_prefill_wy_chunk64_prep_sm120`
-/// + `gdn_prefill_wy_chunk64_recur_out_sm120`!
 fn gdn_prefill_wy_chunk64_ref(
     io: &mut GdnSm120PrefillIo<'_>,
     b_tokens: usize,
@@ -881,24 +843,21 @@ fn gdn_prefill_wy_chunk64_ref(
     let ssm_state = &mut *io.ssm_state_bf16;
     let raw_out = &mut *io.raw_out;
     const C: usize = 64;
-    const D: usize = LINEAR_KEY_HEAD_DIM; // 128
-    const NH_V: usize = LINEAR_NUM_VALUE_HEADS; // 32
-    const NH_K: usize = LINEAR_NUM_KEY_HEADS; // 16
+    const D: usize = LINEAR_KEY_HEAD_DIM;
+    const NH_V: usize = LINEAR_NUM_VALUE_HEADS;
+    const NH_K: usize = LINEAR_NUM_KEY_HEADS;
     assert_eq!(D, LINEAR_VALUE_HEAD_DIM);
 
     let q_scale = 1.0f32 / (D as f32).sqrt();
     let num_chunks = b_tokens.div_ceil(C);
     let q_cast = |v: f32| if quantize_bf16 { round_bf16(v) } else { v };
 
-    // Workspace matching GPU layout: ws_w [chunks, 32, 64, 128], ws_u [chunks, 32, 64, 128],
-    // ws_k [chunks, 16, 64, 128], ws_q [chunks, 16, 64, 128], ws_g [chunks, 32, 64].
     let mut ws_w = vec![0.0f32; num_chunks * NH_V * C * D];
     let mut ws_u = vec![0.0f32; num_chunks * NH_V * C * D];
     let mut ws_k = vec![0.0f32; num_chunks * NH_K * C * D];
     let mut ws_q = vec![0.0f32; num_chunks * NH_K * C * D];
     let mut ws_g = vec![0.0f32; num_chunks * NH_V * C];
 
-    // Kernel 1: gdn_prefill_wy_chunk64_prep_sm120 (independent across all (chunk, vh)).
     for c in 0..num_chunks {
         let t_start = c * C;
         let c_len = (b_tokens - t_start).min(C);
@@ -917,7 +876,6 @@ fn gdn_prefill_wy_chunk64_ref(
                 let t = t_start + i;
                 let qkv_t = &qkv[t * 8192..(t + 1) * 8192];
 
-                // L2 normalize Q and K (exact eps = 1e-6).
                 let q_slice = &qkv_t[kh * D..(kh + 1) * D];
                 let k_slice = &qkv_t[2048 + kh * D..2048 + (kh + 1) * D];
                 let q_sq: f32 = q_slice.iter().map(|&x| x * x).sum();
@@ -952,7 +910,6 @@ fn gdn_prefill_wy_chunk64_ref(
                 }
             }
 
-            // Strictly lower-triangular A[i, j] = beta[i] * exp(g_cum[i] - g_cum[j]) * (k_i . k_j) for i > j.
             let mut mat = [[0.0f32; C]; C];
             for i in 1..c_len {
                 for j in 0..i {
@@ -964,7 +921,6 @@ fn gdn_prefill_wy_chunk64_ref(
                 }
             }
 
-            // In-place forward substitution: T = (I + A)^{-1}.
             for i in 0..c_len {
                 mat[i][i] = 1.0f32;
                 if i >= 1 {
@@ -985,7 +941,6 @@ fn gdn_prefill_wy_chunk64_ref(
                 }
             }
 
-            // W = T @ (diag(beta * exp(g_cum)) @ K), U = T @ (diag(beta) @ V).
             let mut k_scaled = vec![0.0f32; C * D];
             for i in 0..c_len {
                 let sc = beta[i] * g_cum[i].exp();
@@ -1010,7 +965,6 @@ fn gdn_prefill_wy_chunk64_ref(
         }
     }
 
-    // Kernel 2: gdn_prefill_wy_chunk64_recur_out_sm120 (recurrence over ONLY num_chunks!).
     for vh in 0..NH_V {
         let kh = vh >> 1;
         let state_off = vh * D * D;
@@ -1030,7 +984,6 @@ fn gdn_prefill_wy_chunk64_ref(
 
             let s_bf: Vec<f32> = s_f32.iter().map(|&v| q_cast(v)).collect();
 
-            // 1. U_corr = U - W @ S_prev
             let mut u_corr = vec![0.0f32; C * D];
             for i in 0..c_len {
                 for dv in 0..D {
@@ -1042,7 +995,6 @@ fn gdn_prefill_wy_chunk64_ref(
                 }
             }
 
-            // 2. O_inter = (Q * exp(g_cum)) @ S_prev
             let mut o_f32 = vec![0.0f32; C * D];
             for i in 0..c_len {
                 let eg = g_slice[i].exp();
@@ -1055,7 +1007,6 @@ fn gdn_prefill_wy_chunk64_ref(
                 }
             }
 
-            // 3. M = causal(exp(g_i - g_j) * (Q @ K^T)), O_intra = M @ U_corr
             let mut m_mat = [[0.0f32; C]; C];
             for i in 0..c_len {
                 for j in 0..=i {
@@ -1077,7 +1028,6 @@ fn gdn_prefill_wy_chunk64_ref(
                 }
             }
 
-            // 4. S_next = exp(g_last) * S_prev + (K * exp(g_last - g))^T @ U_corr
             let g_last = g_slice[c_len - 1];
             let dec_last = g_last.exp();
             let mut k_dec = vec![0.0f32; C * D];
@@ -1123,7 +1073,6 @@ fn tdd_v9_family2_gdn_wy_chunk64_matches_serial_prefill_across_all_b() {
     .map(bf16::from_f32)
     .collect();
 
-    // Test partial single chunk (1, 7), exact 1 chunk (64), partial 2nd chunk (65), and 3 chunks (130)!
     for &b_tokens in &[1usize, 7, 64, 65, 130] {
         let qkv = deterministic_vec(b_tokens * 8192, 610 + b_tokens as u64, 0.35);
         let a_proj = deterministic_vec(b_tokens * LINEAR_NUM_VALUE_HEADS, 620 + b_tokens as u64, 0.6);
@@ -1145,7 +1094,6 @@ fn tdd_v9_family2_gdn_wy_chunk64_matches_serial_prefill_across_all_b() {
         )
         .unwrap();
 
-        // 1) Exact FP32 WY algebra verification (< 1e-5 max abs error!).
         let mut wy_fp32_state = init_state.clone();
         let mut wy_fp32_raw = vec![0.0f32; b_tokens * 4096];
         gdn_prefill_wy_chunk64_ref(
@@ -1180,7 +1128,6 @@ fn tdd_v9_family2_gdn_wy_chunk64_matches_serial_prefill_across_all_b() {
             "FP32 WY GDN BF16-stored state error for B={b_tokens} too high: {max_fp32_state_err}"
         );
 
-        // 2) BF16 Tensor Core (`mma.m16n8k16.bf16`) WY verification (< 1e-3 max abs error!).
         let mut wy_bf16_state = init_state.clone();
         let mut wy_bf16_raw = vec![0.0f32; b_tokens * 4096];
         gdn_prefill_wy_chunk64_ref(
@@ -1217,10 +1164,6 @@ fn tdd_v9_family2_gdn_wy_chunk64_matches_serial_prefill_across_all_b() {
     }
 }
 
-// ============================================================================
-// FAMILY 3: BF16 TC FLASHATTENTION-2 (QSA D=256 FP8 KV & ViT D=72 2D-ROPE)
-// ============================================================================
-
 fn full_attn_flash_fp8_tc_prefill_d256_ref(
     io: &mut Fp8KvAttnIo<'_>,
     start_pos: usize,
@@ -1235,7 +1178,7 @@ fn full_attn_flash_fp8_tc_prefill_d256_ref(
     let out = &mut *io.out;
     const BR: usize = 32;
     const BC: usize = 32;
-    const D: usize = FULL_HEAD_DIM; // 256
+    const D: usize = FULL_HEAD_DIM;
 
     for qh in 0..NUM_ATTENTION_HEADS {
         let kvh = qh >> 3;
@@ -1367,7 +1310,7 @@ fn tdd_v9_family3_qsa_flash_fp8_tc_prefill_matches_scalar_ref() {
                 head_dim: FULL_HEAD_DIM,
                 start_pos,
                 num_tokens: b_tokens,
-                scale: 1.0, // q_rot is already scaled by 1/sqrt(256)
+                scale: 1.0,
             },
             &mut Fp8KvAttnIo {
                 q: &q_rot,
@@ -1547,7 +1490,6 @@ fn vit_2d_rope_attn_tc_bf16_ref(
 
 #[test]
 fn tdd_v9_family3_vit_2d_rope_attn_tc_bf16_matches_f32_and_isolates_images() {
-    // 3 images crossing 64-token tile boundaries!
     let cu_seqlens = vec![0i32, 16, 80, 145];
     let n_tok = 145usize;
     let qkv_f32 = deterministic_vec(n_tok * 3456, 750, 0.7);
@@ -1582,7 +1524,6 @@ fn tdd_v9_family3_vit_2d_rope_attn_tc_bf16_matches_f32_and_isolates_images() {
         "ViT 2D-RoPE TC BF16 error vs f32 ref too high: {max_err}"
     );
 
-    // Perturb image 1 heavily and verify image 0 and image 2 outputs are bit-exact unchanged!
     let mut qkv_perturbed = qkv_bf16.clone();
     for tok in 16..80 {
         for c in 0..3456 {
@@ -1608,10 +1549,6 @@ fn tdd_v9_family3_vit_2d_rope_attn_tc_bf16_matches_f32_and_isolates_images() {
         }
     }
 }
-
-// ============================================================================
-// FAMILY 4: PARALLEL PLE PREFILL + GPU BILINEAR POS_EMBED + PURE-BF16 ViT
-// ============================================================================
 
 struct PleLayer1RefWeights<'a> {
     ple_k: &'a [f32],
@@ -1719,7 +1656,6 @@ fn ple_layer1_parallel_2d_ref(
     let inv_sqrt_2048 = 1.0f32 / (HIDDEN_SIZE as f32).sqrt();
     let mut gate_inv = vec![0.0f32; b_tokens * 4 * 2];
 
-    // Stage 1: ple_engram_layer1_prep_gate_prefill_sm120 (Grid=(4, B, 1))
     for t in 0..b_tokens {
         for s in 0..4usize {
             let s_base = s * HIDDEN_SIZE;
@@ -1762,7 +1698,6 @@ fn ple_layer1_parallel_2d_ref(
         }
     }
 
-    // Stage 2: ple_engram_layer1_prefill_2d_sm120 (Grid=(32, B, 1))
     for t in 0..b_tokens {
         for ch in 0..8192usize {
             let s = ch >> 11;
@@ -1793,7 +1728,6 @@ fn ple_layer1_parallel_2d_ref(
         }
     }
 
-    // Stage 3: ple_engram_layer1_update_conv_sm120 (Grid=(32, 1, 1))
     for ch in 0..8192usize {
         let s = ch >> 11;
         let col = ch & 2047;
@@ -2059,7 +1993,6 @@ fn tdd_v9_family4_vit_pos_embed_gpu_interp_and_bf16_vit_ops_parity() {
         "GPU ViT pos_embed interp BF16 error too high: {max_err}"
     );
 
-    // Pure-BF16 residual_add_ln and bias_gelu parity check.
     let n_rows = 5usize;
     let src: Vec<bf16> = deterministic_vec(n_rows * D, 910, 0.9)
         .into_iter()
@@ -2093,7 +2026,6 @@ fn tdd_v9_family4_vit_pos_embed_gpu_interp_and_bf16_vit_ops_parity() {
         }
     }
 
-    // Tanh GELU vs exact GELU check.
     for &x in &[-3.0f32, -1.0, 0.0, 0.5, 2.5] {
         let inner = 0.797_884_6 * (0.044_715 * x * x * x + x);
         let gelu_tanh = 0.5 * x * (1.0 + inner.tanh());
@@ -2101,12 +2033,6 @@ fn tdd_v9_family4_vit_pos_embed_gpu_interp_and_bf16_vit_ops_parity() {
         assert!((gelu_bf16 - gelu_tanh).abs() <= 0.01 * gelu_tanh.abs() + 1e-3);
     }
 }
-
-// ============================================================================
-// V13-7: Single-launch per-token-scaled NVFP4 prefill GEMM for `moe.shared_down_proj`
-// (replaces the 8-token `launch_dense_inner` loop; exact per-token power-of-two scaling, no
-// clipping at 168.0 and no FP16 overflow for SwiGLU spikes > 65,504).
-// ============================================================================
 
 fn v13_exact_nvfp4_gemm_f64(w: &Nvfp4Matrix, x: &[f32], m: usize) -> Vec<f64> {
     let (n, k) = (w.rows, w.cols);
@@ -2134,7 +2060,6 @@ fn v13_exact_nvfp4_gemm_f64(w: &Nvfp4Matrix, x: &[f32], m: usize) -> Vec<f64> {
 fn tdd_v13_nvfp4_gemm_per_tok_scale_prefill_exact_no_clipping_m1_to_m1024() {
     use qwen4_kernels::fused_ops::{nvfp4_gemm_per_tok_scale_prefill_v13_ref, nvfp4_per_tok_pow2_inv_scale_v13};
 
-    // Power-of-two per-token inverse scale keeps |x * inv| < 256 exactly (no clipping).
     assert_eq!(nvfp4_per_tok_pow2_inv_scale_v13(0.0), 1.0);
     assert_eq!(nvfp4_per_tok_pow2_inv_scale_v13(f32::NAN), 1.0);
     for amax in [1e-3f32, 0.5, 1.0, 168.0, 255.9, 256.0, 65_504.0, 70_000.0, 3.0e6] {
@@ -2148,7 +2073,6 @@ fn tdd_v13_nvfp4_gemm_per_tok_scale_prefill_exact_no_clipping_m1_to_m1024() {
         let w_f = deterministic_vec(n * k, 13_900 + n as u64, 0.4);
         let w = Nvfp4Matrix::quantize(n, k, &w_f).unwrap();
         let mut x = deterministic_vec(m * k, 13_950 + m as u64, 3.0);
-        // SwiGLU spikes far beyond FP16 max (65,504) and beyond the 168.0 W4A4 clip.
         for t in 0..m {
             x[t * k + (t * 13) % k] = 70_000.0 * if t % 2 == 0 { 1.0 } else { -1.0 };
             if t % 3 == 0 {
@@ -2172,7 +2096,6 @@ fn tdd_v13_nvfp4_gemm_per_tok_scale_prefill_exact_no_clipping_m1_to_m1024() {
         }
     }
 
-    // Shape validation: M in 1..=1024, K a multiple of 512.
     let w = Nvfp4Matrix::quantize(16, 512, &deterministic_vec(16 * 512, 1, 0.3)).unwrap();
     let mut y = vec![0.0f32; 1025 * 16];
     assert!(nvfp4_gemm_per_tok_scale_prefill_v13_ref(&w.as_view(), &vec![0.0; 1025 * 512], 1025, &mut y).is_err());

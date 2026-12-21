@@ -1,7 +1,6 @@
 use crate::protocol::{
     BootstrapRequest, BootstrapResponse, DeltaPrefixNegotiation, LayerDestinationAddrs,
-    LayerKvTransferDescriptor, RemoteMemoryRegion, RequestId, SsmTransferDescriptor,
-    TransferComplete,
+    RemoteMemoryRegion, RequestId, TransferComplete,
 };
 use crate::transport::{
     MemoryRegionId, RdmaTransport, RdmaWriteOp, RegisteredRegion, TransferTag, WorkRequestId,
@@ -12,7 +11,6 @@ use qwen4_cache::radix::{compute_page_hashes, HybridRadixTree, PageHash, RadixNo
 use qwen4_cache::ssm_pool::{SsmSlotId, SsmSlotRole, SsmStatePool};
 use std::collections::{HashMap, VecDeque};
 
-/// Incoming prompt submitted to the Prefill worker's `BootstrapQueue`.
 #[derive(Debug, Clone)]
 pub struct PrefillRequest {
     pub request_id: RequestId,
@@ -20,24 +18,20 @@ pub struct PrefillRequest {
     pub prompt_tokens: Vec<u32>,
 }
 
-/// Request that has completed Bootstrap and is actively executing prefill + layer-wise KV push.
 #[derive(Debug, Clone)]
 pub struct ActivePrefill {
     pub request_id: RequestId,
     pub bootstrap: BootstrapResponse,
     pub src_kv_page_ids: Vec<KvPageId>,
     pub src_ssm_slot_id: SsmSlotId,
-    pub pushed_layers: Vec<usize>,
 }
 
-/// Result of attempting to pre-allocate Decode resources for a bootstrapped request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreallocOutcome {
     Allocated(Box<BootstrapResponse>),
     Deferred,
 }
 
-/// Ready-to-decode request promoted into Decode's `ReadyDecodeQueue` after KV + SSM arrival.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadyDecodeRequest {
     pub request_id: RequestId,
@@ -78,7 +72,6 @@ struct InflightTransfer {
     inflight_wrs: Vec<WorkRequestId>,
 }
 
-/// Prefill-side 3-queue state machine (`BootstrapQueue -> PrefillQueue -> TransferQueue`).
 #[derive(Debug)]
 pub struct PrefillEngine {
     pub kv_pool: KvPagePool,
@@ -111,14 +104,6 @@ impl PrefillEngine {
             transfer_queue: VecDeque::new(),
             next_wr_id: 1,
         }
-    }
-
-    pub fn kv_region_id(&self) -> MemoryRegionId {
-        self.kv_region_id
-    }
-
-    pub fn ssm_region_id(&self) -> MemoryRegionId {
-        self.ssm_region_id
     }
 
     pub fn bootstrap_queue_len(&self) -> usize {
@@ -156,12 +141,10 @@ impl PrefillEngine {
         }
     }
 
-    /// Stage 1: Enqueue a new prompt into `BootstrapQueue`.
     pub fn submit_request(&mut self, request: PrefillRequest) {
         self.bootstrap_queue.push_back(request);
     }
 
-    /// Stage 1 -> 2: Handshake the front of `BootstrapQueue` with Decode and move to `PrefillQueue`.
     pub fn bootstrap_next(
         &mut self,
         decode: &mut DecodeReceiver,
@@ -189,7 +172,6 @@ impl PrefillEngine {
             .pop_front()
             .ok_or_else(|| RdmaError::InvalidState("bootstrap_queue unexpectedly empty".into()))?;
 
-        // Match Prefill's own local RadixTree so Prefill also avoids recomputing shared prefixes
         let local_match = self.radix_tree.match_prefix(&prompt_page_hashes);
         if let Some(node_id) = local_match.checkpoint_node_id
             && let Err(err) = self.radix_tree.pin_prefix(node_id)
@@ -257,7 +239,6 @@ impl PrefillEngine {
             bootstrap: response.clone(),
             src_kv_page_ids: src_kv_page_ids.clone(),
             src_ssm_slot_id,
-            pushed_layers: Vec::new(),
         };
 
         self.prefill_queue.insert(
@@ -276,16 +257,14 @@ impl PrefillEngine {
         Ok(Some(active))
     }
 
-    /// Stage 2 (layer-wise pipelining): Push delta KV pages for one finished full-attention layer
-    /// (e.g. layers 3, 7, ..., 39) asynchronously over RDMA without waiting for later layers.
     pub async fn push_full_attention_layer<T: RdmaTransport>(
         &mut self,
         request_id: &RequestId,
         model_layer_idx: usize,
         transport: &T,
     ) -> Result<usize, RdmaError> {
-        let full_layer_slot = self.kv_pool.full_layer_slot(model_layer_idx)?;
-        let descriptor = {
+        let _ = self.kv_pool.full_layer_slot(model_layer_idx)?;
+        let (src_offsets, dst_remote_addrs, rkey, bytes_per_page_layer, page_count) = {
             let entry = self
                 .prefill_queue
                 .get(request_id)
@@ -307,7 +286,7 @@ impl PrefillEngine {
                 })?;
 
             let delta_range = entry.bootstrap.negotiation.delta_page_range();
-            let src_delta_pages = entry.src_kv_page_ids[delta_range].to_vec();
+            let src_delta_pages = &entry.src_kv_page_ids[delta_range];
             if src_delta_pages.len() != layer_dst.remote_addrs.len() {
                 return Err(RdmaError::InvalidState(format!(
                     "delta page count mismatch: src={}, dst={}",
@@ -317,32 +296,25 @@ impl PrefillEngine {
             }
 
             let mut src_offsets = Vec::with_capacity(src_delta_pages.len());
-            for &src_page in &src_delta_pages {
+            for &src_page in src_delta_pages {
                 src_offsets.push(
                     self.kv_pool
                         .page_layer_byte_offset(model_layer_idx, src_page)?,
                 );
             }
 
-            LayerKvTransferDescriptor {
-                request_id: request_id.clone(),
-                model_layer_idx,
-                full_layer_slot,
-                src_kv_page_ids: src_delta_pages,
-                dst_kv_page_ids: entry.bootstrap.dst_kv_page_ids.clone(),
+            (
                 src_offsets,
-                dst_remote_addrs: layer_dst.remote_addrs.clone(),
-                rkey: entry.bootstrap.kv_region.rkey,
-                bytes_per_page_layer: entry.bootstrap.bytes_per_page_layer,
-            }
+                layer_dst.remote_addrs.clone(),
+                entry.bootstrap.kv_region.rkey,
+                entry.bootstrap.bytes_per_page_layer,
+                src_delta_pages.len(),
+            )
         };
 
-        let mut posted_wrs = Vec::with_capacity(descriptor.src_offsets.len());
-        for (page_index, (&src_offset, &dst_remote_addr)) in descriptor
-            .src_offsets
-            .iter()
-            .zip(descriptor.dst_remote_addrs.iter())
-            .enumerate()
+        let mut posted_wrs = Vec::with_capacity(src_offsets.len());
+        for (page_index, (&src_offset, &dst_remote_addr)) in
+            src_offsets.iter().zip(dst_remote_addrs.iter()).enumerate()
         {
             let wr_id = self.alloc_wr_id();
             let posted = transport
@@ -351,11 +323,11 @@ impl PrefillEngine {
                     local_region_id: self.kv_region_id,
                     local_offset: src_offset,
                     remote_addr: dst_remote_addr,
-                    rkey: descriptor.rkey,
-                    length: descriptor.bytes_per_page_layer,
+                    rkey,
+                    length: bytes_per_page_layer,
                     tag: TransferTag::KvLayer {
-                        request_id: descriptor.request_id.clone(),
-                        model_layer_idx: descriptor.model_layer_idx,
+                        request_id: request_id.clone(),
+                        model_layer_idx,
                         page_index,
                     },
                 })
@@ -369,10 +341,9 @@ impl PrefillEngine {
             .ok_or_else(|| RdmaError::UnknownRequest(request_id.0.clone()))?;
         entry.pushed_layers.push(model_layer_idx);
         entry.inflight_wrs.extend(posted_wrs);
-        Ok(descriptor.src_kv_page_ids.len())
+        Ok(page_count)
     }
 
-    /// Stage 2 -> 3: Push updated BF16 SSM + conv state and transition request from `PrefillQueue` to `TransferQueue`.
     pub async fn finish_prefill_and_enqueue_transfer<T: RdmaTransport>(
         &mut self,
         request_id: &RequestId,
@@ -407,30 +378,20 @@ impl PrefillEngine {
             }
         };
 
-        let ssm_desc = SsmTransferDescriptor {
-            request_id: entry.request_id.clone(),
-            src_ssm_slot_id: entry.src_ssm_slot_id,
-            dst_ssm_slot_id: entry.bootstrap.dst_ssm_slot_id,
-            src_ssm_offset,
-            dst_ssm_remote_addr: entry.bootstrap.dst_ssm_remote_addr,
-            ssm_bytes: entry.bootstrap.ssm_state_bytes,
-            src_conv_offset,
-            dst_conv_remote_addr: entry.bootstrap.dst_conv_remote_addr,
-            conv_bytes: entry.bootstrap.conv_state_bytes,
-            rkey: entry.bootstrap.ssm_region.rkey,
-        };
-
+        let ssm_rkey = entry.bootstrap.ssm_region.rkey;
+        let ssm_bytes = entry.bootstrap.ssm_state_bytes;
+        let conv_bytes = entry.bootstrap.conv_state_bytes;
         let ssm_wr_id = self.alloc_wr_id();
         let posted_ssm = match transport
             .post_rdma_write(RdmaWriteOp {
                 wr_id: ssm_wr_id,
                 local_region_id: self.ssm_region_id,
-                local_offset: ssm_desc.src_ssm_offset,
-                remote_addr: ssm_desc.dst_ssm_remote_addr,
-                rkey: ssm_desc.rkey,
-                length: ssm_desc.ssm_bytes,
+                local_offset: src_ssm_offset,
+                remote_addr: entry.bootstrap.dst_ssm_remote_addr,
+                rkey: ssm_rkey,
+                length: ssm_bytes,
                 tag: TransferTag::SsmState {
-                    request_id: ssm_desc.request_id.clone(),
+                    request_id: entry.request_id.clone(),
                 },
             })
             .await
@@ -452,12 +413,12 @@ impl PrefillEngine {
             .post_rdma_write(RdmaWriteOp {
                 wr_id: conv_wr_id,
                 local_region_id: self.ssm_region_id,
-                local_offset: ssm_desc.src_conv_offset,
-                remote_addr: ssm_desc.dst_conv_remote_addr,
-                rkey: ssm_desc.rkey,
-                length: ssm_desc.conv_bytes,
+                local_offset: src_conv_offset,
+                remote_addr: entry.bootstrap.dst_conv_remote_addr,
+                rkey: ssm_rkey,
+                length: conv_bytes,
                 tag: TransferTag::ConvState {
-                    request_id: ssm_desc.request_id,
+                    request_id: entry.request_id.clone(),
                 },
             })
             .await
@@ -485,13 +446,12 @@ impl PrefillEngine {
             transferred_kv_pages: entry.bootstrap.negotiation.delta_page_count,
             reused_prefix_pages: entry.bootstrap.negotiation.decode_matched_prefix_pages,
             transferred_layers: entry.pushed_layers,
-            transferred_ssm_bytes: ssm_desc.ssm_bytes + ssm_desc.conv_bytes,
+            transferred_ssm_bytes: ssm_bytes + conv_bytes,
             inflight_wrs: entry.inflight_wrs,
         });
         Ok(())
     }
 
-    /// Stage 3: Poll `TransferQueue` completions and return completed `TransferComplete` signals.
     pub async fn poll_transfers<T: RdmaTransport>(
         &mut self,
         transport: &T,
@@ -508,11 +468,17 @@ impl PrefillEngine {
                     return Err(err);
                 }
             }
-            if let Some(node_id) = transfer.pinned_prefix_node {
-                self.radix_tree.unpin_prefix(node_id)?;
+            if let Some(node_id) = transfer.pinned_prefix_node
+                && let Err(err) = self.radix_tree.unpin_prefix(node_id)
+            {
+                self.release_prefill_resources(
+                    None,
+                    &transfer.src_kv_page_ids,
+                    Some(transfer.src_ssm_slot_id),
+                );
+                return Err(err.into());
             }
 
-            // Cache Prefill's prefix + SSM checkpoint in Prefill's RadixTree if capacity permits
             if !transfer.prompt_page_hashes.is_empty() {
                 if self.ssm_pool.free_slots() == 0 {
                     let _ = self
@@ -534,8 +500,10 @@ impl PrefillEngine {
                 }
             }
 
-            // Release request-owned references (RadixTree retains cached pages if inserted)
-            self.kv_pool.release_many(&transfer.src_kv_page_ids)?;
+            if let Err(err) = self.kv_pool.release_many(&transfer.src_kv_page_ids) {
+                let _ = self.ssm_pool.release(transfer.src_ssm_slot_id);
+                return Err(err.into());
+            }
             self.ssm_pool.release(transfer.src_ssm_slot_id)?;
 
             completed.push(TransferComplete {
@@ -563,7 +531,6 @@ struct PendingDecodeTransfer {
     pinned_prefix_node: Option<RadixNodeId>,
 }
 
-/// Decode-side receiver (`PreallocQueue -> ReadyDecodeQueue`) inspired by SGLang `decode.py`.
 #[derive(Debug)]
 pub struct DecodeReceiver {
     pub kv_pool: KvPagePool,
@@ -596,10 +563,6 @@ impl DecodeReceiver {
         }
     }
 
-    pub fn prealloc_queue_len(&self) -> usize {
-        self.prealloc_queue.len()
-    }
-
     pub fn ready_decode_queue_len(&self) -> usize {
         self.ready_decode_queue.len()
     }
@@ -608,8 +571,27 @@ impl DecodeReceiver {
         self.prealloc_queue.push_back(request);
     }
 
-    /// Attempts to pre-allocate KV pages (evicting unreferenced LRU prefix entries if needed) and an SSM slot
-    /// for the front request in `PreallocQueue`.
+    fn release_decode_resources(
+        &mut self,
+        pinned_prefix_node: Option<RadixNodeId>,
+        matched_kv_page_ids: &[KvPageId],
+        dst_kv_page_ids: &[KvPageId],
+        dst_ssm_slot_id: Option<SsmSlotId>,
+    ) {
+        if let Some(node_id) = pinned_prefix_node {
+            let _ = self.radix_tree.unpin_prefix(node_id);
+        }
+        if !matched_kv_page_ids.is_empty() {
+            let _ = self.kv_pool.release_many(matched_kv_page_ids);
+        }
+        if !dst_kv_page_ids.is_empty() {
+            let _ = self.kv_pool.release_many(dst_kv_page_ids);
+        }
+        if let Some(slot_id) = dst_ssm_slot_id {
+            let _ = self.ssm_pool.release(slot_id);
+        }
+    }
+
     pub fn try_preallocate_next(&mut self) -> Result<Option<PreallocOutcome>, RdmaError> {
         let Some(req) = self.prealloc_queue.front() else {
             return Ok(None);
@@ -622,26 +604,35 @@ impl DecodeReceiver {
             )));
         }
 
-        // Negotiate Delta-Prefix against Decode's Hybrid RadixTree
         let prefix_match = self.radix_tree.match_prefix(&req.prompt_page_hashes);
         if let Some(node_id) = prefix_match.checkpoint_node_id {
             self.radix_tree.pin_prefix(node_id)?;
         }
 
-        let negotiation = DeltaPrefixNegotiation::compute(
+        let decode_has_exact_ssm_checkpoint = prefix_match.matched_pages
+            == req.prompt_page_hashes.len()
+            && prefix_match.ssm_checkpoint.is_some();
+        let negotiation = DeltaPrefixNegotiation::compute_with_ssm_checkpoint(
             req.prompt_page_hashes.clone(),
             prefix_match.matched_pages,
+            decode_has_exact_ssm_checkpoint,
         );
         let needed_kv = negotiation
             .delta_page_count
             .saturating_sub(self.kv_pool.free_pages());
         let needed_ssm = 1usize.saturating_sub(self.ssm_pool.free_slots());
-        if needed_kv > 0 || needed_ssm > 0 {
-            self.radix_tree
-                .evict_lru(&mut self.kv_pool, &mut self.ssm_pool, needed_kv, needed_ssm)?;
+        if (needed_kv > 0 || needed_ssm > 0)
+            && let Err(err) = self.radix_tree.evict_lru(
+                &mut self.kv_pool,
+                &mut self.ssm_pool,
+                needed_kv,
+                needed_ssm,
+            )
+        {
+            self.release_decode_resources(prefix_match.checkpoint_node_id, &[], &[], None);
+            return Err(err.into());
         }
 
-        // Apply backpressure if pool is still full (e.g. active in-flight decode requests hold pages)
         if self.kv_pool.free_pages() < negotiation.delta_page_count
             || self.ssm_pool.free_slots() < 1
         {
@@ -651,22 +642,70 @@ impl DecodeReceiver {
             return Ok(Some(PreallocOutcome::Deferred));
         }
 
-        let req = self
-            .prealloc_queue
-            .pop_front()
-            .ok_or_else(|| RdmaError::InvalidState("prealloc_queue unexpectedly empty".into()))?;
+        let req = match self.prealloc_queue.pop_front() {
+            Some(r) => r,
+            None => {
+                self.release_decode_resources(prefix_match.checkpoint_node_id, &[], &[], None);
+                return Err(RdmaError::InvalidState(
+                    "prealloc_queue unexpectedly empty".into(),
+                ));
+            }
+        };
 
+        let mut retained_matched = Vec::with_capacity(prefix_match.kv_page_ids.len());
         for &matched_page in &prefix_match.kv_page_ids {
-            self.kv_pool.retain(matched_page)?;
+            if let Err(err) = self.kv_pool.retain(matched_page) {
+                self.release_decode_resources(
+                    prefix_match.checkpoint_node_id,
+                    &retained_matched,
+                    &[],
+                    None,
+                );
+                return Err(err.into());
+            }
+            retained_matched.push(matched_page);
         }
-        let dst_kv_page_ids = self.kv_pool.allocate_pages(negotiation.delta_page_count)?;
-        let dst_ssm_slot_id = self.ssm_pool.allocate(SsmSlotRole::Active)?;
+        let dst_kv_page_ids = match self.kv_pool.allocate_pages(negotiation.delta_page_count) {
+            Ok(pages) => pages,
+            Err(err) => {
+                self.release_decode_resources(
+                    prefix_match.checkpoint_node_id,
+                    &retained_matched,
+                    &[],
+                    None,
+                );
+                return Err(err.into());
+            }
+        };
+        let dst_ssm_slot_id = match self.ssm_pool.allocate(SsmSlotRole::Active) {
+            Ok(slot) => slot,
+            Err(err) => {
+                self.release_decode_resources(
+                    prefix_match.checkpoint_node_id,
+                    &retained_matched,
+                    &dst_kv_page_ids,
+                    None,
+                );
+                return Err(err.into());
+            }
+        };
 
         let mut dst_layer_addrs = Vec::with_capacity(self.kv_pool.full_attention_layers().len());
         for (slot, &layer_idx) in self.kv_pool.full_attention_layers().iter().enumerate() {
             let mut remote_addrs = Vec::with_capacity(dst_kv_page_ids.len());
             for &dst_page in &dst_kv_page_ids {
-                let offset = self.kv_pool.page_layer_byte_offset(layer_idx, dst_page)?;
+                let offset = match self.kv_pool.page_layer_byte_offset(layer_idx, dst_page) {
+                    Ok(off) => off,
+                    Err(err) => {
+                        self.release_decode_resources(
+                            prefix_match.checkpoint_node_id,
+                            &retained_matched,
+                            &dst_kv_page_ids,
+                            Some(dst_ssm_slot_id),
+                        );
+                        return Err(err.into());
+                    }
+                };
                 remote_addrs.push(self.kv_region.base_addr + offset);
             }
             dst_layer_addrs.push(LayerDestinationAddrs {
@@ -676,10 +715,30 @@ impl DecodeReceiver {
             });
         }
 
-        let dst_ssm_remote_addr =
-            self.ssm_region.base_addr + self.ssm_pool.ssm_state_byte_offset(dst_ssm_slot_id)?;
-        let dst_conv_remote_addr =
-            self.ssm_region.base_addr + self.ssm_pool.conv_state_byte_offset(dst_ssm_slot_id)?;
+        let dst_ssm_remote_addr = match self.ssm_pool.ssm_state_byte_offset(dst_ssm_slot_id) {
+            Ok(off) => self.ssm_region.base_addr + off,
+            Err(err) => {
+                self.release_decode_resources(
+                    prefix_match.checkpoint_node_id,
+                    &retained_matched,
+                    &dst_kv_page_ids,
+                    Some(dst_ssm_slot_id),
+                );
+                return Err(err.into());
+            }
+        };
+        let dst_conv_remote_addr = match self.ssm_pool.conv_state_byte_offset(dst_ssm_slot_id) {
+            Ok(off) => self.ssm_region.base_addr + off,
+            Err(err) => {
+                self.release_decode_resources(
+                    prefix_match.checkpoint_node_id,
+                    &retained_matched,
+                    &dst_kv_page_ids,
+                    Some(dst_ssm_slot_id),
+                );
+                return Err(err.into());
+            }
+        };
 
         let response = BootstrapResponse {
             request_id: req.request_id.clone(),
@@ -722,7 +781,6 @@ impl DecodeReceiver {
         Ok(Some(PreallocOutcome::Allocated(Box::new(response))))
     }
 
-    /// Convenience helper for direct bootstrap handshake (enqueues into `PreallocQueue` and tries allocation).
     pub fn handle_bootstrap(
         &mut self,
         request: BootstrapRequest,
@@ -747,8 +805,6 @@ impl DecodeReceiver {
         }
     }
 
-    /// Aborts a pre-allocated pending transfer (e.g. if Prefill failed locally after Bootstrap)
-    /// and releases all pre-allocated KV pages, SSM slot, and RadixTree prefix pin.
     pub fn abort_pending_transfer(&mut self, request_id: &RequestId) -> Result<(), RdmaError> {
         let pending = self
             .pending_transfers
@@ -763,8 +819,6 @@ impl DecodeReceiver {
         Ok(())
     }
 
-    /// Finalizes an in-flight transfer upon receiving `TransferComplete`, updates Decode's Hybrid RadixTree
-    /// for Turn-2 delta reuse, and promotes the request into `ReadyDecodeQueue`.
     pub fn complete_transfer(
         &mut self,
         complete: TransferComplete,
@@ -774,8 +828,16 @@ impl DecodeReceiver {
             .remove(&complete.request_id)
             .ok_or_else(|| RdmaError::UnknownRequest(complete.request_id.0.clone()))?;
 
-        if let Some(node_id) = pending.pinned_prefix_node {
-            self.radix_tree.unpin_prefix(node_id)?;
+        if let Some(node_id) = pending.pinned_prefix_node
+            && let Err(err) = self.radix_tree.unpin_prefix(node_id)
+        {
+            self.release_decode_resources(
+                None,
+                &pending.matched_kv_page_ids,
+                &pending.dst_kv_page_ids,
+                Some(pending.dst_ssm_slot_id),
+            );
+            return Err(err.into());
         }
 
         let reused_prefix_pages = pending.matched_kv_page_ids.len();
@@ -785,8 +847,6 @@ impl DecodeReceiver {
         full_kv_page_ids.extend(pending.matched_kv_page_ids);
         full_kv_page_ids.extend(pending.dst_kv_page_ids);
 
-        // Cache the completed prompt prefix + Turn-end SSM checkpoint in Decode's Hybrid RadixTree
-        // so Turn 2 matches all prefix pages and transfers ONLY newly appended delta KV pages!
         if !pending.prompt_page_hashes.is_empty() {
             if self.ssm_pool.free_slots() == 0 {
                 let _ = self
@@ -797,15 +857,32 @@ impl DecodeReceiver {
                 .ssm_pool
                 .snapshot_from(pending.dst_ssm_slot_id, SsmSlotRole::PrefixCheckpoint)
             {
-                self.radix_tree.insert_prefix(
+                let insert_res = self.radix_tree.insert_prefix(
                     &pending.prompt_page_hashes,
                     &full_kv_page_ids,
                     &[(pending.prompt_page_hashes.len(), ckpt_slot)],
                     &mut self.kv_pool,
                     &mut self.ssm_pool,
-                )?;
-                // Transfer sole ownership of checkpoint slot to RadixTree
-                self.ssm_pool.release(ckpt_slot)?;
+                );
+                let release_res = self.ssm_pool.release(ckpt_slot);
+                if let Err(err) = insert_res {
+                    self.release_decode_resources(
+                        None,
+                        &full_kv_page_ids,
+                        &[],
+                        Some(pending.dst_ssm_slot_id),
+                    );
+                    return Err(err.into());
+                }
+                if let Err(err) = release_res {
+                    self.release_decode_resources(
+                        None,
+                        &full_kv_page_ids,
+                        &[],
+                        Some(pending.dst_ssm_slot_id),
+                    );
+                    return Err(err.into());
+                }
             }
         }
 
@@ -827,25 +904,10 @@ impl DecodeReceiver {
         self.ready_decode_queue.pop_front()
     }
 
-    /// Releases a completed decode request's active KV/SSM references (leaving cached prefix pages owned by RadixTree).
     pub fn finish_decode_request(&mut self, req: &ReadyDecodeRequest) -> Result<(), RdmaError> {
         self.kv_pool.release_many(&req.full_kv_page_ids)?;
         self.ssm_pool.release(req.ssm_slot_id)?;
         Ok(())
-    }
-
-    pub fn kv_region(&self) -> RegisteredRegion {
-        self.kv_region
-    }
-
-    pub fn ssm_region(&self) -> RegisteredRegion {
-        self.ssm_region
-    }
-
-    pub fn page_hashes_for(&self, request_id: &RequestId) -> Option<&[PageHash]> {
-        self.pending_transfers
-            .get(request_id)
-            .map(|p| p.prompt_page_hashes.as_slice())
     }
 }
 
@@ -871,12 +933,11 @@ mod tests {
     }
 
     fn build_test_cluster(max_kv_pages: usize, max_ssm_slots: usize) -> TestCluster {
-        // Compact BF16 geometry keeping all 10 Qwen4 full-attention layers exact for fast byte-verified tests
         let kv_cfg = KvPoolConfig {
             capacity_tokens: max_kv_pages * 64,
             page_size: 64,
             num_kv_heads: 2,
-            head_dim: 4, // 2(K+V) * 2 * 4 * 2(BF16) * 64 = 2048 B/page/layer
+            head_dim: 4,
             kv_dtype: KvCacheDType::BF16,
             full_attention_layers: FULL_LAYERS.to_vec(),
         };
@@ -977,7 +1038,6 @@ mod tests {
         let qwen_cfg = Qwen4Config::qwen4_35b_a3b();
         assert_eq!(qwen_cfg.num_full_attention_layers(), 10);
 
-        // ===== TURN 1: 4 pages (256 tokens) =====
         let turn1_tokens: Vec<u32> = (0..256).collect();
         let req1_id = RequestId::new("turn-1");
         cluster.prefill.submit_request(PrefillRequest {
@@ -998,7 +1058,6 @@ mod tests {
         assert_eq!(active1.bootstrap.negotiation.delta_page_count, 4);
         assert_eq!(active1.bootstrap.dst_kv_page_ids.len(), 4);
 
-        // Simulate layer-wise prefill compute + pipelined RDMA push across the 10 full-attention layers
         for &layer in &FULL_LAYERS {
             for (page_idx, &src_page) in active1.src_kv_page_ids.iter().enumerate() {
                 fill_page_pattern(
@@ -1017,7 +1076,6 @@ mod tests {
             assert_eq!(pages_pushed, 4);
         }
 
-        // Write Turn 1 SSM + conv state and transition PrefillQueue -> TransferQueue
         fill_ssm_pattern(
             &cluster.prefill_ssm_buf,
             &cluster.prefill.ssm_pool,
@@ -1033,7 +1091,6 @@ mod tests {
         assert_eq!(cluster.prefill.prefill_queue_len(), 0);
         assert_eq!(cluster.prefill.transfer_queue_len(), 1);
 
-        // Poll TransferQueue -> receive TransferComplete carrying token #1
         let completions1 = cluster
             .prefill
             .poll_transfers(&cluster.transport)
@@ -1047,7 +1104,6 @@ mod tests {
         assert_eq!(done1.transferred_layers, FULL_LAYERS.to_vec());
         assert_eq!(cluster.prefill.transfer_queue_len(), 0);
 
-        // Verify strict layer-wise pipelining order: layers 3, 7, ..., 39 then SSM + Conv
         let log1 = cluster.transport.recorded_transfers();
         let kv_layers_in_order: Vec<usize> = log1
             .iter()
@@ -1070,13 +1126,11 @@ mod tests {
             TransferTag::ConvState { .. }
         ));
 
-        // Decode completes transfer and promotes to ReadyDecodeQueue
         let ready1 = cluster.decode.complete_transfer(done1).unwrap();
         assert_eq!(cluster.decode.ready_decode_queue_len(), 1);
         assert_eq!(ready1.first_token_id, 42_001);
         assert_eq!(ready1.full_kv_page_ids.len(), 4);
 
-        // Verify exact byte-for-byte integrity of ALL 4 KV pages across all 10 layers + SSM/conv on Decode
         for &layer in &FULL_LAYERS {
             for (idx, (&src_p, &dst_p)) in active1
                 .src_kv_page_ids
@@ -1120,7 +1174,6 @@ mod tests {
         let popped1 = cluster.decode.pop_ready_decode().unwrap();
         cluster.decode.finish_decode_request(&popped1).unwrap();
 
-        // ===== TURN 2: Turn-1 4-page prefix + 2 newly appended pages (384 tokens total) =====
         cluster.transport.clear_recorded_transfers();
         let mut turn2_tokens = turn1_tokens.clone();
         turn2_tokens.extend(500..628);
@@ -1137,7 +1190,6 @@ mod tests {
             .bootstrap_next(&mut cluster.decode)
             .unwrap()
             .expect("turn 2 should bootstrap");
-        // Delta-Prefix Negotiation: 4 prefix pages reused on Decode, ONLY 2 delta pages allocated & pushed!
         assert_eq!(active2.bootstrap.negotiation.decode_matched_prefix_pages, 4);
         assert_eq!(active2.bootstrap.negotiation.delta_start_page, 4);
         assert_eq!(active2.bootstrap.negotiation.delta_page_count, 2);
@@ -1145,7 +1197,6 @@ mod tests {
         assert_eq!(active2.bootstrap.dst_kv_page_ids.len(), 2);
 
         for &layer in &FULL_LAYERS {
-            // Only populate the 2 newly appended pages (indices 4 and 5)
             for (delta_idx, &src_page) in active2.src_kv_page_ids[4..6].iter().enumerate() {
                 fill_page_pattern(
                     &cluster.prefill_kv_buf,
@@ -1187,7 +1238,6 @@ mod tests {
         assert_eq!(done2.reused_prefix_pages, 4);
         assert_eq!(done2.first_token_id, 42_002);
 
-        // Confirm LoopbackTransport recorded exactly 10 layers * 2 delta pages = 20 KV writes + 2 SSM/conv writes!
         let log2 = cluster.transport.recorded_transfers();
         let kv_write_count = log2
             .iter()
@@ -1202,7 +1252,6 @@ mod tests {
         assert_eq!(ready2.full_kv_page_ids.len(), 6);
         assert_eq!(&ready2.full_kv_page_ids[..4], &ready1.full_kv_page_ids[..]);
 
-        // Verify the 2 delta pages on Decode match Prefill's delta pages byte-for-byte
         for &layer in &FULL_LAYERS {
             for delta_idx in 0..2 {
                 let src_p = active2.src_kv_page_ids[4 + delta_idx];
@@ -1228,10 +1277,8 @@ mod tests {
 
     #[tokio::test]
     async fn decode_prealloc_queue_defers_under_pressure_and_evicts_lru_when_unpinned() {
-        // Small Decode pool: 4 KV pages total, 3 SSM slots
         let mut cluster = build_test_cluster(4, 3);
 
-        // Turn 1 consumes 3 KV pages (192 tokens)
         let req1 = RequestId::new("r1");
         cluster.prefill.submit_request(PrefillRequest {
             request_id: req1.clone(),
@@ -1245,7 +1292,6 @@ mod tests {
             .unwrap();
         assert_eq!(a1.bootstrap.dst_kv_page_ids.len(), 3);
 
-        // While r1 is still in flight (3/4 Decode KV pages used), r2 needs 3 pages -> Deferred!
         let req2 = RequestId::new("r2");
         cluster.prefill.submit_request(PrefillRequest {
             request_id: req2.clone(),
@@ -1259,7 +1305,6 @@ mod tests {
             .is_none());
         assert_eq!(cluster.prefill.bootstrap_queue_len(), 1);
 
-        // Complete r1 and release its active decode handle (pages remain cached in Decode's RadixTree!)
         for &layer in &FULL_LAYERS {
             cluster
                 .prefill
@@ -1283,7 +1328,6 @@ mod tests {
         cluster.decode.pop_ready_decode().unwrap();
         cluster.decode.finish_decode_request(&ready1).unwrap();
 
-        // Now r2 retries bootstrap -> Decode automatically LRU-evicts r1's cached prefix and succeeds!
         let a2 = cluster
             .prefill
             .bootstrap_next(&mut cluster.decode)
@@ -1294,10 +1338,8 @@ mod tests {
 
     #[tokio::test]
     async fn handle_bootstrap_never_returns_mismatched_request_from_front_of_prealloc_queue() {
-        // Decode has 2 KV pages total.
         let mut cluster = build_test_cluster(2, 2);
 
-        // Hold 1 page so req_big (needs 2 pages) is deferred at front of Decode's prealloc_queue.
         let held = cluster.decode.kv_pool.allocate_page().unwrap();
         let req_big = BootstrapRequest {
             request_id: RequestId::new("big"),
@@ -1312,7 +1354,6 @@ mod tests {
             PreallocOutcome::Deferred
         );
 
-        // Free the held page so `big` at the front would now fit, then call handle_bootstrap(req_other)!
         cluster.decode.kv_pool.release(held).unwrap();
         let req_other = BootstrapRequest {
             request_id: RequestId::new("other"),
@@ -1337,7 +1378,6 @@ mod tests {
     #[tokio::test]
     async fn prefill_oom_during_bootstrap_rolls_back_both_prefill_and_decode_without_leaks() {
         let mut cluster = build_test_cluster(4, 2);
-        // Exhaust Prefill's SSM slots while Decode still has plenty of capacity.
         let held_ssm1 = cluster
             .prefill
             .ssm_pool
@@ -1358,7 +1398,6 @@ mod tests {
         let err = cluster.prefill.bootstrap_next(&mut cluster.decode);
         assert!(err.is_err(), "prefill SSM exhaustion must error");
 
-        // Neither Prefill KV pages nor Decode KV/SSM resources may be leaked!
         assert_eq!(cluster.prefill.kv_pool.used_pages(), 0);
         assert_eq!(cluster.decode.kv_pool.used_pages(), 0);
         assert_eq!(cluster.decode.ssm_pool.used_slots(), 0);
@@ -1418,8 +1457,149 @@ mod tests {
             .await;
         assert!(res.is_err());
 
-        // Prefill KV pages and SSM slot MUST be released cleanly on transfer failure!
         assert_eq!(cluster.prefill.kv_pool.used_pages(), 0);
         assert_eq!(cluster.prefill.ssm_pool.used_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_and_complete_release_resources_even_when_radix_unpin_fails() {
+        let mut cluster = build_test_cluster(4, 3);
+        let req1 = RequestId::new("seed-1");
+        cluster.prefill.submit_request(PrefillRequest {
+            request_id: req1.clone(),
+            bootstrap_room: 1,
+            prompt_tokens: (0..128).collect(),
+        });
+        cluster
+            .prefill
+            .bootstrap_next(&mut cluster.decode)
+            .unwrap()
+            .unwrap();
+        for &layer in &FULL_LAYERS {
+            cluster
+                .prefill
+                .push_full_attention_layer(&req1, layer, &cluster.transport)
+                .await
+                .unwrap();
+        }
+        cluster
+            .prefill
+            .finish_prefill_and_enqueue_transfer(&req1, 1, &cluster.transport)
+            .await
+            .unwrap();
+        let done1 = cluster
+            .prefill
+            .poll_transfers(&cluster.transport)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let ready1 = cluster.decode.complete_transfer(done1).unwrap();
+        cluster.decode.pop_ready_decode().unwrap();
+        cluster.decode.finish_decode_request(&ready1).unwrap();
+
+        let kv_before = cluster.prefill.kv_pool.used_pages();
+        let ssm_before = cluster.prefill.ssm_pool.used_slots();
+        let decode_kv_before = cluster.decode.kv_pool.used_pages();
+        let decode_ssm_before = cluster.decode.ssm_pool.used_slots();
+
+        let req2 = RequestId::new("poll-err");
+        cluster.prefill.submit_request(PrefillRequest {
+            request_id: req2.clone(),
+            bootstrap_room: 2,
+            prompt_tokens: (0..192).collect(),
+        });
+        cluster
+            .prefill
+            .bootstrap_next(&mut cluster.decode)
+            .unwrap()
+            .unwrap();
+        cluster
+            .prefill
+            .finish_prefill_and_enqueue_transfer(&req2, 2, &cluster.transport)
+            .await
+            .unwrap();
+        cluster
+            .prefill
+            .transfer_queue
+            .front_mut()
+            .unwrap()
+            .pinned_prefix_node = Some(RadixNodeId(999_999));
+        let err = cluster.prefill.poll_transfers(&cluster.transport).await;
+        assert!(err.is_err());
+        assert_eq!(cluster.prefill.kv_pool.used_pages(), kv_before);
+        assert_eq!(cluster.prefill.ssm_pool.used_slots(), ssm_before);
+
+        cluster
+            .decode
+            .pending_transfers
+            .get_mut(&req2)
+            .unwrap()
+            .pinned_prefix_node = Some(RadixNodeId(999_999));
+        let err_d = cluster.decode.complete_transfer(TransferComplete {
+            request_id: req2,
+            bootstrap_room: 2,
+            first_token_id: 2,
+            transferred_kv_pages: 1,
+            reused_prefix_pages: 2,
+            transferred_layers: Vec::new(),
+            transferred_ssm_bytes: 0,
+        });
+        assert!(err_d.is_err());
+        assert_eq!(cluster.decode.kv_pool.used_pages(), decode_kv_before);
+        assert_eq!(cluster.decode.ssm_pool.used_slots(), decode_ssm_before);
+    }
+
+    #[tokio::test]
+    async fn try_preallocate_next_sets_ssm_transfer_required_false_on_exact_cached_match() {
+        let mut cluster = build_test_cluster(8, 4);
+        let tokens: Vec<u32> = (0..128).collect();
+        let req1 = RequestId::new("exact-1");
+        cluster.prefill.submit_request(PrefillRequest {
+            request_id: req1.clone(),
+            bootstrap_room: 1,
+            prompt_tokens: tokens.clone(),
+        });
+        cluster
+            .prefill
+            .bootstrap_next(&mut cluster.decode)
+            .unwrap()
+            .unwrap();
+        for &layer in &FULL_LAYERS {
+            cluster
+                .prefill
+                .push_full_attention_layer(&req1, layer, &cluster.transport)
+                .await
+                .unwrap();
+        }
+        cluster
+            .prefill
+            .finish_prefill_and_enqueue_transfer(&req1, 9, &cluster.transport)
+            .await
+            .unwrap();
+        let done1 = cluster
+            .prefill
+            .poll_transfers(&cluster.transport)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let ready1 = cluster.decode.complete_transfer(done1).unwrap();
+        cluster.decode.pop_ready_decode().unwrap();
+        cluster.decode.finish_decode_request(&ready1).unwrap();
+
+        let req2 = RequestId::new("exact-2");
+        cluster.prefill.submit_request(PrefillRequest {
+            request_id: req2,
+            bootstrap_room: 2,
+            prompt_tokens: tokens,
+        });
+        let active2 = cluster
+            .prefill
+            .bootstrap_next(&mut cluster.decode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active2.bootstrap.negotiation.delta_page_count, 0);
+        assert!(!active2.bootstrap.negotiation.ssm_transfer_required);
     }
 }

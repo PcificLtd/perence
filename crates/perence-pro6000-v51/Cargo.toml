@@ -1,0 +1,17 @@
+[package]
+name = "perence-pro6000-v51"
+version = "5.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+cuda = ["perence-pro6000/cuda", "qwen4-server/cuda", "qwen4-server/pro6000-v51"]
+
+[dependencies]
+anyhow.workspace = true
+perence-pro6000 = { path = "../perence-pro6000" }
+qwen4-core.workspace = true
+qwen4-server = { path = "../qwen4-server" }
+tokio.workspace = true

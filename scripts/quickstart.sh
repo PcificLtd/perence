@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Perence 5-minute Blackwell quickstart:
-# Detects DGX Spark GB10 (sm_121a) or RTX 5090 / RTX PRO 6000 (sm_120a),
-# builds qwen4_live_server with CUDA, compiles the matching qwen4_sm120.cu cubin,
-# optionally fetches RadixArk/Qwen4-35B-A3B-NVFP4 + DFlash2 weights, and launches
-# a continuous-batching OpenAI-compatible server.
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 export PATH="${HOME}/.cargo/bin:/usr/local/cuda/bin:${PATH}"
@@ -187,11 +181,13 @@ if [[ "${TARGET_KIND}" == "gb10" ]]; then
   COMPUTE_ARCH="compute_121a"
   SM_ARCH="sm_121a"
   CUBIN_REL="target/qwen4_sm121a.cubin"
+  KERNEL_SOURCE="crates/qwen4-kernels/kernels/qwen4_sm120.cu"
   PROFILE_FLAGS=(--profile gb10 --swizzle-nvfp4-scales)
 else
   COMPUTE_ARCH="compute_120a"
   SM_ARCH="sm_120a"
   CUBIN_REL="target/qwen4_sm120a.cubin"
+  KERNEL_SOURCE="crates/perence-5090/kernels/qwen4_rtx5090_sm120a.cu"
   PROFILE_FLAGS=(--nvfp4-lm-head --swizzle-nvfp4-scales)
 fi
 
@@ -217,7 +213,7 @@ run_cmd nvcc -O3 \
   --use_fast_math \
   -DQWEN4_ENABLE_PDL \
   -cubin \
-  crates/qwen4-kernels/kernels/qwen4_sm120.cu \
+  "${KERNEL_SOURCE}" \
   -o "${CUBIN_REL}"
 
 if [[ -z "${MODEL_DIR}" ]]; then

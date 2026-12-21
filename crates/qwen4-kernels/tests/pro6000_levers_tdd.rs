@@ -1,15 +1,3 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! Strict TDD numerical parity & kernel-contract suite for the RTX PRO 6000 hardware lever
-//! kernels in `qwen4_sm120_pro6000_levers.cuh`:
-//! 1. `qsa_indexer_score_topk_decode_local_v35_sm120`: QSA sparse decode scorer with guaranteed
-//!    recent local window + top-512 block selection + sparse FP8 attention parity vs exact top-2048.
-//! 2. `engram_gather_dequant_dual_f32_fp16_v35_sm120`: Fused VRAM/ATS FP8 n-gram gather + dual
-//!    F32/FP16 dequantization parity vs CPU `SsdEngramRuntime` math.
-//! 3. `vit_resize_norm_patchify_rgb_v35_sm120`: Fused Catmull-Rom bicubic GPU resize + normalize +
-//!    merge-block `(bh, bw, mh, mw)` patchify parity.
-
 use half::{bf16, f16};
 
 fn catmull_rom_weight(x: f32) -> f32 {
@@ -23,8 +11,6 @@ fn catmull_rom_weight(x: f32) -> f32 {
     }
 }
 
-/// Exact CPU reference matching `vit_resize_norm_patchify_rgb_v35_sm120` (separable 4x4 Catmull-Rom
-/// bicubic resize + `(px/255.0 - 0.5)/0.5` normalize + `tp=2` duplicate + `(bh, bw, mh, mw)` order).
 fn vit_resize_norm_patchify_ref(
     src_rgb: &[u8],
     src_h: usize,
@@ -35,7 +21,7 @@ fn vit_resize_norm_patchify_ref(
     const PATCH: usize = 16;
     const MERGE: usize = 2;
     const PATCH_AREA: usize = PATCH * PATCH;
-    const PATCH_DIM: usize = 3 * 2 * PATCH_AREA; // 1536
+    const PATCH_DIM: usize = 3 * 2 * PATCH_AREA;
 
     let grid_h = dst_h / PATCH;
     let grid_w = dst_w / PATCH;
@@ -99,12 +85,9 @@ fn vit_resize_norm_patchify_ref(
     out
 }
 
-/// Exact CPU reference for `qsa_indexer_score_topk_decode_local_v35_sm120`:
-/// Scores 4 BF16 query heads against `nb` compressed 4-token BF16 key blocks, pins the final
-/// `local_window_blocks` blocks unconditionally (`+INF`), and selects the top-`sel_k` blocks.
 fn qsa_decode_local_select_ref(
-    idx_q: &[bf16],    // [4, 128]
-    pooled_k: &[bf16], // [nb, 128]
+    idx_q: &[bf16],
+    pooled_k: &[bf16],
     nb: usize,
     local_window_blocks: usize,
     sel_k: usize,
@@ -156,7 +139,6 @@ fn pro6000_levers_cuh_defines_all_three_kernels_and_is_included_in_sm120() {
     ] {
         assert!(cuh.contains(sym), "missing `{sym}` in sm120 domain headers");
     }
-    // Verify balanced PDL calls in the domain headers.
     assert!(cuh.matches("pdl_wait_primary();").count() >= 5);
     assert!(cuh.matches("pdl_launch_dependents();").count() >= 5);
 
@@ -169,8 +151,6 @@ fn pro6000_levers_cuh_defines_all_three_kernels_and_is_included_in_sm120() {
 
 #[test]
 fn lever1_qsa_sparse_decode_guarantees_local_window_and_matches_exact_top2048_attention() {
-    // 2,048 compressed blocks = 8,192 tokens; select top-512 blocks (= 2,048 tokens) with
-    // 16 guaranteed recent local blocks (= 64 recent tokens).
     let nb = 2_048usize;
     let sel_k = 512usize;
     let local_window_blocks = 16usize;
@@ -199,17 +179,13 @@ fn lever1_qsa_sparse_decode_guarantees_local_window_and_matches_exact_top2048_at
 
     let sel = qsa_decode_local_select_ref(&idx_q, &pooled_k, nb, local_window_blocks, sel_k);
     assert_eq!(sel.len(), sel_k);
-    // All 16 recent local blocks must be guaranteed present.
     for recent in (nb - local_window_blocks)..nb {
         assert!(sel.contains(&recent), "missing guaranteed local block {recent}");
     }
-    // All 3 planted needle blocks must be selected.
     for needle in [42usize, 500, 1_234] {
         assert!(sel.contains(&needle), "missing needle block {needle}");
     }
 
-    // Verify sparse attention output over selected 512 blocks (2,048 tokens) matches exact
-    // brute-force attention over the exact same 2,048 selected tokens within 1e-6.
     let d_head = 16usize;
     let q: Vec<f32> = (0..d_head).map(|i| (i as f32 + 1.0) * 0.1).collect();
     let mut k_toks = Vec::with_capacity(sel.len() * 4);
@@ -221,7 +197,6 @@ fn lever1_qsa_sparse_decode_guarantees_local_window_and_matches_exact_top2048_at
             v_toks.push((0..d_head).map(|i| ((t * 11 + i * 5) % 19) as f32 * 0.04).collect::<Vec<_>>());
         }
     }
-    // Online softmax (kernel structure) vs two-pass exact softmax reference.
     let mut max_s = f32::NEG_INFINITY;
     let mut l_sum = 0.0f32;
     let mut acc = vec![0.0f32; d_head];
@@ -261,7 +236,6 @@ fn lever1_qsa_sparse_decode_guarantees_local_window_and_matches_exact_top2048_at
 
 #[test]
 fn fusion1_engram_dual_f32_fp16_gather_matches_fp32_to_fp16_conversion() {
-    // Verify fused F32 + FP16 emission matches standalone F32 -> FP16 conversion bit-for-bit.
     let weight_scale = 0.03125f32;
     let sample_vals = [-448.0f32, -12.5, -0.5, 0.0, 0.25, 3.75, 24.0, 448.0];
     for &raw in &sample_vals {
@@ -274,7 +248,6 @@ fn fusion1_engram_dual_f32_fp16_gather_matches_fp32_to_fp16_conversion() {
 
 #[test]
 fn fusion2_vit_resize_norm_patchify_matches_identity_and_downscale_invariants() {
-    // Identity 64x64 image -> exact (bh, bw, mh, mw) merge-block order & (px/255 - 0.5)/0.5 norm.
     let mut rgb = vec![0u8; 64 * 64 * 3];
     for y in 0..64 {
         for x in 0..64 {
@@ -286,7 +259,6 @@ fn fusion2_vit_resize_norm_patchify_matches_identity_and_downscale_invariants() 
     }
     let patches = vit_resize_norm_patchify_ref(&rgb, 64, 64, 64, 64);
     assert_eq!(patches.len(), 16 * 1536);
-    // Check tp=0 and tp=1 are bit-identical for every patch and channel.
     for p in 0..16 {
         for c in 0..3 {
             let b0 = p * 1536 + (c * 2) * 256;
@@ -294,7 +266,6 @@ fn fusion2_vit_resize_norm_patchify_matches_identity_and_downscale_invariants() 
             assert_eq!(&patches[b0..b0 + 256], &patches[b1..b1 + 256]);
         }
     }
-    // Check downscale from 128x128 -> 64x64 produces normalized values strictly in [-1.0, 1.0].
     let big_rgb: Vec<u8> = (0..128 * 128 * 3).map(|i| ((i * 37) % 256) as u8).collect();
     let down = vit_resize_norm_patchify_ref(&big_rgb, 128, 128, 64, 64);
     assert_eq!(down.len(), 16 * 1536);

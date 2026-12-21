@@ -1,17 +1,9 @@
-//! Exact Qwen4 tiktoken BPE tokenizer and streaming UTF-8 decoder.
-//!
-//! Mirrors `tokenization_qwen4.py` from `RadixArk--Qwen4-35B-A3B-NVFP4`:
-//! - 248,044 base tiktoken BPE ranks from `tiktoken.model`
-//! - 276 special/reserved token slots (`248044..248320`) from `tokenizer_config.json`
-//!   (filling unnamed slots with `<|reserved_token_{id}|>`) = 248,320 total vocab
-//! - Exact Qwen4 pre-tokenization regex (`QWEN4_PAT_STR`) via `fancy-regex`
-//! - Strict `allow_special` control so user/tool data can never inject control tokens.
-
 use std::borrow::Borrow;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -19,20 +11,16 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use fancy_regex::Regex;
 use serde_json::Value;
 
-/// Number of reserved/special slots appended after base tiktoken merges.
 pub const NUM_RESERVED_SPECIAL_TOKENS: usize = 276;
-/// Expected base tiktoken vocabulary size for Qwen4-35B-A3B.
 pub const EXPECTED_BASE_VOCAB_SIZE: usize = 248_044;
-/// Expected total Qwen4 vocabulary size (`248_044 + 276 = 248_320`).
 pub const EXPECTED_TOTAL_VOCAB_SIZE: usize = 248_320;
-/// V9 L2-pinned English/JSON LM-head shortlist budget (`24_576` tokens = `26.4 MiB` NVFP4,
-/// fitting inside the 64.0 MiB hardware-pinned RTX 5090 L2 arena alongside 30 MiB SSM +
-/// 3.1 MiB conv + 4.5 MiB MTP).
 pub const L2_PINNED_SHORTLIST_MAX_TOKENS: usize = 24_576;
-/// Extended English/JSON LM-head shortlist budget (`32_768` tokens = `35.2 MiB` NVFP4).
 pub const EXTENDED_SHORTLIST_MAX_TOKENS: usize = 32_768;
+pub const QWEN4_WIDE_SHORTLIST_BASE_TOKENS: usize = 65_536;
+pub const QWEN4_WIDE_SHORTLIST_MAX_TOKENS: usize =
+    QWEN4_WIDE_SHORTLIST_BASE_TOKENS + NUM_RESERVED_SPECIAL_TOKENS;
+pub const QWEN4_SPECIAL_TOKEN_START: i32 = EXPECTED_BASE_VOCAB_SIZE as i32;
 
-/// Key Qwen4 control token IDs from `tokenizer_config.json`.
 pub const ENDOFTEXT_ID: i32 = 248_044;
 pub const IM_START_ID: i32 = 248_045;
 pub const IM_END_ID: i32 = 248_046;
@@ -44,7 +32,6 @@ pub const VIDEO_PAD_ID: i32 = 248_057;
 pub const TOOL_CALL_OPEN_ID: i32 = 248_058;
 pub const TOOL_CALL_CLOSE_ID: i32 = 248_059;
 
-/// Exact Qwen4 pre-tokenization regex from `tokenization_qwen4.py`.
 pub const QWEN4_PAT_STR: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+",
@@ -55,27 +42,18 @@ pub const QWEN4_PAT_STR: &str = concat!(
     r"|\s+",
 );
 
-/// Exact Rust port of `tokenization_qwen4.Qwen4Tokenizer`.
 #[derive(Debug)]
 pub struct Qwen4Tokenizer {
     pat: Regex,
-    mergeable_ranks: HashMap<Vec<u8>, i32>,
+    mergeable_ranks: HashMap<Arc<[u8]>, i32>,
     special_tokens: HashMap<String, i32>,
-    /// Special tokens indexed by their first UTF-8 byte, each bucket sorted longest-first.
     special_by_first_byte: Box<[Vec<(String, i32)>; 256]>,
-    /// Dense decode table for contiguous base token IDs `0..num_base_tokens`.
-    base_id_to_bytes: Vec<Vec<u8>>,
-    /// Decode table for special/reserved (or non-contiguous) token IDs.
-    extra_id_to_bytes: HashMap<i32, Vec<u8>>,
+    base_id_to_bytes: Vec<Arc<[u8]>>,
+    extra_id_to_bytes: HashMap<i32, Arc<[u8]>>,
     num_base_tokens: usize,
     total_vocab_size: usize,
 }
 
-/// Splits `text` into up to `max_chunks` contiguous slices strictly after `\n` bytes that are
-/// followed by a non-`[\r\n]` byte. Because every newline-consuming branch of `QWEN4_PAT_STR`
-/// (`?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` and `\s*[\r\n]+`) precedes the bare whitespace branches and
-/// terminates immediately after the final `[\r\n]`, no regex match can cross such a boundary,
-/// making parallel chunk encoding 100% bit-exact with single-threaded encoding.
 pub(crate) fn split_ordinary_newline_chunks(text: &str, max_chunks: usize) -> Vec<&str> {
     if text.is_empty() || max_chunks <= 1 {
         return vec![text];
@@ -108,11 +86,6 @@ pub(crate) fn split_ordinary_newline_chunks(text: &str, max_chunks: usize) -> Ve
     if start < len {
         chunks.push(&text[start..]);
     }
-    // Zero-newline fallback for long single-line prose (`>= 16 KiB`, e.g. space-separated clauses):
-    // split right before an ASCII space `b' '` that sits between an ASCII alphanumeric / `.` byte
-    // and an ASCII graphic byte (`b'!'..=b'~'`). Every branch of `QWEN4_PAT_STR` terminates at
-    // `bytes[i - 1]` and starts a fresh match at `bytes[i] == b' '`, so parallel chunking stays
-    // 100% bit-exact with single-threaded encoding even with zero newlines.
     if chunks.len() <= 1 && len >= 16_384 {
         let mut ws_chunks = Vec::with_capacity(max_chunks);
         let mut ws_start = 0usize;
@@ -150,7 +123,6 @@ pub(crate) fn split_ordinary_newline_chunks(text: &str, max_chunks: usize) -> Ve
 }
 
 impl Qwen4Tokenizer {
-    /// Load `tiktoken.model` and `tokenizer_config.json` from a model checkpoint directory.
     pub fn from_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let dir = model_dir.as_ref();
         let tiktoken_path = dir.join("tiktoken.model");
@@ -158,7 +130,6 @@ impl Qwen4Tokenizer {
         Self::from_files(&tiktoken_path, Some(&config_path))
     }
 
-    /// Load a tokenizer from `tiktoken.model` and an optional `tokenizer_config.json`.
     pub fn from_files(
         tiktoken_path: impl AsRef<Path>,
         tokenizer_config_path: Option<&Path>,
@@ -185,7 +156,6 @@ impl Qwen4Tokenizer {
         )
     }
 
-    /// Construct a tokenizer directly in memory (useful for fast unit tests).
     pub fn from_in_memory(
         mergeable_ranks: HashMap<Vec<u8>, i32>,
         known_specials: HashMap<i32, String>,
@@ -193,8 +163,6 @@ impl Qwen4Tokenizer {
         Self::from_in_memory_with_reserved(mergeable_ranks, known_specials, 0)
     }
 
-    /// Construct a tokenizer in memory, filling `num_reserved_special_tokens` slots starting at
-    /// `mergeable_ranks.len()` with `known_specials` or `<|reserved_token_{id}|>`.
     pub fn from_in_memory_with_reserved(
         mergeable_ranks: HashMap<Vec<u8>, i32>,
         known_specials: HashMap<i32, String>,
@@ -203,19 +171,24 @@ impl Qwen4Tokenizer {
         let pat = Regex::new(QWEN4_PAT_STR).context("failed to compile Qwen4 regex")?;
         let num_base_tokens = mergeable_ranks.len();
 
-        let mut base_id_to_bytes = vec![Vec::new(); num_base_tokens];
-        let mut extra_id_to_bytes: HashMap<i32, Vec<u8>> = HashMap::new();
+        let empty_bytes: Arc<[u8]> = Arc::from(&[][..]);
+        let mut base_id_to_bytes = vec![Arc::clone(&empty_bytes); num_base_tokens];
+        let mut extra_id_to_bytes: HashMap<i32, Arc<[u8]>> = HashMap::new();
+        let mut shared_mergeable_ranks: HashMap<Arc<[u8]>, i32> =
+            HashMap::with_capacity(num_base_tokens);
 
-        for (bytes, &id) in &mergeable_ranks {
+        for (bytes, id) in mergeable_ranks {
             if id < 0 {
                 bail!("negative token id {id} in mergeable_ranks");
             }
+            let shared: Arc<[u8]> = Arc::from(bytes);
             let idx = id as usize;
             if idx < num_base_tokens {
-                base_id_to_bytes[idx] = bytes.clone();
+                base_id_to_bytes[idx] = Arc::clone(&shared);
             } else {
-                extra_id_to_bytes.insert(id, bytes.clone());
+                extra_id_to_bytes.insert(id, Arc::clone(&shared));
             }
+            shared_mergeable_ranks.insert(shared, id);
         }
 
         let first_special = num_base_tokens as i32;
@@ -227,14 +200,13 @@ impl Qwen4Tokenizer {
                 .get(&token_id)
                 .cloned()
                 .unwrap_or_else(|| format!("<|reserved_token_{token_id}|>"));
-            extra_id_to_bytes.insert(token_id, content.as_bytes().to_vec());
+            extra_id_to_bytes.insert(token_id, Arc::from(content.as_bytes()));
             special_tokens.insert(content, token_id);
         }
 
-        // Also register any explicitly provided special tokens outside the reserved range.
         for (token_id, content) in known_specials {
             if token_id < first_special || token_id >= final_reserved_end {
-                extra_id_to_bytes.insert(token_id, content.as_bytes().to_vec());
+                extra_id_to_bytes.insert(token_id, Arc::from(content.as_bytes()));
                 special_tokens.insert(content, token_id);
             }
         }
@@ -257,7 +229,7 @@ impl Qwen4Tokenizer {
 
         Ok(Self {
             pat,
-            mergeable_ranks,
+            mergeable_ranks: shared_mergeable_ranks,
             special_tokens,
             special_by_first_byte,
             base_id_to_bytes,
@@ -327,7 +299,6 @@ impl Qwen4Tokenizer {
         self.special_token_id("<|video_pad|>")
     }
 
-    /// Encode a single pre-tokenized byte slice using standard tiktoken byte-pair merging.
     pub fn byte_pair_encode(&self, piece: &[u8]) -> Vec<i32> {
         if piece.is_empty() {
             return Vec::new();
@@ -336,7 +307,6 @@ impl Qwen4Tokenizer {
             return vec![rank];
         }
 
-        // Standard tiktoken BPE merge loop: repeatedly merge the lowest-rank adjacent pair.
         let mut parts: Vec<(usize, usize)> = (0..=piece.len()).map(|i| (i, usize::MAX)).collect();
 
         let get_rank = |parts: &[(usize, usize)], start_idx: usize, skip: usize| -> Option<usize> {
@@ -383,7 +353,6 @@ impl Qwen4Tokenizer {
         out
     }
 
-    /// Encode ordinary text sequentially without ever recognizing special tokens.
     pub(crate) fn encode_ordinary_sequential_into(&self, text: &str, out: &mut Vec<i32>) {
         if text.is_empty() {
             return;
@@ -398,8 +367,6 @@ impl Qwen4Tokenizer {
         }
     }
 
-    /// Encode ordinary text without ever recognizing special tokens, parallelizing long prompts
-    /// (`>= 16 KiB`) across exact newline boundaries so 64K..1M TTFT skips single-core stalls.
     fn encode_ordinary_into(&self, text: &str, out: &mut Vec<i32>) {
         if text.is_empty() {
             return;
@@ -440,11 +407,6 @@ impl Qwen4Tokenizer {
         self.encode_ordinary_sequential_into(text, out);
     }
 
-    /// Tokenize a segment of text.
-    ///
-    /// - When `allow_special == false`: NEVER matches special tokens (anti-injection).
-    /// - When `allow_special == true`: splits on known special token strings (earliest occurrence,
-    ///   longest match first) and BPE-encodes surrounding ordinary text.
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Vec<i32> {
         let mut out = Vec::new();
         if text.is_empty() {
@@ -490,7 +452,6 @@ impl Qwen4Tokenizer {
         out
     }
 
-    /// Decode a single token ID into its raw byte sequence (base BPE bytes or special token UTF-8).
     pub fn decode_single_token_bytes(&self, id: i32) -> Option<&[u8]> {
         if id < 0 {
             return None;
@@ -499,10 +460,9 @@ impl Qwen4Tokenizer {
         if idx < self.base_id_to_bytes.len() && !self.base_id_to_bytes[idx].is_empty() {
             return Some(&self.base_id_to_bytes[idx]);
         }
-        self.extra_id_to_bytes.get(&id).map(Vec::as_slice)
+        self.extra_id_to_bytes.get(&id).map(Arc::as_ref)
     }
 
-    /// Decode a sequence of token IDs into raw bytes.
     pub fn decode_bytes(&self, ids: &[i32]) -> Vec<u8> {
         let mut out = Vec::new();
         for &id in ids {
@@ -513,25 +473,14 @@ impl Qwen4Tokenizer {
         out
     }
 
-    /// Decode a sequence of token IDs into a UTF-8 string (lossily replacing invalid sequences).
     pub fn decode(&self, ids: &[i32]) -> String {
         String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
     }
 
-    /// Create a streaming UTF-8 decoder borrowing this tokenizer.
     pub fn streaming_decoder(&self) -> StreamingUtf8Decoder<&Self> {
         StreamingUtf8Decoder::new(self)
     }
 
-    /// Builds a sorted, deduplicated token-ID shortlist of at most `max_tokens` entries tailored
-    /// for English + JSON + Latin-1/GBP/EUR/common typography workloads (e.g., `49_152` tokens for
-    /// V7-P3 fast MTP LM-head GEMV).
-    ///
-    /// Always includes all registered special/control tokens (`<|im_end|>`, `<|endoftext|>`,
-    /// `<think>`, `</think>`, etc.), then fills the remaining budget with the lowest-ID
-    /// (highest-frequency) base BPE tokens whose bytes decode as valid UTF-8 restricted to ASCII,
-    /// Latin-1 Supplement (`£`, accented Latin), Euro/common currency (`€`), and standard English
-    /// typography (smart quotes, dashes, ellipsis, bullets).
     pub fn build_english_json_shortlist(&self, max_tokens: usize) -> Vec<i32> {
         if max_tokens == 0 {
             return Vec::new();
@@ -563,9 +512,22 @@ impl Qwen4Tokenizer {
         shortlist
     }
 
-    /// Computes the fraction `[0.0, 1.0]` of `prompt_tokens` present in `shortlist_sorted` using
-    /// `binary_search` (`O(P log N)`), enabling instant automatic fallback to the full 248K LM
-    /// head on multilingual or non-Latin prompts. Returns `1.0` for empty prompts.
+    pub fn build_qwen4_wide_shortlist(&self) -> Vec<i32> {
+        let base = self
+            .base_id_to_bytes
+            .len()
+            .min(QWEN4_WIDE_SHORTLIST_BASE_TOKENS);
+        let mut shortlist: Vec<i32> = (0..base as i32).collect();
+        let mut special_ids: Vec<i32> = self.special_tokens.values().copied().collect();
+        special_ids.sort_unstable();
+        special_ids.dedup();
+        shortlist.extend(special_ids);
+        shortlist.sort_unstable();
+        shortlist.dedup();
+        shortlist.truncate(QWEN4_WIDE_SHORTLIST_MAX_TOKENS);
+        shortlist
+    }
+
     pub fn prompt_in_shortlist_ratio(
         &self,
         prompt_tokens: &[i32],
@@ -580,6 +542,15 @@ impl Qwen4Tokenizer {
             .count();
         (hits as f32) / (prompt_tokens.len() as f32)
     }
+}
+
+pub fn qwen4_shortlist_domain(prompt_tokens: &[i32]) -> bool {
+    !prompt_tokens.is_empty()
+        && prompt_tokens.iter().all(|&tok| {
+            tok >= 0
+                && (tok < QWEN4_WIDE_SHORTLIST_BASE_TOKENS as i32
+                    || tok >= QWEN4_SPECIAL_TOKEN_START)
+        })
 }
 
 #[inline]
@@ -607,8 +578,6 @@ fn is_english_json_token(bytes: &[u8]) -> bool {
     s.chars().all(is_english_json_char)
 }
 
-/// Incremental UTF-8 decoder that buffers incomplete multi-byte UTF-8 sequences across
-/// BPE token boundaries and emits only complete valid UTF-8 strings on each token.
 #[derive(Debug)]
 pub struct StreamingUtf8Decoder<T: Borrow<Qwen4Tokenizer>> {
     tokenizer: T,
@@ -623,46 +592,49 @@ impl<T: Borrow<Qwen4Tokenizer>> StreamingUtf8Decoder<T> {
         }
     }
 
-    /// Push one token ID and return any newly completed valid UTF-8 text.
     pub fn push_token(&mut self, id: i32) -> String {
         let Some(bytes) = self.tokenizer.borrow().decode_single_token_bytes(id) else {
             return String::new();
         };
-        let owned = bytes.to_vec();
-        self.push_bytes(&owned)
+        if bytes.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        Self::drain_pending_utf8(&mut self.pending)
     }
 
-    /// Push raw bytes and flush all complete valid UTF-8 characters, retaining only an
-    /// incomplete trailing multi-byte sequence (if any) for subsequent calls.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
         if bytes.is_empty() {
             return String::new();
         }
         self.pending.extend_from_slice(bytes);
+        Self::drain_pending_utf8(&mut self.pending)
+    }
+
+    fn drain_pending_utf8(pending: &mut Vec<u8>) -> String {
         let mut out = String::new();
 
         loop {
-            match std::str::from_utf8(&self.pending) {
+            match std::str::from_utf8(pending) {
                 Ok(valid) => {
                     out.push_str(valid);
-                    self.pending.clear();
+                    pending.clear();
                     break;
                 }
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        let valid_prefix = std::str::from_utf8(&self.pending[..valid_up_to])
+                        let valid_prefix = std::str::from_utf8(&pending[..valid_up_to])
                             .expect("valid_up_to guarantees valid UTF-8 prefix");
                         out.push_str(valid_prefix);
-                        self.pending.drain(..valid_up_to);
+                        pending.drain(..valid_up_to);
                         continue;
                     }
                     if let Some(error_len) = err.error_len() {
                         out.push('\u{FFFD}');
-                        self.pending.drain(..error_len);
+                        pending.drain(..error_len);
                         continue;
                     }
-                    // Incomplete UTF-8 character at end of buffer; wait for the next token.
                     break;
                 }
             }
@@ -671,7 +643,6 @@ impl<T: Borrow<Qwen4Tokenizer>> StreamingUtf8Decoder<T> {
         out
     }
 
-    /// Flush any remaining incomplete bytes at end-of-stream (lossily replacing truncated UTF-8).
     pub fn finish(&mut self) -> String {
         if self.pending.is_empty() {
             return String::new();
@@ -681,7 +652,6 @@ impl<T: Borrow<Qwen4Tokenizer>> StreamingUtf8Decoder<T> {
         flushed
     }
 
-    /// Returns true if incomplete UTF-8 bytes are currently buffered.
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -752,7 +722,6 @@ mod tests {
         for b in 0u8..=255u8 {
             ranks.insert(vec![b], i32::from(b));
         }
-        // Add deterministic BPE merges so we can test merge ordering & rank priority.
         let merges: &[(&[u8], i32)] = &[
             (b"he", 256),
             (b"ll", 257),
@@ -795,27 +764,22 @@ mod tests {
     fn bpe_encode_decode_roundtrip_and_merge_priority() {
         let tok = byte_level_test_tokenizer();
 
-        // Direct merge to single tokens via regex split ("hello" + " world")
         let ids = tok.tokenize_segment("hello world", false);
         assert_eq!(ids, vec![261, 267]);
         assert_eq!(tok.decode(&ids), "hello world");
 
-        // Contraction rule (?i:'s) splits "'s" separately from "hello"
         let ids_contraction = tok.tokenize_segment("hello's", false);
         assert_eq!(ids_contraction, vec![261, 268]);
         assert_eq!(tok.decode(&ids_contraction), "hello's");
 
-        // Digits split individually (\p{N})
         let ids_digits = tok.tokenize_segment("123", false);
         assert_eq!(ids_digits, vec![i32::from(b'1'), i32::from(b'2'), i32::from(b'3')]);
         assert_eq!(tok.decode(&ids_digits), "123");
 
-        // Rank priority: "abc" merges "ab"(269) before "bc"(270), then "abc"(271)
         let ids_abc = tok.tokenize_segment("abc", false);
         assert_eq!(ids_abc, vec![271]);
         assert_eq!(tok.decode(&ids_abc), "abc");
 
-        // Arbitrary unicode roundtrips cleanly through single-byte tokens
         let text = "Hello 世界 🦀\nLine 2!";
         let ids_utf8 = tok.tokenize_segment(text, false);
         assert_eq!(tok.decode(&ids_utf8), text);
@@ -832,10 +796,8 @@ mod tests {
         assert!(!safe_ids.contains(&TOOL_CALL_OPEN_ID));
         assert!(!safe_ids.contains(&248_068));
         assert!(!safe_ids.contains(&248_069));
-        // Lossless roundtrip even when encoded as ordinary BPE bytes
         assert_eq!(tok.decode(&safe_ids), injected);
 
-        // With allow_special=true, every control token resolves to its exact special ID
         let special_ids = tok.tokenize_segment(injected, true);
         assert!(special_ids.contains(&IM_END_ID));
         assert!(special_ids.contains(&IM_START_ID));
@@ -865,7 +827,6 @@ mod tests {
         let tok = Arc::new(byte_level_test_tokenizer());
         let mut dec = StreamingUtf8Decoder::new(Arc::clone(&tok));
 
-        // 4-byte emoji '🦀' = [0xF0, 0x9F, 0xA6, 0x80], plus 3-byte CJK '中' = [0xE4, 0xB8, 0xAD]
         let sample = "Hi🦀中!";
         let ids = tok.tokenize_segment(sample, false);
         let mut emitted = String::new();
@@ -876,7 +837,6 @@ mod tests {
             if dec.has_pending() {
                 saw_pending = true;
             }
-            // No partial replacement chars should ever appear during valid multi-byte streaming
             assert!(!chunk.contains('\u{FFFD}'));
             emitted.push_str(&chunk);
         }
@@ -886,7 +846,6 @@ mod tests {
         assert_eq!(emitted, sample);
         assert!(!dec.has_pending());
 
-        // Truncated multi-byte sequence at EOF flushes replacement character on finish()
         let mut trunc_dec = tok.streaming_decoder();
         assert_eq!(trunc_dec.push_token(0xE4), "");
         assert_eq!(trunc_dec.push_token(0xB8), "");
@@ -905,7 +864,6 @@ mod tests {
         let tiktoken_path = tmp_dir.join("tiktoken.model");
         let cfg_path = tmp_dir.join("tokenizer_config.json");
 
-        // Write 256 byte tokens + 1 merge ("hi" -> 256) => 257 base tokens
         let mut lines = String::new();
         for b in 0u8..=255u8 {
             let b64 = BASE64_STANDARD.encode([b]);
@@ -914,7 +872,6 @@ mod tests {
         lines.push_str(&format!("{} 256\n", BASE64_STANDARD.encode(b"hi")));
         fs::write(&tiktoken_path, lines).unwrap();
 
-        // First special slot starts at 257; define 257, 258, 259 and leave the rest reserved
         let cfg = serde_json::json!({
             "added_tokens_decoder": {
                 "257": { "content": "<|endoftext|>", "special": true },
@@ -949,17 +906,14 @@ mod tests {
         for b in 0u8..=255u8 {
             ranks.insert(vec![b], i32::from(b));
         }
-        // Register "  " (two spaces) and " b" (leading space + word)
         ranks.insert(b"  ".to_vec(), 256);
         ranks.insert(b" b".to_vec(), 257);
         let tok = Qwen4Tokenizer::from_in_memory(ranks, HashMap::new()).unwrap();
 
-        // Qwen4 regex `\s+(?!\S)` matches the first two spaces before " b", keeping " b" intact!
         let ids = tok.tokenize_segment("a   b", false);
         assert_eq!(ids, vec![i32::from(b'a'), 256, 257]);
         assert_eq!(tok.decode_bytes(&ids), b"a   b");
 
-        // Raw non-UTF8 byte tokens decode losslessly via decode_bytes
         let raw_ids = vec![0xFF, 0xFE, i32::from(b'A')];
         assert_eq!(tok.decode_bytes(&raw_ids), vec![0xFF, 0xFE, b'A']);
     }
@@ -967,7 +921,6 @@ mod tests {
     #[test]
     fn english_json_shortlist_includes_specials_filters_non_latin_and_computes_ratio() {
         let mut ranks: HashMap<Vec<u8>, i32> = HashMap::new();
-        // Low-ID ASCII, Latin-1/GBP, EUR, smart quotes, CJK, Cyrillic, Emoji, invalid UTF-8 bytes
         for b in 0u8..=255u8 {
             ranks.insert(vec![b], i32::from(b));
         }
@@ -976,10 +929,10 @@ mod tests {
         ranks.insert("€42.50".as_bytes().to_vec(), 258);
         ranks.insert("“hello”—’world’".as_bytes().to_vec(), 259);
         ranks.insert("café".as_bytes().to_vec(), 260);
-        ranks.insert("世界".as_bytes().to_vec(), 261); // CJK -> excluded
-        ranks.insert("привет".as_bytes().to_vec(), 262); // Cyrillic -> excluded
-        ranks.insert("🦀".as_bytes().to_vec(), 263); // Emoji -> excluded
-        ranks.insert(vec![0xFF, 0xFE], 264); // Invalid UTF-8 -> excluded
+        ranks.insert("世界".as_bytes().to_vec(), 261);
+        ranks.insert("привет".as_bytes().to_vec(), 262);
+        ranks.insert("🦀".as_bytes().to_vec(), 263);
+        ranks.insert(vec![0xFF, 0xFE], 264);
         ranks.insert(b"extra_low_priority".to_vec(), 265);
 
         let mut specials = HashMap::new();
@@ -991,20 +944,17 @@ mod tests {
 
         let tok = Qwen4Tokenizer::from_in_memory(ranks, specials).unwrap();
 
-        // Full shortlist covering all English/JSON/Latin-1/EUR/typography base tokens + all specials.
         let shortlist = tok.build_english_json_shortlist(512);
         assert!(
             shortlist.windows(2).all(|w| w[0] < w[1]),
             "must be strictly sorted & deduped"
         );
-        // All specials always included
         for req in [ENDOFTEXT_ID, IM_START_ID, IM_END_ID, 248_068, 248_069] {
             assert!(
                 shortlist.binary_search(&req).is_ok(),
                 "missing special token {req}"
             );
         }
-        // ASCII + GBP + EUR + smart quotes + accented Latin-1 included
         for inc in [
             i32::from(b'{'),
             i32::from(b'A'),
@@ -1020,7 +970,6 @@ mod tests {
                 "missing English/JSON token {inc}"
             );
         }
-        // Raw high bytes (invalid UTF-8 alone), CJK, Cyrillic, Emoji excluded
         for exc in [0x80_i32, 0xFF_i32, 261, 262, 263, 264] {
             assert!(
                 shortlist.binary_search(&exc).is_err(),
@@ -1028,7 +977,6 @@ mod tests {
             );
         }
 
-        // Budget cap: max_tokens=20 keeps all 5 specials + 15 lowest-ID ASCII base tokens (0..15).
         let capped = tok.build_english_json_shortlist(20);
         assert_eq!(capped.len(), 20);
         for req in [ENDOFTEXT_ID, IM_START_ID, IM_END_ID, 248_068, 248_069] {
@@ -1037,12 +985,44 @@ mod tests {
         assert_eq!(&capped[..15], &(0..15).collect::<Vec<i32>>()[..]);
         assert!(tok.build_english_json_shortlist(0).is_empty());
 
-        // Ratio helper: English/JSON prompt = 1.0, mixed prompt = 0.5, empty prompt = 1.0.
         assert_eq!(tok.prompt_in_shortlist_ratio(&[], &shortlist), 1.0);
         let eng_prompt = vec![IM_START_ID, 256, 257, 258, 259, IM_END_ID];
         assert!((tok.prompt_in_shortlist_ratio(&eng_prompt, &shortlist) - 1.0).abs() < 1e-6);
         let mixed_prompt = vec![256, 257, 261, 262];
         assert!((tok.prompt_in_shortlist_ratio(&mixed_prompt, &shortlist) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn qwen4_wide_shortlist_keeps_base_window_and_all_specials_with_domain_guard() {
+        assert_eq!(QWEN4_WIDE_SHORTLIST_MAX_TOKENS, 65_812);
+        let mut ranks: HashMap<Vec<u8>, i32> = HashMap::new();
+        for b in 0u8..=255u8 {
+            ranks.insert(vec![b], i32::from(b));
+        }
+        let mut specials = HashMap::new();
+        for id in QWEN4_SPECIAL_TOKEN_START..QWEN4_SPECIAL_TOKEN_START + NUM_RESERVED_SPECIAL_TOKENS as i32 {
+            specials.insert(id, format!("<|reserved_token_{id}|>"));
+        }
+        let tok = Qwen4Tokenizer::from_in_memory(ranks, specials).unwrap();
+        let shortlist = tok.build_qwen4_wide_shortlist();
+        assert_eq!(shortlist.len(), 256 + NUM_RESERVED_SPECIAL_TOKENS);
+        assert!(shortlist.windows(2).all(|w| w[0] < w[1]));
+        assert!(shortlist.binary_search(&0).is_ok());
+        assert!(shortlist.binary_search(&255).is_ok());
+        assert!(shortlist.binary_search(&QWEN4_SPECIAL_TOKEN_START).is_ok());
+        assert!(
+            shortlist
+                .binary_search(&(QWEN4_SPECIAL_TOKEN_START + NUM_RESERVED_SPECIAL_TOKENS as i32 - 1))
+                .is_ok()
+        );
+        assert!(qwen4_shortlist_domain(&[
+            15,
+            255,
+            QWEN4_SPECIAL_TOKEN_START,
+            QWEN4_SPECIAL_TOKEN_START + 275
+        ]));
+        assert!(!qwen4_shortlist_domain(&[15, 70_001, 248_046]));
+        assert!(!qwen4_shortlist_domain(&[]));
     }
 
     #[test]
@@ -1055,8 +1035,6 @@ mod tests {
             ranks.insert(vec![b], i32::from(b));
         }
 
-        // Populate 35,000+ base tokens: common English/JSON tokens at low IDs, interleaved with
-        // CJK/non-Latin tokens that must be filtered out, plus lower-frequency English tokens.
         let mut next_id = 256_i32;
         for tok_str in [
             "{\"status\":",
@@ -1085,8 +1063,6 @@ mod tests {
             ranks.insert(tok_str.as_bytes().to_vec(), next_id);
             next_id += 1;
         }
-        // Interleave 33,000 English/JSON tokens and 3,000 CJK tokens so both 24,576 and 32,768 hit
-        // their exact budgets after reserving all 276 special slots.
         let mut cjk_ids = Vec::new();
         for i in 0..33_000usize {
             if i % 11 == 0 {
@@ -1129,7 +1105,6 @@ mod tests {
             "24,576 shortlist must be strictly sorted and deduplicated"
         );
 
-        // All 276 special/reserved tokens including <|image_pad|>, <think>, </think>, <|im_end|>.
         for (&_, &sp_id) in tok.special_tokens() {
             assert!(
                 sl_24k.binary_search(&sp_id).is_ok(),
@@ -1147,7 +1122,6 @@ mod tests {
             assert!(sl_24k.binary_search(&key_sp).is_ok());
         }
 
-        // All printable ASCII (0x20..=0x7E), whitespace (\t, \n, \r), digits, JSON punctuation.
         for b in (0x20u8..=0x7Eu8).chain(*b"\t\n\r") {
             assert!(
                 sl_24k.binary_search(&i32::from(b)).is_ok(),
@@ -1158,12 +1132,10 @@ mod tests {
             assert!(sl_24k.binary_search(&i32::from(punct)).is_ok());
         }
 
-        // Non-Latin CJK tokens must be excluded.
         for &cid in cjk_ids.iter().take(32) {
             assert!(sl_24k.binary_search(&cid).is_err());
         }
 
-        // High coverage on typical English + JSON + special-token prompt.
         let sample_prompt = "<|im_start|>user\n<|image_pad|>Return {\"status\":\"ok\",\"total\":42,\"currency\":\"GBP\"}<|im_end|><think>done</think>";
         let encoded = tok.tokenize_segment(sample_prompt, true);
         let coverage = tok.prompt_in_shortlist_ratio(&encoded, &sl_24k);
@@ -1172,7 +1144,6 @@ mod tests {
             "expected >=99% English+JSON coverage in 24,576 shortlist, got {coverage}"
         );
 
-        // 32,768 shortlist is also strictly sorted, <= 32,768, and a superset of 24,576.
         let sl_32k = tok.build_english_json_shortlist(EXTENDED_SHORTLIST_MAX_TOKENS);
         assert_eq!(sl_32k.len(), 32_768);
         assert!(sl_32k.windows(2).all(|w| w[0] < w[1]));
@@ -1223,8 +1194,6 @@ mod tests {
     #[test]
     fn parallel_whitespace_tokenization_is_bit_exact_with_sequential() {
         let tok = byte_level_test_tokenizer();
-        // Zero-newline space-separated clauses matching `make_text_approx_tokens` in stage3_h2h_suite.py
-        // plus tricky contractions, punctuation, multi-spaces, numbers, and UTF-8.
         let mut big = String::with_capacity(64_000);
         for i in 0..600 {
             if i > 0 {

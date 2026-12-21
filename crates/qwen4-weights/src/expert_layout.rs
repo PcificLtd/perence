@@ -1,12 +1,9 @@
-//! Workload-aware MoE expert reordering to pack hot coding experts contiguously at physical `0..K`.
-
 use qwen4_core::{NUM_EXPERTS, NUM_LAYERS};
 
 use crate::WeightsError;
 use crate::hugepages::AlignedHugeBuffer;
 use crate::nvfp4::Nvfp4Tensor;
 
-/// Per-layer activation frequency tracker across MoE experts (`NUM_EXPERTS = 256` default).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpertFrequencyTracker {
     num_layers: usize,
@@ -15,12 +12,10 @@ pub struct ExpertFrequencyTracker {
 }
 
 impl ExpertFrequencyTracker {
-    /// Creates a tracker sized for `Qwen4-35B-A3B` (`NUM_LAYERS = 40`, `NUM_EXPERTS = 256`).
     pub fn for_qwen4() -> Self {
         Self::new(NUM_LAYERS, NUM_EXPERTS).expect("NUM_LAYERS and NUM_EXPERTS are non-zero")
     }
 
-    /// Creates a tracker for `num_layers` layers and `num_experts` experts per layer.
     pub fn new(num_layers: usize, num_experts: usize) -> Result<Self, WeightsError> {
         if num_layers == 0 || num_experts == 0 {
             return Err(WeightsError::InvalidExpertLayout(format!(
@@ -34,7 +29,6 @@ impl ExpertFrequencyTracker {
         })
     }
 
-    /// Creates a single-layer tracker for `num_experts` experts.
     pub fn single_layer(num_experts: usize) -> Result<Self, WeightsError> {
         Self::new(1, num_experts)
     }
@@ -47,12 +41,10 @@ impl ExpertFrequencyTracker {
         self.num_experts
     }
 
-    /// Records a single activation of `expert_id` in `layer`.
     pub fn record(&mut self, layer: usize, expert_id: usize) -> Result<(), WeightsError> {
         self.record_with_count(layer, expert_id, 1)
     }
 
-    /// Records `count` activations of `expert_id` in `layer`.
     pub fn record_with_count(
         &mut self,
         layer: usize,
@@ -75,7 +67,6 @@ impl ExpertFrequencyTracker {
         Ok(())
     }
 
-    /// Records a batch of routed expert IDs for `layer`.
     pub fn record_batch(&mut self, layer: usize, expert_ids: &[usize]) -> Result<(), WeightsError> {
         for &expert_id in expert_ids {
             self.record(layer, expert_id)?;
@@ -83,7 +74,6 @@ impl ExpertFrequencyTracker {
         Ok(())
     }
 
-    /// Returns the per-expert activation counts for `layer`.
     pub fn counts(&self, layer: usize) -> Result<&[u64], WeightsError> {
         self.counts
             .get(layer)
@@ -96,7 +86,6 @@ impl ExpertFrequencyTracker {
             })
     }
 
-    /// Returns total recorded activations for `layer`.
     pub fn total_activations(&self, layer: usize) -> Result<u64, WeightsError> {
         Ok(self
             .counts(layer)?
@@ -104,7 +93,6 @@ impl ExpertFrequencyTracker {
             .fold(0u64, |acc, &c| acc.saturating_add(c)))
     }
 
-    /// Computes a hot-first `ExpertPermutation` placing the `top_k` hottest experts at `0..top_k`.
     pub fn compute_permutation(
         &self,
         layer: usize,
@@ -114,7 +102,6 @@ impl ExpertFrequencyTracker {
         ExpertPermutation::from_frequencies(layer_counts, top_k)
     }
 
-    /// Resets all activation counters across all layers to zero.
     pub fn reset(&mut self) {
         for layer_counts in &mut self.counts {
             layer_counts.fill(0);
@@ -122,7 +109,6 @@ impl ExpertFrequencyTracker {
     }
 }
 
-/// Bijective permutation mapping logical router expert IDs to hot-first physical slots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpertPermutation {
     pub logical_to_physical: Vec<usize>,
@@ -131,9 +117,6 @@ pub struct ExpertPermutation {
 }
 
 impl ExpertPermutation {
-    /// Computes the optimal hot-first permutation from activation `counts`, placing the `top_k`
-    /// hottest experts contiguously at physical indices `0..top_k` (descending count, ascending
-    /// logical ID on ties).
     pub fn from_frequencies(counts: &[u64], top_k: usize) -> Result<Self, WeightsError> {
         if counts.is_empty() {
             return Err(WeightsError::InvalidExpertLayout(
@@ -156,7 +139,6 @@ impl ExpertPermutation {
         })
     }
 
-    /// Returns an identity permutation of size `num_experts`.
     pub fn identity(num_experts: usize) -> Result<Self, WeightsError> {
         if num_experts == 0 {
             return Err(WeightsError::InvalidExpertLayout(
@@ -179,7 +161,6 @@ impl ExpertPermutation {
         self.hot_count
     }
 
-    /// O(1) lookup from logical expert ID to physical slot index.
     pub fn physical_index(&self, logical_expert: usize) -> Result<usize, WeightsError> {
         self.logical_to_physical
             .get(logical_expert)
@@ -192,7 +173,6 @@ impl ExpertPermutation {
             })
     }
 
-    /// O(1) lookup from physical slot index to original logical expert ID.
     pub fn logical_index(&self, physical_slot: usize) -> Result<usize, WeightsError> {
         self.physical_to_logical
             .get(physical_slot)
@@ -205,20 +185,17 @@ impl ExpertPermutation {
             })
     }
 
-    /// Returns `true` if `logical_expert` resides in the contiguous hot prefix `0..hot_count`.
     pub fn is_hot(&self, logical_expert: usize) -> bool {
         self.logical_to_physical
             .get(logical_expert)
             .is_some_and(|&phys| phys < self.hot_count)
     }
 
-    /// Returns the logical expert IDs occupying the contiguous hot prefix `0..hot_count`.
     pub fn hot_logical_experts(&self) -> &[usize] {
         &self.physical_to_logical[..self.hot_count]
     }
 }
 
-/// Physically reordered NVFP4 MoE expert bank backed by a contiguous 2 MiB huge-page buffer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReorderedNvfp4Experts {
     packed_weights: AlignedHugeBuffer,
@@ -252,7 +229,6 @@ impl ReorderedNvfp4Experts {
         self.scales_per_expert
     }
 
-    /// Contiguous byte span of the `0..hot_count` hot expert prefix inside `packed_buffer()`.
     pub fn hot_prefix_packed_bytes(&self) -> usize {
         self.permutation.hot_count * self.packed_bytes_per_expert
     }
@@ -299,7 +275,6 @@ impl ReorderedNvfp4Experts {
             })
     }
 
-    /// Reconstructs the `Nvfp4Tensor` stored at physical slot `physical_idx`.
     pub fn physical_expert(&self, physical_idx: usize) -> Result<Nvfp4Tensor, WeightsError> {
         let packed = self.physical_packed_slice(physical_idx)?.to_vec();
         let scales = self.physical_scales_slice(physical_idx)?.to_vec();
@@ -313,20 +288,16 @@ impl ReorderedNvfp4Experts {
         )
     }
 
-    /// Looks up logical expert `logical_idx` via `logical_to_physical` and returns its `Nvfp4Tensor`.
     pub fn logical_expert(&self, logical_idx: usize) -> Result<Nvfp4Tensor, WeightsError> {
         let physical_idx = self.permutation.physical_index(logical_idx)?;
         self.physical_expert(physical_idx)
     }
 
-    /// Dequantizes logical expert `logical_idx` through `logical_to_physical` into `f32`.
     pub fn dequantize_logical_f32(&self, logical_idx: usize) -> Result<Vec<f32>, WeightsError> {
         Ok(self.logical_expert(logical_idx)?.unpack_f32())
     }
 }
 
-/// Physically repacks NVFP4 expert weight tensors into hot-first order according to `perm`,
-/// placing the contiguous packed payload inside a 2 MiB-aligned `AlignedHugeBuffer`.
 pub fn reorder_nvfp4_experts(
     experts: &[Nvfp4Tensor],
     perm: &ExpertPermutation,
@@ -458,7 +429,6 @@ mod tests {
         let e0 = Nvfp4Tensor::pack_f32(&[0.5; 16], 1, 16).unwrap();
         let e1 = Nvfp4Tensor::pack_f32(&[-0.5; 16], 1, 16).unwrap();
 
-        // Mismatched physical_to_logical length (would previously panic on slice copy)
         let bad_len_perm = ExpertPermutation {
             logical_to_physical: vec![0, 1],
             physical_to_logical: vec![0, 1, 0],
@@ -466,7 +436,6 @@ mod tests {
         };
         assert!(reorder_nvfp4_experts(&[e0.clone(), e1.clone()], &bad_len_perm).is_err());
 
-        // Duplicate logical index (non-bijective)
         let dup_perm = ExpertPermutation {
             logical_to_physical: vec![0, 0],
             physical_to_logical: vec![0, 0],

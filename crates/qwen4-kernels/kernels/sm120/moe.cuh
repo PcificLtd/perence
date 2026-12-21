@@ -1,13 +1,5 @@
-// MoE router, expert grouping/tiling, shared expert projections, routed gate_up/down/reduce, and TMA W4A4 MoE kernels.
 #pragma once
 
-// Direct zero-grouping FP16-activation NVFP4 MoE gate+up+SwiGLU for B = 1..=4:
-//   - Eliminates `f32_to_bf16_vec`, `moe_group_experts`, and all BF16->F32->FP16 inner conversions!
-//   - Reads pre-converted `X_fp16 [B, 2048]` directly into packed `__half2` registers and shares
-//     across gate + up with 1-instruction `decode_fp4x2_to_h2_sm120` + `__hfma2`.
-//   - Writes BF16 `mid_out_bf [B, 8, 512]` so SwiGLU > 65504 spikes never overflow FP16!
-//   - Zero SMEM, zero __syncthreads(), automatic 96 MiB L2 expert reuse across tokens!
-// Grid: (128, 8, B), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120(
     const uint8_t* __restrict__ gate_u8,
     const uint8_t* __restrict__ gate_sc,
@@ -19,9 +11,9 @@ extern "C" __global__ __launch_bounds__(128, 8) void moe_nvfp4_gate_up_swiglu_fp
     const __half* __restrict__ X_fp16,
     __nv_bfloat16* __restrict__ mid_out_bf
 ) {
-    const int slot = blockIdx.y; // 0..7
-    const int tok = blockIdx.z;  // 0..B-1
-    const int warp_id = threadIdx.x >> 5; // 0..3
+    const int slot = blockIdx.y;
+    const int tok = blockIdx.z;
+    const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp_id;
     if (row >= 512) return;
@@ -121,12 +113,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void moe_nvfp4_gate_up_swiglu_fp
     pdl_launch_dependents();
 }
 
-// 4 rows/block (4 warps = 128 threads/block) -> 512 * B blocks (3+ full waves on 170 SMs)!
-// Supports batched B = 1..=4 via `tok = blockIdx.y` (100% backwards-compatible at grid.y == 1).
-// Zero atomics, zero moe_group_experts, zero moe_init_shared_out, zero LUT SMEM bank conflicts,
-// direct register BF16x2 decode (immune to SwiGLU > 65504 spikes!), streaming loads, fuses
-// sigmoid(shared_gate[tok]) * shared_out[tok, row] directly.
-// Grid: (512, B, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_down_reduce_b1_sm120(
     const uint8_t* __restrict__ down_u8,
     const uint8_t* __restrict__ down_sc,
@@ -138,7 +124,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_down_reduce_b1_sm
     const float* __restrict__ shared_gate,
     float* __restrict__ out
 ) {
-    const int tok = blockIdx.y; // 0..B-1
+    const int tok = blockIdx.y;
     topk_ids += (size_t)tok * 8;
     topk_weights += (size_t)tok * 8;
     mid_in_bf += (size_t)tok * 4096;
@@ -164,10 +150,10 @@ extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_down_reduce_b1_sm
     }
     __syncthreads();
 
-    const int warp_id = threadIdx.x >> 5; // 0..3
+    const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int half = lane >> 4;           // 0 or 1
-    const int hlane = lane & 15;          // 0..15 (16 * 32 = 512 K)
+    const int half = lane >> 4;
+    const int hlane = lane & 15;
     const int row = blockIdx.x * 4 + warp_id;
     if (row >= 2048) return;
 
@@ -181,9 +167,9 @@ extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_down_reduce_b1_sm
 
         const size_t row_off_u8 = ((size_t)e * 2048 + row) * 256;
         const size_t row_off_sc = ((size_t)e * 2048 + row) * 32;
-        const uint4 raw = ld_cs_u4(reinterpret_cast<const uint4*>(down_u8 + row_off_u8) + hlane);
+        const uint4 raw = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + row_off_u8) + hlane);
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&raw);
-        const float2 sc = fp8x2_to_f2(ld_cs_u16_sm120(reinterpret_cast<const uint16_t*>(down_sc + row_off_sc) + hlane));
+        const float2 sc = fp8x2_to_f2(__ldg(reinterpret_cast<const uint16_t*>(down_sc + row_off_sc) + hlane));
 
         const __nv_bfloat16* mh = mid_in_bf + (size_t)slot * 512 + (hlane << 5);
         float v;
@@ -230,36 +216,30 @@ extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_down_reduce_b1_sm
     pdl_launch_dependents();
 }
 
-// V9: Single-W-read fused MoE router_gate (BF16 [256, K]) + SMEM-staged shared expert gate/up/SwiGLU
-// (NVFP4 [N_sh, K]) across B = 1..=8 tokens in ONE launch:
-//   - Supports BOTH balanced V9 grid `(128 + (N_sh + 3) / 4, 1, 1)` [= `(256, 1, 1)` for N_sh=512:
-//     2 router rows/block + 4 shared rows/block (2 warps/row)] AND legacy `(256 + (N_sh + 7) / 8, 1, 1)`!
-//   - Uses Blackwell PTX 8.7+ `ld_cs_u4_sm120` (`L1::no_allocate.L2::evict_first.L2::256B`).
-// Grid: (128 + (N_sh + 3) / 4, 1, 1) or (256 + (N_sh + 7) / 8, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 3) void fused_router_and_shared_gate_up_v7_sm120(
-    const __nv_bfloat16* __restrict__ W_router_bf16, // [256, K] bf16
-    const uint8_t* __restrict__ W_sh_gate_u8,        // [N_sh, K/2] packed NVFP4
-    const uint8_t* __restrict__ W_sh_gate_sc,        // [N_sh, K/16] FP8 E4M3 scales
+    const __nv_bfloat16* __restrict__ W_router_bf16,
+    const uint8_t* __restrict__ W_sh_gate_u8,
+    const uint8_t* __restrict__ W_sh_gate_sc,
     float sh_gate_ts,
-    const uint8_t* __restrict__ W_sh_up_u8,          // [N_sh, K/2] packed NVFP4
-    const uint8_t* __restrict__ W_sh_up_sc,          // [N_sh, K/16] FP8 E4M3 scales
+    const uint8_t* __restrict__ W_sh_up_u8,
+    const uint8_t* __restrict__ W_sh_up_sc,
     float sh_up_ts,
-    const float* __restrict__ x_f32,                 // [B, K] f32
-    const __half* __restrict__ x_fp16,               // [B, K] f16
-    float* __restrict__ router_logits,               // [B, 256] f32
-    float* __restrict__ sh_mid,                      // [B, N_sh] f32
+    const float* __restrict__ x_f32,
+    const __half* __restrict__ x_fp16,
+    float* __restrict__ router_logits,
+    float* __restrict__ sh_mid,
     int N_sh,
     int K,
     int B
 ) {
     if (B <= 0) return;
 
-    const int tid = threadIdx.x;  // 0..255
-    const int warp_id = tid >> 5; // 0..7
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
 
-    __shared__ __align__(16) uint4 s_x[8][256]; // 32 KiB XOR-swizzled FP16 activations for Partition B
-    __shared__ float s_red[8][8];               // 256 B (also used as s_gsum[warp_id][bi] in Partition B!)
+    __shared__ __align__(16) uint4 s_x[8][256];
+    __shared__ float s_red[8][8];
 
     pdl_wait_primary();
 
@@ -268,10 +248,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void fused_router_and_shared_gat
 
     if (static_cast<int>(blockIdx.x) < router_blocks) {
         if (v9_balanced) {
-            // 2 router rows/block: warps 0..3 -> row0, warps 4..7 -> row1 (128 threads/row).
-            const int half_b = warp_id >> 2;      // 0..1
-            const int sub_warp = warp_id & 3;     // 0..3
-            const int sub_tid = tid & 127;        // 0..127
+            const int half_b = warp_id >> 2;
+            const int sub_warp = warp_id & 3;
+            const int sub_tid = tid & 127;
             const int row = static_cast<int>(blockIdx.x) * 2 + half_b;
             const uint4* w_row = reinterpret_cast<const uint4*>(W_router_bf16 + (size_t)row * K);
             const int k_vec = K >> 3;
@@ -381,7 +360,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void fused_router_and_shared_gat
         }
     } else {
         const int sub = static_cast<int>(blockIdx.x) - router_blocks;
-        // Balanced V9 mode: 4 shared rows/block (2 warps/row splitting K); legacy: 8 rows/block (1 warp/row).
         const int row = v9_balanced ? (sub * 4 + (warp_id >> 1)) : (sub * 8 + warp_id);
         const int k_start_lane = v9_balanced ? (((warp_id & 1) << 5) + lane) : lane;
         const int k_stride = v9_balanced ? 64 : 32;
@@ -396,7 +374,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void fused_router_and_shared_gat
             const int tile = min(8, B - b0);
             float acc[8];
 
-            // Pass A: Gate weights (all 8 warps share SMEM-staged `s_x` across both Gate & Up!).
             #pragma unroll
             for (int bi = 0; bi < 8; ++bi) acc[bi] = 0.0f;
 
@@ -470,7 +447,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void fused_router_and_shared_gat
                         if (lane == 0) s_red[warp_id][bi] = gs;
                     }
 
-                    // Pass B: Up weights reusing the exact same SMEM `s_x` (zero extra global X reads!).
                     #pragma unroll
                     for (int bi = 0; bi < 8; ++bi) acc[bi] = 0.0f;
                     for (int c = k_start_lane; c < tile_vec; c += k_stride) {
@@ -536,7 +512,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void fused_router_and_shared_gat
                     }
                 }
                 if (v9_balanced) {
-                    // Combine 2 warps per row for both Gate (in s_red) and Up (into s_x[0] scratch after __syncthreads).
                     __shared__ float s_up[8][8];
                     if (row < N_sh) {
                         for (int bi = 0; bi < tile; ++bi) {
@@ -704,36 +679,28 @@ extern "C" __global__ __launch_bounds__(256, 3) void fused_router_and_shared_gat
     pdl_launch_dependents();
 }
 
-// V9: Single-W-read fused Top-8 router + packed __hfma2 shared expert down_proj * sigmoid(gate)
-// across B = 1..=8 with dynamic 170-SM-friendly grid support (`Grid = (B + 170, 1, 1)`,
-// `(B + 256, 1, 1)`, or legacy `(B + 128, 1, 1)`!):
-//   - Blocks [0..B): parallel warp+block Top-8 router for token `blockIdx.x`
-//   - Blocks [B..gridDim.x): stage dynamically scaled FP16 `s_mid_u4[8][64]` (8 KiB SMEM, 0 bank
-//     conflicts via XOR swizzle, 100% immune to >65504 SwiGLU spikes!), 1 warp = 1 output row,
-//     packed `__hmul2`/`__hfma2` (2x throughput!) with hoisted `decode_fp4x2_to_h2_sm120`, 0 spills!
-// Grid: (B + 170, 1, 1) or (B + 256, 1, 1) or (B + 128, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void fused_top8_and_shared_down_v7_sm120(
-    const float* __restrict__ router_logits,  // [B, 256] f32
-    int32_t* __restrict__ topk_ids,           // [B, 8] i32
-    float* __restrict__ topk_weights,         // [B, 8] f32
-    const uint8_t* __restrict__ down_u8,      // [2048, 256] packed NVFP4
-    const uint8_t* __restrict__ down_sc,      // [2048, 32] FP8 E4M3 scales
+    const float* __restrict__ router_logits,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ down_u8,
+    const uint8_t* __restrict__ down_sc,
     float down_ts,
-    const __nv_bfloat16* __restrict__ gate_w, // [2048] bf16
-    const float* __restrict__ x_in,           // [B, 2048] f32
-    const float* __restrict__ sh_mid,         // [B, 512] f32
-    float* __restrict__ shared_out,           // [B, 2048] f32
+    const __nv_bfloat16* __restrict__ gate_w,
+    const float* __restrict__ x_in,
+    const float* __restrict__ sh_mid,
+    float* __restrict__ shared_out,
     int B
 ) {
     if (B <= 0) return;
     const int down_blocks = static_cast<int>(gridDim.x) - B;
     if (down_blocks <= 0) return;
 
-    const int tid = threadIdx.x;  // 0..255
-    const int warp_id = tid >> 5; // 0..7
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
 
-    __shared__ __align__(16) uint4 s_mid_u4[8][64]; // 8 KiB XOR-swizzled FP16 (512 halves/tok)
+    __shared__ __align__(16) uint4 s_mid_u4[8][64];
     __shared__ float s_red[8][8];
     __shared__ float s_mmax[8][8];
     __shared__ float s_max;
@@ -841,7 +808,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_top8_and_shared_down_
         const int sw0 = (u0 & ~7) | ((u0 & 7) ^ ((u0 >> 3) & 1));
         const int sw1 = (u1 & ~7) | ((u1 & 7) ^ ((u1 >> 3) & 1));
 
-        // Read gate_w[2048] ONCE across all B tokens!
         const uint4 raw_g = reinterpret_cast<const uint4*>(gate_w)[tid];
         const __nv_bfloat162* bf2 = reinterpret_cast<const __nv_bfloat162*>(&raw_g);
         const float2 gw0 = __bfloat1622float2(bf2[0]);
@@ -883,7 +849,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_top8_and_shared_down_
             }
             __syncthreads();
 
-            // Stage overflow-safe FP16 sh_mid into 0-bank-conflict XOR-swizzled s_mid_u4[8][64].
             if (tid < 64) {
                 const int sw_t = (tid & ~7) | ((tid & 7) ^ ((tid >> 3) & 1));
                 for (int bi = 0; bi < tile; ++bi) {
@@ -903,7 +868,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_top8_and_shared_down_
             }
             __syncthreads();
 
-            // 1 warp = 1 output row (32 lanes x 16 weights = 512), packed __hmul2/__hfma2!
             for (int row = sub * 8 + warp_id; row < 2048; row += row_stride) {
                 const uint4 raw_pair = ld_cs_u4_sm120(
                     reinterpret_cast<const uint4*>(down_u8 + (size_t)row * 256) + (lane >> 1)
@@ -920,7 +884,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_top8_and_shared_down_
                 const float2 sc2 = fp8x2_to_f2(sc_pair);
                 const float sc_d = ((lane & 1) == 0) ? sc2.x : sc2.y;
 
-                // Hoist Blackwell hardware FP4->FP16x2 decode OUTSIDE `for (int bi = 0; bi < tile; ++bi)`.
                 const __half2 w0 = decode_fp4x2_to_h2_sm120(bytes[0]);
                 const __half2 w1 = decode_fp4x2_to_h2_sm120(bytes[1]);
                 const __half2 w2 = decode_fp4x2_to_h2_sm120(bytes[2]);
@@ -958,14 +921,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_top8_and_shared_down_
     pdl_launch_dependents();
 }
 
-// V12-A: 4 KiB SMEM-staged L2-normal direct NVFP4 MoE gate+up+SwiGLU for B = 1..=8:
-//   - Stages `X_fp16[tok]` (2048 FP16) in ONLY 4 KiB swizzled SMEM `uint4 s_x[256]` (8 blocks/SM!)
-//     so all 4 warps share ONE coalesced activation load instead of 4 redundant global reads!
-//   - Loads weights via `ld_l2_normal_u8_v8_sm120` (32B aligned) / `ld_l2_normal_u4_sm120`
-//     (`L1::no_allocate.L2::evict_normal.L2::256B`) so duplicate intra-layer experts stay resident
-//     across sibling tokens inside the 36 MiB non-pinned L2 partition while pinned SSM stays safe!
-//   - Seamlessly supports BOTH Grid `(128, 8, B)` AND Grid `(128, B * 8, 1)` for B = 1..=8!
-// Grid: (128, 8, B) or (128, B * 8, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120(
     const uint8_t* __restrict__ gate_u8,
     const uint8_t* __restrict__ gate_sc,
@@ -978,12 +933,12 @@ extern "C" __global__ __launch_bounds__(128, 8) void moe_nvfp4_gate_up_swiglu_fp
     __nv_bfloat16* __restrict__ mid_out_bf
 ) {
     if (blockIdx.x * 4 >= 512) return;
-    __shared__ __align__(16) uint4 s_x[256]; // ONLY 4 KiB SMEM -> keeps 8 blocks/SM!
+    __shared__ __align__(16) uint4 s_x[256];
 
     const int slot = blockIdx.y & 7;
     const int tok = (gridDim.z > 1) ? blockIdx.z : (blockIdx.y >> 3);
     const int tid = threadIdx.x;
-    const int warp_id = tid >> 5; // 0..3
+    const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int row = blockIdx.x * 4 + warp_id;
 
@@ -992,11 +947,8 @@ extern "C" __global__ __launch_bounds__(128, 8) void moe_nvfp4_gate_up_swiglu_fp
     mid_out_bf += (size_t)tok * 4096;
 
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
 
-    // All 128 threads cooperatively stage 2048 FP16 activations into bank-conflict-free swizzled SMEM.
     {
         const uint4* x_u4 = reinterpret_cast<const uint4*>(X_fp16);
         const int u0 = tid;
@@ -1022,10 +974,10 @@ extern "C" __global__ __launch_bounds__(128, 8) void moe_nvfp4_gate_up_swiglu_fp
             ((reinterpret_cast<uintptr_t>(gate_u8) & 31u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(up_u8) & 31u) == 0u);
         if (aligned_32) {
-            const uint4x2_sm120 gr2 = ld_cs_u8_v8_sm120(g_ptr + (lane << 1));
-            const uint4x2_sm120 ur2 = ld_cs_u8_v8_sm120(u_ptr + (lane << 1));
-            const uint32_t gs32 = ld_cs_u32_sm120(reinterpret_cast<const uint32_t*>(gs_ptr) + lane);
-            const uint32_t us32 = ld_cs_u32_sm120(reinterpret_cast<const uint32_t*>(us_ptr) + lane);
+            const uint4x2_sm120 gr2 = ld_l2_normal_u8_v8_sm120(g_ptr + (lane << 1));
+            const uint4x2_sm120 ur2 = ld_l2_normal_u8_v8_sm120(u_ptr + (lane << 1));
+            const uint32_t gs32 = ld_l2_normal_u32_sm120(reinterpret_cast<const uint32_t*>(gs_ptr) + lane);
+            const uint32_t us32 = ld_l2_normal_u32_sm120(reinterpret_cast<const uint32_t*>(us_ptr) + lane);
             const uint16_t gs_pair[2] = {
                 static_cast<uint16_t>(gs32 & 0xFFFFu),
                 static_cast<uint16_t>(gs32 >> 16),
@@ -1178,14 +1130,12 @@ extern "C" __global__ __launch_bounds__(128, 8) void moe_nvfp4_gate_up_swiglu_fp
     };
 }
 
-// V8-P3: PDL-enabled parallel warp-scan MoE expert grouping (never drains the 170-SM pipeline!).
-// Grid: (1, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void moe_group_experts_sm120(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ expert_counts,
     int32_t* __restrict__ expert_offsets,
     int32_t* __restrict__ sorted_tok_slot,
-    int32_t* __restrict__ active_experts, // [256] active expert IDs, [256] = num_active
+    int32_t* __restrict__ active_experts,
     int B
 ) {
     __shared__ int32_t s_cnt[256];
@@ -1193,9 +1143,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_group_experts_sm120(
     __shared__ int32_t s_w_off[8];
     __shared__ int32_t s_w_act[8];
 
-    const int tid = threadIdx.x;  // 0..255
-    const int warp_id = tid >> 5; // 0..7
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int total = B * 8;
 
     pdl_wait_primary();
@@ -1208,7 +1158,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_group_experts_sm120(
     }
     __syncthreads();
 
-    // Parallel 8-warp Hillis-Steele inclusive scan for expert offsets & active expert compaction.
     const int32_t c = s_cnt[tid];
     const int32_t is_act = (c > 0) ? 1 : 0;
     int32_t off_in = c;
@@ -1273,23 +1222,18 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_group_experts_sm120(
     pdl_launch_dependents();
 }
 
-// V13-4a: Deterministic single-block expert-map builder for B = 1..=16 (CUDA-graph safe, ~1.5 us).
-//   Input `[B, 8]` router ids -> unique experts (ascending), prefix offsets, and the flat
-//   `tok * 8 + slot` entries of every expert (ascending), all padded to fixed 128/129 sizes.
-//   Pure rank arithmetic over 128 SMEM ids: ZERO atomics, identical output on every run.
-// Grid: (1, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 1) void moe_build_expert_groups_v13_sm120(
-    const int32_t* __restrict__ topk_ids,      // [B, 8]
-    int32_t* __restrict__ num_active_out,      // [1]
-    int32_t* __restrict__ active_experts,      // [128] (-1 padded)
-    int32_t* __restrict__ group_offsets,       // [129] (total padded)
-    int32_t* __restrict__ group_entries,       // [128] (-1 padded)
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ num_active_out,
+    int32_t* __restrict__ active_experts,
+    int32_t* __restrict__ group_offsets,
+    int32_t* __restrict__ group_entries,
     int B
 ) {
     __shared__ int32_t s_ids[128];
     __shared__ int32_t s_first[128];
 
-    const int i = threadIdx.x; // 0..127
+    const int i = threadIdx.x;
     const int total = (B > 0 && B <= 16) ? B * 8 : 0;
 
     pdl_wait_primary();
@@ -1334,15 +1278,11 @@ extern "C" __global__ __launch_bounds__(128, 1) void moe_build_expert_groups_v13
     pdl_launch_dependents();
 }
 
-// V13-6b: `moe_router_top8_256_fast` + optional per-layer expert histogram. When `hist_layer` is
-// non-null, lanes 0..7 add 1 to `hist_layer[expert]` for every selected expert with a
-// fire-and-forget `red.global.add.u32` (no return value, no stall on the router critical path).
-// Grid: (B, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void moe_router_top8_256_fast_hist_v13_sm120(
     const float* __restrict__ logits,
     int32_t* __restrict__ top_idx,
     float* __restrict__ top_weights,
-    uint32_t* __restrict__ hist_layer, // [256] (nullable)
+    uint32_t* __restrict__ hist_layer,
     int B
 ) {
     const int b = blockIdx.x;
@@ -1361,14 +1301,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_router_top8_256_fast_hi
     pdl_wait_primary();
 
     const float v = logits[(size_t)b * 256 + e];
-    // V13: early PDL trigger: the only global read is done; dependents only prefetch their own
-    // weights before their own pdl_wait_primary().
     pdl_launch_dependents();
     const float wmax = warp_reduce_max_sm120(v);
     if (lane == 0) s_red[warp_id] = wmax;
     __syncthreads();
 
-    // Every warp computes exact block max from 8 SMEM floats (saves 1 __syncthreads()!).
     float bmax = s_red[0];
     #pragma unroll
     for (int w = 1; w < 8; ++w) bmax = fmaxf(bmax, s_red[w]);
@@ -1383,8 +1320,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_router_top8_256_fast_hi
     for (int w = 1; w < 8; ++w) bsum += s_red[w];
     float prob = p * (1.0f / fmaxf(bsum, 1e-12f));
 
-    // Wave 4.8B: 2-stage warp-local top-8 -> 64 candidates -> warp-0 global top-8
-    // (3 __syncthreads() total instead of 20!).
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float bv = prob;
@@ -1445,13 +1380,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_router_top8_256_fast_hi
     }
 }
 
-// 1.3: Deterministic fixed-order 8-slot + shared-expert reducer (ZERO atomicAdd, bit-exact!).
-// Grid: (32, B, 1), Block: (64, 1, 1). Static SMEM: 0 B.
 extern "C" __global__ __launch_bounds__(64, 8) void moe_reduce_8slots_shared_sm120(
-    const __nv_bfloat16* __restrict__ slot_out_bf, // [B, 8, 2048] bf16
-    const float* __restrict__ shared_out,          // [B, 2048] f32 (nullable)
-    const float* __restrict__ shared_gate,         // [B] f32 (nullable)
-    float* __restrict__ out,                       // [B, 2048] f32
+    const __nv_bfloat16* __restrict__ slot_out_bf,
+    const float* __restrict__ shared_out,
+    const float* __restrict__ shared_gate,
+    float* __restrict__ out,
     int B
 ) {
     v9p_pdl_wait_primary();
@@ -1474,28 +1407,20 @@ extern "C" __global__ __launch_bounds__(64, 8) void moe_reduce_8slots_shared_sm1
     v9p_pdl_launch_dependents();
 }
 
-// V14.1-2: `moe_nvfp4_down_shared_reduce_v14_sm120` with the shared-expert gate GEMV folded in
-// (removes the separate 40-launch/token `shared_gate_w` GEMV). The pre-sigmoid gate is
-// dot(shared_gate_w[0..2048], x_in[tok]): thread tid owns elements 8 tid .. 8 tid + 7 (one uint4
-// of BF16 gate weights loaded before pdl_wait_primary(), two float4 of x_in after it), each warp
-// reduces with warp_reduce_sum into s_gate_red, and the 8 warp sums are added in order by the
-// output threads after the existing barriers. A null shared_gate_w or x_in means gate 1.
-// Routed and shared down paths are unchanged from the V14 kernel.
-// Grid: (256, B, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_shared_gated_reduce_v14_sm120(
-    const uint8_t* __restrict__ down_u8,         // [E, 2048, 256] packed NVFP4
-    const uint8_t* __restrict__ down_sc,         // [E, 2048, 32] FP8 E4M3 scales
-    const float* __restrict__ down_ts,           // [E]
-    const int32_t* __restrict__ topk_ids,        // [B, 8]
-    const float* __restrict__ topk_weights,      // [B, 8]
-    const __nv_bfloat16* __restrict__ mid_in_bf, // [B, 8, 512] bf16
-    const uint8_t* __restrict__ shared_down_u8,  // [2048, 256] packed NVFP4
-    const uint8_t* __restrict__ shared_down_sc,  // [2048, 32] FP8 E4M3 scales
+    const uint8_t* __restrict__ down_u8,
+    const uint8_t* __restrict__ down_sc,
+    const float* __restrict__ down_ts,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ mid_in_bf,
+    const uint8_t* __restrict__ shared_down_u8,
+    const uint8_t* __restrict__ shared_down_sc,
     float shared_down_ts,
-    const float* __restrict__ shared_mid,        // [B, 512] f32
-    const __nv_bfloat16* __restrict__ shared_gate_w, // [2048] bf16 (nullable -> gate = 1.0f)
-    const float* __restrict__ x_in,              // [B, 2048] f32 (used when shared_gate_w != nullptr)
-    float* __restrict__ out                      // [B, 2048] f32
+    const float* __restrict__ shared_mid,
+    const __nv_bfloat16* __restrict__ shared_gate_w,
+    const float* __restrict__ x_in,
+    float* __restrict__ out
 ) {
     const int tok = blockIdx.y;
     topk_ids += (size_t)tok * 8;
@@ -1507,8 +1432,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_shared_gated
     __shared__ __nv_bfloat162 s_fp4_bf16_lut[256];
     __shared__ __align__(16) uint4 s_mid[512];
     __shared__ __align__(16) float s_sh_mid[512];
-    __shared__ float s_part[8][8]; // [slot][row in block]
-    __shared__ float s_sh[8];      // shared-expert dot per row in block
+    __shared__ float s_part[8][8];
+    __shared__ float s_sh[8];
     __shared__ float s_gate_red[8];
 
     const int tid = threadIdx.x;
@@ -1521,7 +1446,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_shared_gated
 
     s_fp4_bf16_lut[tid] = decode_fp4x2_to_bf16x2_sm120(static_cast<uint8_t>(tid));
 
-    // Shared-expert weights (constant): warps 0..3 own rows row0 + 2 * slot + hw.
     const bool sh_warp = slot < 4;
     const int sh_row = row0 + ((slot & 3) << 1) + hw;
     uint4 sh_w = make_uint4(0u, 0u, 0u, 0u);
@@ -1530,7 +1454,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_shared_gated
         sh_w = ld_l2_normal_u4_sm120(reinterpret_cast<const uint4*>(shared_down_u8 + (size_t)sh_row * 256) + hl);
         sh_c = ld_l2_normal_u16_sm120(reinterpret_cast<const uint16_t*>(shared_down_sc + (size_t)sh_row * 32) + hl);
     }
-    // Shared gate weights (constant): 8 BF16 per thread.
     uint4 gw = make_uint4(0u, 0u, 0u, 0u);
     if (has_gate) {
         gw = ld_l2_normal_u4_sm120(reinterpret_cast<const uint4*>(shared_gate_w) + tid);
@@ -1631,7 +1554,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_shared_gated
     }
 
     if (sh_warp) {
-        // F32 shared-expert dot: lane hl owns groups 2hl (bytes 0..7) and 2hl + 1 (bytes 8..15).
         const uint8_t* by = reinterpret_cast<const uint8_t*>(&sh_w);
         const float* m = s_sh_mid + (hl << 5);
         float d0 = 0.0f;
@@ -1674,14 +1596,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_shared_gated
     }
 }
 
-// 4. Deterministic fixed-order 8-slot reducer over BF16 slots (FP32 sum) + gated shared expert:
-//    out[b, col] = fma(sigmoid(shared_gate[b]) (or 1 when null), shared_out[b, col], sum_slot slot).
-// Grid: (8, B, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void moe_reduce_8slots_shared_bf16_v16_sm120(
-    const __nv_bfloat16* __restrict__ slot_out_bf, // [B, 8, 2048]
-    const float* __restrict__ shared_out,          // [B, 2048]
-    const float* __restrict__ shared_gate,         // [B] (nullable)
-    float* __restrict__ out,                       // [B, 2048]
+    const __nv_bfloat16* __restrict__ slot_out_bf,
+    const float* __restrict__ shared_out,
+    const float* __restrict__ shared_gate,
+    float* __restrict__ out,
     int B
 ) {
     const int col = blockIdx.x * 256 + threadIdx.x;
@@ -1701,28 +1620,20 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_reduce_8slots_shared_bf
     pdl_launch_dependents();
 }
 
-// 3. Router [256, K] BF16 + shared expert gate / up [N_sh, K] NVFP4 + shared scalar gate:
-//   - Blocks [0, 16): 16 router rows on `m16n8k16 .bf16`; lane t loads W[row][64c + 16t .. +16)
-//     (two 16-byte loads per row), MMA j uses k 16t + 4j .. +3 against hi / lo BF16 halves of x_f32.
-//     Block 0 also folds sh_gate_scalar[b] = sigmoid(sh_gate_w . x_f32[b]) so total grid = 48 CTAs
-//     (1.00 exact wave on 48-SM GB10 instead of 49 CTAs spilling 1 lone CTA onto wave 2).
-//   - Blocks [16, 16 + N_sh / 16): 16 shared rows of gate and up through the NVFP4 helper on x_fp16,
-//     sh_mid = silu(g * sh_gate_ts) * (u * sh_up_ts).
-// Grid: (16 + (N_sh + 15) / 16, 1, 1), Block: (128, 1, 1). N_sh % 16 == 0, K % 64 == 0.
 extern "C" __global__ __launch_bounds__(128, 4) void fused_router_and_shared_gate_up_tc_b8_v18_sm120(
-    const __nv_bfloat16* __restrict__ W_router_bf16, // [256, K] bf16
-    const uint8_t* __restrict__ W_sh_gate_u8,        // [N_sh, K/2] packed NVFP4
-    const uint8_t* __restrict__ W_sh_gate_sc,        // [N_sh, K/16] FP8 E4M3
+    const __nv_bfloat16* __restrict__ W_router_bf16,
+    const uint8_t* __restrict__ W_sh_gate_u8,
+    const uint8_t* __restrict__ W_sh_gate_sc,
     float sh_gate_ts,
-    const uint8_t* __restrict__ W_sh_up_u8,          // [N_sh, K/2] packed NVFP4
-    const uint8_t* __restrict__ W_sh_up_sc,          // [N_sh, K/16] FP8 E4M3
+    const uint8_t* __restrict__ W_sh_up_u8,
+    const uint8_t* __restrict__ W_sh_up_sc,
     float sh_up_ts,
-    const __nv_bfloat16* __restrict__ sh_gate_w,     // [K] bf16
-    const float* __restrict__ x_f32,                 // [B, K] f32
-    const __half* __restrict__ x_fp16,               // [B, K] f16
-    float* __restrict__ router_logits,               // [B, 256] f32
-    float* __restrict__ sh_mid,                      // [B, N_sh] f32
-    float* __restrict__ sh_gate_scalar,              // [B] f32
+    const __nv_bfloat16* __restrict__ sh_gate_w,
+    const float* __restrict__ x_f32,
+    const __half* __restrict__ x_fp16,
+    float* __restrict__ router_logits,
+    float* __restrict__ sh_mid,
+    float* __restrict__ sh_gate_scalar,
     int N_sh,
     int K,
     int B
@@ -1736,8 +1647,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_router_and_shared_gat
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    // GB10 hardware proof: 49 CTAs at LB(128,4) = 49/192 slots (already 1.00 wave on 48 SMs),
-    // so running shared-gate in parallel on CTA 48 (12.1 us) beats serializing on CTA 0 (14.6 us).
     if (blk == 16 + sh_blocks) {
         __shared__ float s_g[8][4];
         pdl_wait_primary();
@@ -1838,29 +1747,22 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_router_and_shared_gat
     tc_tile_store_f32_v17_sm120(s_red[0], acc, router_logits, 1.0f, 256, B, row_base, tid);
 }
 
-// 1. fused_top8_groups_and_shared_down_v19_sm120 with the B router tokens on B parallel blocks
-//    (v19 ran them back to back in block 0). Block tok writes its ids / weights, fences them to
-//    L2 and bumps router_done; the last arriving block resets the counter (CUDA Graph replay
-//    safe), re-reads all 8 * B ids with __ldcg (L2, never a stale L1 line) and runs the
-//    moe_build_expert_groups_v13_sm120 rank arithmetic. Blocks B..B+127 are the v19 shared
-//    down tiles, seeding block_out for moe_nvfp4_down_atomic_v19_sm120.
-// Grid: (B + 128, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void fused_top8_groups_and_shared_down_v20_sm120(
-    const float* __restrict__ router_logits,   // [B, 256]
-    int32_t* __restrict__ topk_ids,            // [B, 8]
-    float* __restrict__ topk_weights,          // [B, 8]
-    int32_t* __restrict__ num_active_out,      // [1]
-    int32_t* __restrict__ active_experts,      // [128] (-1 padded)
-    int32_t* __restrict__ group_offsets,       // [129] (total padded)
-    int32_t* __restrict__ group_entries,       // [128] (-1 padded)
-    const uint8_t* __restrict__ down_u8,       // [2048, 256] packed NVFP4 (K = 512)
-    const uint8_t* __restrict__ down_sc,       // [2048, 32] FP8 E4M3
+    const float* __restrict__ router_logits,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ num_active_out,
+    int32_t* __restrict__ active_experts,
+    int32_t* __restrict__ group_offsets,
+    int32_t* __restrict__ group_entries,
+    const uint8_t* __restrict__ down_u8,
+    const uint8_t* __restrict__ down_sc,
     float down_ts,
-    const float* __restrict__ sh_gate_scalar,  // [B]
-    const float* __restrict__ sh_mid,          // [B, 512]
-    float* __restrict__ block_out,             // [B, 2048]
-    uint32_t* __restrict__ router_done,        // [1] zeroed at alloc, reset to 0 by the last router block
-    int B                                      // 1 <= B <= 8
+    const float* __restrict__ sh_gate_scalar,
+    const float* __restrict__ sh_mid,
+    float* __restrict__ block_out,
+    uint32_t* __restrict__ router_done,
+    int B
 ) {
     if (B < 1 || B > 8) return;
     const int tid = threadIdx.x;
@@ -1961,7 +1863,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_top8_groups_and_share
             s_ids[tid] = (tid < B * 8) ? __ldcg(&topk_ids[tid]) : 0x7fffffff;
             __syncthreads();
 
-            // moe_build_expert_groups_v13_sm120 on the SMEM ids (thread i owns entry i).
             const int i = tid;
             const int total = B * 8;
             const int32_t e = s_ids[i];
@@ -2052,15 +1953,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_top8_groups_and_share
     }
 }
 
-// ============================================================================
-// V26-2: device-side M-tile plan for the grouped MoE GEMMs (zero host sync).
-// ============================================================================
-// tile_offsets[e] = sum_{e' < e} ceil(expert_counts[e'] / 32), tile_offsets[256] = total tiles.
-// The GEMMs launch gridDim.y = B * 8 / 32 + 256 (an upper bound) and blocks past the total exit.
-// Grid: (1, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 1) void moe_plan_tiles_v26_sm120(
-    const int32_t* __restrict__ expert_counts, // [256]
-    int32_t* __restrict__ tile_offsets         // [257]
+    const int32_t* __restrict__ expert_counts,
+    int32_t* __restrict__ tile_offsets
 ) {
     __shared__ int32_t s_wsum[8];
 
@@ -2087,32 +1982,21 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_plan_tiles_v26_sm120(
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V26-3: W4A4 grouped MoE gate_proj + up_proj + SwiGLU on m16n8k64 NVFP4 Tensor Cores.
-// ============================================================================
-// Block (n_tile, t): expert e = tile owner of t, rows expert_offsets[e] + 32 * m_tile + 0..31 of
-// sorted_tok_slot, output cols 64 * n_tile + 0..63 (4 warps x 16 cols). BK = 128 per cp.async
-// stage (2 x k64 MMA steps), 2 stages, 16 k-tiles. SMEM rows are padded to 80 B so the 8 quads'
-// fragment loads hit 32 distinct banks. Epilogue: silu(g * gs * gate_ts) * (u * gs * up_ts) ->
-// BF16 mid_out_bf[ts * 512 + col] (exactly the W4A16 kernel's output, quantized afterwards by
-// nvfp4_quantize_rows_v26_sm120 with src_bf16 = mid_out_bf, K = 512, num_rows = B * 8).
-// Static SMEM: 28,544 B. Registers: 32 accumulators + 8 A + 6 B/scale words.
-// Grid: (8, B * 8 / 32 + 256, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_gate_up_swiglu_tc_v26_sm120(
-    const uint8_t* __restrict__ gate_u8,         // [256, 512, 1024] e2m1
-    const uint8_t* __restrict__ gate_sc,         // [256, 512, 128] ue4m3
-    const float* __restrict__ gate_ts,           // [256]
-    const uint8_t* __restrict__ up_u8,           // [256, 512, 1024] e2m1
-    const uint8_t* __restrict__ up_sc,           // [256, 512, 128] ue4m3
-    const float* __restrict__ up_ts,             // [256]
-    const int32_t* __restrict__ expert_counts,   // [256]
-    const int32_t* __restrict__ expert_offsets,  // [257]
-    const int32_t* __restrict__ tile_offsets,    // [257] (moe_plan_tiles_v26_sm120)
-    const int32_t* __restrict__ sorted_tok_slot, // [B * 8] tok * 8 + slot
-    const uint8_t* __restrict__ act_packed,      // [B, 1024] e2m1
-    const uint8_t* __restrict__ act_scales,      // [B, 128] ue4m3
-    const float* __restrict__ act_gs,            // [B]
-    __nv_bfloat16* __restrict__ mid_out_bf       // [B * 8, 512] bf16
+    const uint8_t* __restrict__ gate_u8,
+    const uint8_t* __restrict__ gate_sc,
+    const float* __restrict__ gate_ts,
+    const uint8_t* __restrict__ up_u8,
+    const uint8_t* __restrict__ up_sc,
+    const float* __restrict__ up_ts,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ tile_offsets,
+    const int32_t* __restrict__ sorted_tok_slot,
+    const uint8_t* __restrict__ act_packed,
+    const uint8_t* __restrict__ act_scales,
+    const float* __restrict__ act_gs,
+    __nv_bfloat16* __restrict__ mid_out_bf
 ) {
     __shared__ __align__(16) uint8_t s_a[2][V26_MOE_BM][V26_MOE_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_wg[2][64][V26_MOE_SMEM_ROW];
@@ -2244,7 +2128,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_gate_up_swig
                 }
             }
         }
-        // Stage `cur` is overwritten by the prefetch issued in iteration kt + 1.
         __syncthreads();
     }
 
@@ -2281,27 +2164,19 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_gate_up_swig
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V26-4: W4A4 grouped MoE down_proj (K = 512, N = 2048) on m16n8k64 NVFP4 Tensor Cores.
-// ============================================================================
-// A rows are the NVFP4-quantized SwiGLU rows mid_packed[ts] (indexed by tok * 8 + slot). Epilogue
-// multiplies by topk_weights[ts] * mid_gs[ts] * down_ts[e] and stores BF16
-// slot_out_bf[ts * 2048 + col], the exact input of `moe_reduce_8slots_shared_sm120`.
-// Static SMEM: 15,104 B.
-// Grid: (32, B * 8 / 32 + 256, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_sm120(
-    const uint8_t* __restrict__ down_u8,         // [256, 2048, 256] e2m1
-    const uint8_t* __restrict__ down_sc,         // [256, 2048, 32] ue4m3
-    const float* __restrict__ down_ts,           // [256]
-    const int32_t* __restrict__ expert_counts,   // [256]
-    const int32_t* __restrict__ expert_offsets,  // [257]
-    const int32_t* __restrict__ tile_offsets,    // [257]
-    const int32_t* __restrict__ sorted_tok_slot, // [B * 8]
-    const float* __restrict__ topk_weights,      // [B * 8]
-    const uint8_t* __restrict__ mid_packed,      // [B * 8, 256] e2m1
-    const uint8_t* __restrict__ mid_scales,      // [B * 8, 32] ue4m3
-    const float* __restrict__ mid_gs,            // [B * 8]
-    __nv_bfloat16* __restrict__ slot_out_bf      // [B * 8, 2048] bf16
+    const uint8_t* __restrict__ down_u8,
+    const uint8_t* __restrict__ down_sc,
+    const float* __restrict__ down_ts,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ tile_offsets,
+    const int32_t* __restrict__ sorted_tok_slot,
+    const float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ mid_packed,
+    const uint8_t* __restrict__ mid_scales,
+    const float* __restrict__ mid_gs,
+    __nv_bfloat16* __restrict__ slot_out_bf
 ) {
     __shared__ __align__(16) uint8_t s_a[2][V26_MOE_BM][V26_MOE_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_w[2][64][V26_MOE_SMEM_ROW];
@@ -2343,7 +2218,6 @@ extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_
     const int a_row = (s_ts[a_r] >= 0) ? s_ts[a_r] : 0;
     const int sa_row = (tid < V26_MOE_BM && s_ts[tid] >= 0) ? s_ts[tid] : 0;
 
-    // Coalesced 1-shot 2,048 B `down_sc` prefetch (16 B/thread, keeps 6 CTAs/SM).
     *reinterpret_cast<uint4*>(&s_sw_all[tid >> 1][(tid & 1) << 4]) =
         ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_sc + ws_base) + tid);
 
@@ -2449,19 +2323,10 @@ extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V29-1: shared expert gate logit, BF16 weight [K] x FP32 activations [B, K] -> FP32 [B].
-// ============================================================================
-// Warp w of block bx owns token row 4 * bx + w. Lane l reads 4 consecutive elements at
-// k = 4 l + 128 i (float4 of x, uint2 of 4 BF16 weights), rounds x to BF16 exactly like the
-// f32_to_bf16_vec + cuBLAS path, accumulates with FP32 fma in k order, and the warp
-// butterfly-sums the 32 partials. Requires K % 4 == 0.
-// Static SMEM: 0 B.
-// Grid: ((B + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void shared_gate_bf16_dot_v29_sm120(
-    const __nv_bfloat16* __restrict__ w_bf16, // [K] (N = 1)
-    const float* __restrict__ x_f32,          // [B, K]
-    float* __restrict__ y_f32,                // [B]
+    const __nv_bfloat16* __restrict__ w_bf16,
+    const float* __restrict__ x_f32,
+    float* __restrict__ y_f32,
     int B,
     int K
 ) {
@@ -2491,24 +2356,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void shared_gate_bf16_dot_v29_sm
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// Wave V9 (V32): Roofline 16-lane uint4 + SMEM-cached B <= 8 MoE down_proj
-// ============================================================================
-// ============================================================================
-// Wave V9 (V32): Blackwell Roofline MoE Down-Projection (B <= 8)
-// ============================================================================
-// Included at the bottom of `qwen4_sm120.cu`.
-//
-// `moe_nvfp4_down_reduce_bf16slot_v32_sm120` replaces the latency-bound V16
-// `down_proj` (28.5% DRAM BW on GB10 at C = 8) with the exact same 10-arg ABI:
-//   - 16 half-warps per 256-thread CTA, each half-warp owns 4 consecutive rows
-//     (64 rows/CTA -> grid.x = 32 instead of 256, 8x fewer CTAs).
-//   - Half-lane `hl` (0..15) loads 16 bytes (32 FP4 weights = 2 scale groups)
-//     via 128-bit `ld_cs_u4_sm120` (`L1::no_allocate.L2::evict_first.L2::256B`)
-//     for all 4 rows up front (16 KiB in flight per CTA -> 64 KiB/SM at 4 CTAs/SM).
-//   - Caches `mid_in_bf` in bank-conflict-free shared memory (`s_mid[8][64]`,
-//     8 KiB) once per 64 output rows instead of re-reading from global/L2 per 8 rows.
-// Grid: (32, min(8 * B, 128), 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16slot_v32_sm120(
     const uint8_t* __restrict__ down_u8,
     const uint8_t* __restrict__ down_sc,
@@ -2517,14 +2364,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
     const int32_t* __restrict__ active_experts,
     const int32_t* __restrict__ group_offsets,
     const int32_t* __restrict__ group_entries,
-    const float* __restrict__ topk_weights,      // [B, 8]
-    const __nv_bfloat16* __restrict__ mid_in_bf, // [B, 8, 512]
-    __nv_bfloat16* __restrict__ slot_out_bf      // [B, 8, 2048]
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ mid_in_bf,
+    __nv_bfloat16* __restrict__ slot_out_bf
 ) {
     const int g = blockIdx.y;
     const int tid = threadIdx.x;
-    const int hw = tid >> 4;  // 0..15 half-warp
-    const int hl = tid & 15;  // 0..15 lane inside half-warp
+    const int hw = tid >> 4;
+    const int hl = tid & 15;
     const int row_base = blockIdx.x * 64 + hw * 4;
 
     pdl_wait_primary();
@@ -2538,9 +2385,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
         return;
     }
 
-    // Issue all 4 rows' 128-bit weight + 16-bit scale loads up front for maximum
-    // memory-level parallelism, staging weights in thread-private SMEM (`s_w[4][256]`,
-    // conflict-free LDS.128 just like V15) so the kernel stays at 0 bytes local spill.
     __shared__ __align__(16) uint4 s_w[4][256];
     const size_t base_row_off = (size_t)e * 2048 + row_base;
     const uint4 w0_raw = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 0) * 256) + hl);
@@ -2558,18 +2402,15 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
     const float dts = down_ts[e];
     pdl_launch_dependents();
 
-    // Bank-conflict-free shared-memory tile for up to 4 entries of `mid_in_bf[ent][0..511]`.
-    // Shrinking s_mid[8][64] -> s_mid[4][64] drops SMEM 25,664 -> ~21,536 B (< 25,344 B cliff),
-    // unlocking 4 CTAs/SM (192 CTAs/wave on 48-SM GB10) with single-pass loading (m_r = 0..3).
     __shared__ __align__(16) uint4 s_mid[4][64];
     __shared__ int32_t s_ent[4];
     __shared__ float s_wscale[4];
 
-    const int m_r = tid >> 6; // 0..3
-    const int m_c = tid & 63; // 0..63 (each uint4 = 8 BF16)
+    const int m_r = tid >> 6;
+    const int m_c = tid & 63;
     const int m_j = m_c & 3;
     const int m_hl = m_c >> 2;
-    const int sm_idx = (m_j << 4) | (m_hl ^ (m_j << 1)); // zero-conflict XOR swizzle
+    const int sm_idx = (m_j << 4) | (m_hl ^ (m_j << 1));
 
     for (int base = beg; base < end; base += 4) {
         const int chunk_n = min(4, end - base);
@@ -2637,16 +2478,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
                 }
             }
         }
-        if (base + 8 < end) {
+        if (base + 4 < end) {
             __syncthreads();
         }
     }
 }
 
-// ============================================================================
-// V33-2: Half-warp `uint4` SMEM-cached atomic MoE down_proj (replaces V19 at C=1).
-// Grid: (32, min(8 * B, 128), 1), Block: (256, 1, 1). Exact 10-arg ABI of V19.
-// ============================================================================
 extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_sm120(
     const uint8_t* __restrict__ down_u8,
     const uint8_t* __restrict__ down_sc,
@@ -2655,9 +2492,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
     const int32_t* __restrict__ active_experts,
     const int32_t* __restrict__ group_offsets,
     const int32_t* __restrict__ group_entries,
-    const float* __restrict__ topk_weights,      // [B, 8]
-    const __nv_bfloat16* __restrict__ mid_in_bf, // [B, 8, 512]
-    float* __restrict__ block_out                // [B, 2048] f32 (pre-seeded with shared_out)
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ mid_in_bf,
+    float* __restrict__ block_out
 ) {
     const int g = blockIdx.y;
     const int tid = threadIdx.x;
@@ -2676,9 +2513,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
         return;
     }
 
-    __shared__ __align__(16) uint4 s_w[4][256];
     const size_t base_row_off = (size_t)e * 2048 + row_base;
-#ifdef QWEN4_WIDE_L2_SM120A
+#if defined(QWEN4_WIDE_L2_SM120A) && !defined(QWEN4_L2_96MB_STREAM_EXPERTS)
     const uint4 w0_raw = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 0) * 256) + hl);
     const uint4 w1_raw = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 1) * 256) + hl);
     const uint4 w2_raw = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 2) * 256) + hl);
@@ -2688,19 +2524,24 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
     const uint32_t sc23 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 2) * 32) + hl))
         | (static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 3) * 32) + hl)) << 16);
 #else
-    const uint4 w0_raw = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 0) * 256) + hl);
-    const uint4 w1_raw = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 1) * 256) + hl);
-    const uint4 w2_raw = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 2) * 256) + hl);
-    const uint4 w3_raw = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 3) * 256) + hl);
+    const bool reuse_w = (beg + 4 < end);
+    const uint4 w0_raw = reuse_w
+        ? ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 0) * 256) + hl)
+        : ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 0) * 256) + hl);
+    const uint4 w1_raw = reuse_w
+        ? ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 1) * 256) + hl)
+        : ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 1) * 256) + hl);
+    const uint4 w2_raw = reuse_w
+        ? ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 2) * 256) + hl)
+        : ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 2) * 256) + hl);
+    const uint4 w3_raw = reuse_w
+        ? ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 3) * 256) + hl)
+        : ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 3) * 256) + hl);
     const uint32_t sc01 = static_cast<uint32_t>(ld_cs_u16_sm120(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 0) * 32) + hl))
         | (static_cast<uint32_t>(ld_cs_u16_sm120(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 1) * 32) + hl)) << 16);
     const uint32_t sc23 = static_cast<uint32_t>(ld_cs_u16_sm120(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 2) * 32) + hl))
         | (static_cast<uint32_t>(ld_cs_u16_sm120(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 3) * 32) + hl)) << 16);
 #endif
-    s_w[0][tid] = w0_raw;
-    s_w[1][tid] = w1_raw;
-    s_w[2][tid] = w2_raw;
-    s_w[3][tid] = w3_raw;
     const float dts = down_ts[e];
     pdl_launch_dependents();
 
@@ -2712,7 +2553,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
     const int m_c = tid & 63;
     const int m_j = m_c & 3;
     const int m_hl = m_c >> 2;
-    const int sm_idx = (m_j << 4) | (m_hl ^ (m_j << 1)); // zero-conflict XOR swizzle
+    const int sm_idx = (m_j << 4) | (m_hl ^ (m_j << 1));
 
     for (int base = beg; base < end; base += 4) {
         const int chunk_n = min(4, end - base);
@@ -2729,7 +2570,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
 
         #pragma unroll 1
         for (int r = 0; r < 4; ++r) {
-            const uint4 wr = lds_u4_volatile_v15_sm120(&s_w[r][tid]);
+            const uint4 wr = (r == 0) ? w0_raw : (r == 1) ? w1_raw : (r == 2) ? w2_raw : w3_raw;
             const uint32_t w0 = wr.x;
             const uint32_t w1 = wr.y;
             const uint32_t w2 = wr.z;
@@ -2777,18 +2618,20 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
                 sum += __shfl_xor_sync(0xffffffffu, sum, 1);
                 if (hl == 0) {
                     const int tok = s_ent[k] >> 3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+                    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(block_out + (size_t)tok * 2048 + row), "f"(sum * s_wscale[k]) : "memory");
+#else
                     atomicAdd(&block_out[(size_t)tok * 2048 + row], sum * s_wscale[k]);
+#endif
                 }
             }
         }
-        if (base + 8 < end) {
+        if (base + 4 < end) {
             __syncthreads();
         }
     }
 }
 
-// Wave 4.8C: Unified 16 KiB `s_x[4][256]` (5 CTAs/SM instead of 33.8 KiB 2 CTAs/SM -> 2.5x
-// occupancy on Single-Stream B=5/8, C=4, C=8!) with 256B L2 sector prefetch under QWEN4_WIDE_L2_SM120A.
 extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v33_sm120(
     const uint8_t* __restrict__ gate_u8,
     const uint8_t* __restrict__ gate_sc,
@@ -2800,10 +2643,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
     const int32_t* __restrict__ active_experts,
     const int32_t* __restrict__ group_offsets,
     const int32_t* __restrict__ group_entries,
-    const __half* __restrict__ X_fp16,          // [B, 2048]
-    __nv_bfloat16* __restrict__ mid_out_bf      // [B, 8, 512]
+    const __half* __restrict__ X_fp16,
+    __nv_bfloat16* __restrict__ mid_out_bf
 ) {
-    __shared__ __align__(16) uint4 s_x[4][256]; // 16 KiB SMEM -> 4-5 CTAs/SM on Blackwell!
+    __shared__ __align__(16) uint4 s_x[4][256];
     __shared__ int32_t s_ent[4];
 
     const int g = blockIdx.y;
@@ -2840,14 +2683,13 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
         if (tid < n) {
             s_ent[tid] = group_entries[base + tid];
         }
-        // Coalesced 128-byte-aligned X_fp16 staging into bank-conflict-free SMEM.
         for (int t = 0; t < n; ++t) {
             const int ent_t = group_entries[base + t];
             s_x[t][sm_store_idx] = reinterpret_cast<const uint4*>(X_fp16 + (size_t)(ent_t >> 3) * 2048)[tid];
         }
         __syncthreads();
 
-#ifdef QWEN4_WIDE_L2_SM120A
+#if defined(QWEN4_WIDE_L2_SM120A) && !defined(QWEN4_L2_96MB_STREAM_EXPERTS)
         const uint4 gw0 = ld_l2_256b_u4_sm120(g_ptr + lane);
         const uint4 uw0 = ld_l2_256b_u4_sm120(u_ptr + lane);
         const uint16_t gs0_u16 = __ldg(gs_ptr + lane);
@@ -2858,14 +2700,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
         const uint16_t us1_u16 = __ldg(us_ptr + lane + 32);
 #else
         const bool more_chunks = (base + 4 < end);
-        const uint4 gw0 = more_chunks ? ld_l2_normal_u4_sm120(g_ptr + lane) : ld_cs_u4_sm120(g_ptr + lane);
-        const uint4 uw0 = more_chunks ? ld_l2_normal_u4_sm120(u_ptr + lane) : ld_cs_u4_sm120(u_ptr + lane);
-        const uint16_t gs0_u16 = more_chunks ? ld_l2_normal_u16_sm120(gs_ptr + lane) : ld_cs_u16_sm120(gs_ptr + lane);
-        const uint16_t us0_u16 = more_chunks ? ld_l2_normal_u16_sm120(us_ptr + lane) : ld_cs_u16_sm120(us_ptr + lane);
-        const uint4 gw1 = more_chunks ? ld_l2_normal_u4_sm120(g_ptr + lane + 32) : ld_cs_u4_sm120(g_ptr + lane + 32);
-        const uint4 uw1 = more_chunks ? ld_l2_normal_u4_sm120(u_ptr + lane + 32) : ld_cs_u4_sm120(u_ptr + lane + 32);
-        const uint16_t gs1_u16 = more_chunks ? ld_l2_normal_u16_sm120(gs_ptr + lane + 32) : ld_cs_u16_sm120(gs_ptr + lane + 32);
-        const uint16_t us1_u16 = more_chunks ? ld_l2_normal_u16_sm120(us_ptr + lane + 32) : ld_cs_u16_sm120(us_ptr + lane + 32);
+        const uint4 gw0 = more_chunks ? ld_l2_256b_u4_sm120(g_ptr + lane) : ld_cs_u4_sm120(g_ptr + lane);
+        const uint4 uw0 = more_chunks ? ld_l2_256b_u4_sm120(u_ptr + lane) : ld_cs_u4_sm120(u_ptr + lane);
+        const uint16_t gs0_u16 = more_chunks ? __ldg(gs_ptr + lane) : ld_cs_u16_sm120(gs_ptr + lane);
+        const uint16_t us0_u16 = more_chunks ? __ldg(us_ptr + lane) : ld_cs_u16_sm120(us_ptr + lane);
+        const uint4 gw1 = more_chunks ? ld_l2_256b_u4_sm120(g_ptr + lane + 32) : ld_cs_u4_sm120(g_ptr + lane + 32);
+        const uint4 uw1 = more_chunks ? ld_l2_256b_u4_sm120(u_ptr + lane + 32) : ld_cs_u4_sm120(u_ptr + lane + 32);
+        const uint16_t gs1_u16 = more_chunks ? __ldg(gs_ptr + lane + 32) : ld_cs_u16_sm120(gs_ptr + lane + 32);
+        const uint16_t us1_u16 = more_chunks ? __ldg(us_ptr + lane + 32) : ld_cs_u16_sm120(us_ptr + lane + 32);
 #endif
 
         float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2900,15 +2742,13 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
     }
 }
 
-// V34-4: Fused expert grouping + M64 tile planning in 1 CTA (replaces moe_group_experts + moe_plan_tiles_m64).
-// Grid: (1, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 1) void moe_group_and_plan_tiles_v34_sm120(
-    const int32_t* __restrict__ topk_ids,      // [B * 8]
-    int32_t* __restrict__ expert_counts,       // [256]
-    int32_t* __restrict__ expert_offsets,      // [256]
-    int32_t* __restrict__ sorted_tok_slot,     // [B * 8]
-    int32_t* __restrict__ active_experts,      // [256]
-    int32_t* __restrict__ tile_offsets,        // [257] (M64 tiles per expert)
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ expert_counts,
+    int32_t* __restrict__ expert_offsets,
+    int32_t* __restrict__ sorted_tok_slot,
+    int32_t* __restrict__ active_experts,
+    int32_t* __restrict__ tile_offsets,
     int B
 ) {
     __shared__ int32_t s_cnt[256];
@@ -2933,7 +2773,6 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_group_and_plan_tiles_v3
     }
     __syncthreads();
 
-    // Exclusive scan of expert_counts AND M64 tile counts in one pass.
     const int32_t cnt = s_cnt[tid];
     const int32_t n_tiles = (cnt + 63) >> 6;
     int32_t incl = cnt;
@@ -2969,8 +2808,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_group_and_plan_tiles_v3
     tile_offsets[tid] = toff;
     if (tid == 255) {
         tile_offsets[256] = tbase + tincl;
-        tile_offsets[257] = 0; // persistent gate_up atomic tile-queue cursor
-        tile_offsets[258] = 0; // persistent down_reduce atomic tile-queue cursor
+        tile_offsets[257] = 0;
+        tile_offsets[258] = 0;
     }
     __syncthreads();
 
@@ -2985,46 +2824,37 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_group_and_plan_tiles_v3
     pdl_launch_dependents();
 }
 
-// V34-5: Persistent register-pipelined M64 W4A4 gate_up + SwiGLU + HW NVFP4 quant + shared seed.
-// Static SMEM = 14,592 B, __launch_bounds__(256, 2) (0 B register spills, 249.7 GB/s on GB10).
-// Each persistent CTA streams gate_u8/up_u8 via 128-bit ld_cs_u4_sm120 (bypassing GB10's
-// 200 GB/s cp.async.cg ceiling), computes SwiGLU, and writes NVFP4 mid_packed/scales/gs with
-// HW encode_e2m1x2_hw_sm120. Also seeds block_out[b, d] = sh_out[b, d] * sigmoid(sh_gate_scalar[b]).
-// Grid: (v34_tma_moe_grid(sm_count, B), 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu_quant_v34_sm120(
-    const uint8_t* __restrict__ gate_u8,          // [256, 512, 1024] e2m1
-    const uint8_t* __restrict__ gate_sc,          // [256, 512, 128] ue4m3
-    const float* __restrict__ gate_ts,            // [256]
-    const uint8_t* __restrict__ up_u8,            // [256, 512, 1024] e2m1
-    const uint8_t* __restrict__ up_sc,            // [256, 512, 128] ue4m3
-    const float* __restrict__ up_ts,              // [256]
-    const int32_t* __restrict__ expert_counts,    // [256]
-    const int32_t* __restrict__ expert_offsets,   // [256]
-    const int32_t* __restrict__ tile_offsets,     // [257]
-    const int32_t* __restrict__ sorted_tok_slot,  // [B * 8]
-    const uint8_t* __restrict__ act_packed,       // [B, 1024] e2m1
-    const uint8_t* __restrict__ act_scales,       // [B, 128] ue4m3
-    const float* __restrict__ act_gs,             // [B]
-    uint8_t* __restrict__ mid_packed,             // [B * 8, 256] e2m1 (output)
-    uint8_t* __restrict__ mid_scales,             // [B * 8, 32] ue4m3 (output)
-    float* __restrict__ mid_gs,                   // [B * 8] f32 (output)
-    const float* __restrict__ sh_out,             // [B, 2048] f32 (shared expert output, nullable)
-    const float* __restrict__ sh_gate_scalar,     // [B] f32 (nullable)
-    float* __restrict__ block_out,                // [B, 2048] f32 (seeded when sh_out != nullptr)
+    const uint8_t* __restrict__ gate_u8,
+    const uint8_t* __restrict__ gate_sc,
+    const float* __restrict__ gate_ts,
+    const uint8_t* __restrict__ up_u8,
+    const uint8_t* __restrict__ up_sc,
+    const float* __restrict__ up_ts,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ tile_offsets,
+    const int32_t* __restrict__ sorted_tok_slot,
+    const uint8_t* __restrict__ act_packed,
+    const uint8_t* __restrict__ act_scales,
+    const float* __restrict__ act_gs,
+    uint8_t* __restrict__ mid_packed,
+    uint8_t* __restrict__ mid_scales,
+    float* __restrict__ mid_gs,
+    const float* __restrict__ sh_out,
+    const float* __restrict__ sh_gate_scalar,
+    float* __restrict__ block_out,
     int B
 ) {
-    // Register-pipelined 256-thread ld.global.cs.v4 -> 64B-swizzled SMEM layout (14.6 KiB -> 4-6 CTAs/SM!).
-    // Completely bypasses GB10's 200.1 GB/s cp.async.cg cap AND avoids 64B per-row TMA serialization.
-    __shared__ __align__(128) uint8_t s_a[64][64];      // 4,096 B (64 rows x 128 NVFP4 elems)
-    __shared__ __align__(128) uint8_t s_wg[64][64];     // 4,096 B (gate 64x128, XOR-swizzled)
-    __shared__ __align__(128) uint8_t s_wu[64][64];     // 4,096 B (up 64x128, XOR-swizzled)
-    __shared__ __align__(16) uint8_t s_asc[64][8];      //   512 B
-    __shared__ __align__(16) uint8_t s_gsc[64][8];      //   512 B
-    __shared__ __align__(16) uint8_t s_usc[64][8];      //   512 B
-    __shared__ __align__(16) int32_t s_tok[64];         //   256 B
-    __shared__ __align__(16) int32_t s_ts[64];          //   256 B
-    __shared__ __align__(16) float s_ags[64];           //   256 B
-    // Total static SMEM: 14,592 B (14.25 KiB -> fits 6 CTAs/SM!).
+    __shared__ __align__(128) uint8_t s_a[64][64];
+    __shared__ __align__(128) uint8_t s_wg[64][64];
+    __shared__ __align__(128) uint8_t s_wu[64][64];
+    __shared__ __align__(16) uint8_t s_asc[64][8];
+    __shared__ __align__(16) uint8_t s_gsc[64][8];
+    __shared__ __align__(16) uint8_t s_usc[64][8];
+    __shared__ __align__(16) int32_t s_tok[64];
+    __shared__ __align__(16) int32_t s_ts[64];
+    __shared__ __align__(16) float s_ags[64];
 
     pdl_wait_primary();
 
@@ -3033,13 +2863,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int mg = warp >> 2;      // 0..1 (32 rows per M-group)
-    const int nw = warp & 3;       // 0..3 (16 cols per N-warp)
-    const int ar = tid >> 2;       // 0..63
-    const int ac = (tid & 3) << 4; // 0, 16, 32, 48
+    const int mg = warp >> 2;
+    const int nw = warp & 3;
+    const int ar = tid >> 2;
+    const int ac = (tid & 3) << 4;
     const int sw_ac = v26_swz64(ar, ac);
 
-    // Seed block_out[b, d] = sh_out[b, d] * sigmoid(sh_gate_scalar[b]) in parallel across persistent CTAs.
     if (sh_out != nullptr && block_out != nullptr) {
         const size_t total_f4 = (size_t)B * 512;
         const size_t stride_f4 = (size_t)gridDim.x * 256;
@@ -3051,8 +2880,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
         }
     }
 
-    // V15 Batch 4A: Contiguous tile_id wave-broadcast (zero stragglers!) + L2-resident 256B loads
-    // for multi-tile experts (e_cnt > 64) so concurrent sibling tiles of expert e share 1.0x DRAM weights.
     const int total_tiles = tile_offsets[256];
     const int total_work = total_tiles * 8;
 
@@ -3103,9 +2930,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
         const size_t a_row_off = (size_t)tok_ar * 1024 + ac;
         const size_t asc_row_off = (size_t)tok_ar * 128;
 
-        // Wide-L2 sm_120a uses L2::256B line-fill (`ld_l2_256b_u4_sm120`) to eliminate the 64B
-        // half-line eviction tax; GB10 keeps `ld_cs_u4_sm120` when !cache_w.
-#ifdef QWEN4_WIDE_L2_SM120A
+#if defined(QWEN4_WIDE_L2_SM120A) && !defined(QWEN4_L2_96MB_STREAM_EXPERTS)
         (void)cache_w;
         uint4 p_wg = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(gate_u8 + w_row_off));
         uint4 p_wu = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(up_u8 + w_row_off));
@@ -3130,7 +2955,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
             ? *reinterpret_cast<const uint2*>(up_sc + sc_row_off)
             : make_uint2(0u, 0u);
 
-        // K = 2048 -> 16 K-tiles of 128 elems (= 64 bytes packed, 8 scale bytes).
         #pragma unroll 1
         for (int kt = 0; kt < 16; ++kt) {
             *reinterpret_cast<uint4*>(&s_wg[ar][sw_ac]) = p_wg;
@@ -3143,11 +2967,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
             }
             __syncthreads();
 
-            // Issue K-tile kt+1 DRAM loads BEFORE Tensor Core MMAs so DRAM overlaps compute!
             if (kt + 1 < 16) {
                 const size_t nk = (size_t)(kt + 1) * 64;
                 const size_t nks = (size_t)(kt + 1) * 8;
-#ifdef QWEN4_WIDE_L2_SM120A
+#if defined(QWEN4_WIDE_L2_SM120A) && !defined(QWEN4_L2_96MB_STREAM_EXPERTS)
                 p_wg = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(gate_u8 + w_row_off + nk));
                 p_wu = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(up_u8 + w_row_off + nk));
 #else
@@ -3170,7 +2993,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
                 }
             }
 
-            // 2 sub-steps of k=64 (32 bytes each) on Blackwell native FP4 Tensor Core.
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 const int bo = (ks << 5) + (t << 2);
@@ -3209,9 +3031,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
             __syncthreads();
         }
 
-        // Fused SwiGLU + HW NVFP4 E2M1 quantization: each warp owns 16 consecutive cols
-        // (= 1 NVFP4 scale block of 16 elements!) across 32 rows.
-        const int blk_idx = (n_base >> 4) + nw; // 0..31
+        const int blk_idx = (n_base >> 4) + nw;
         #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             #pragma unroll
@@ -3229,8 +3049,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
                 const float sw2 = live_r ? (silu_f(g_acc[mt][1][i0] * sg) * (u_acc[mt][1][i0] * su)) : 0.0f;
                 const float sw3 = live_r ? (silu_f(g_acc[mt][1][i1] * sg) * (u_acc[mt][1][i1] * su)) : 0.0f;
 
-                // All 32 lanes must enter __shfl_xor_sync(0xffffffffu, ...) uniformly (no ts < 0 continue!)
-                // to avoid sm_121a Independent Thread Scheduling deadlock on non-multiple-of-8 tile_m!
                 float bmax = fmaxf(fmaxf(fabsf(sw0), fabsf(sw1)), fmaxf(fabsf(sw2), fabsf(sw3)));
                 bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
                 bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
@@ -3239,7 +3057,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
                 const float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
                 const uint8_t b0 = live_r ? encode_e2m1x2_hw_sm120(sw0 * inv_sc, sw1 * inv_sc) : 0u;
                 const uint8_t b1 = live_r ? encode_e2m1x2_hw_sm120(sw2 * inv_sc, sw3 * inv_sc) : 0u;
-                // Pack 4 quad lanes (t=0..3) into one aligned 8-byte uint2 store (uniform 32-lane shfl).
                 const int qbase = lane & ~3;
                 const uint32_t w0 = ((uint32_t)__shfl_sync(0xffffffffu, b0, qbase + 0))
                                   | ((uint32_t)__shfl_sync(0xffffffffu, b0, qbase + 1) << 8)
@@ -3265,34 +3082,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu
     pdl_launch_dependents();
 }
 
-// V34-6: Persistent 48-to-96-CTA 1D TMA M64 W4A4 down_proj + fused weighted reduce into block_out.
-// Static SMEM = 15,888 B (fits 3 CTAs/SM at __launch_bounds__(256, 3)!).
-// Streams `down_u8` via 1D TMA bulk async copies (`v34_tma_cp_async_bulk_1d`) and accumulates
-// `acc * mid_gs * down_ts * topk_weight` directly into `[B, 2048]` F32 `block_out` via `atomicAdd`,
-// eliminating the `[B * 8, 2048]` BF16 `moe_slot_out_bf` buffer write and `moe_reduce_8slots_shared`.
-// Grid: (48..96, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_v34_sm120(
-    const uint8_t* __restrict__ down_u8,          // [256, 2048, 256] e2m1 (K = 512)
-    const uint8_t* __restrict__ down_sc,          // [256, 2048, 32] ue4m3
-    const float* __restrict__ down_ts,            // [256]
-    const int32_t* __restrict__ expert_counts,    // [256]
-    const int32_t* __restrict__ expert_offsets,   // [256]
-    const int32_t* __restrict__ tile_offsets,     // [257]
-    const int32_t* __restrict__ sorted_tok_slot,  // [B * 8]
-    const float* __restrict__ topk_weights,       // [B * 8]
-    const uint8_t* __restrict__ mid_packed,       // [B * 8, 256] e2m1
-    const uint8_t* __restrict__ mid_scales,       // [B * 8, 32] ue4m3
-    const float* __restrict__ mid_gs,             // [B * 8]
-    float* __restrict__ block_out                 // [B, 2048] f32 (pre-seeded with sh_out * sh_gate)
+    const uint8_t* __restrict__ down_u8,
+    const uint8_t* __restrict__ down_sc,
+    const float* __restrict__ down_ts,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ tile_offsets,
+    const int32_t* __restrict__ sorted_tok_slot,
+    const float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ mid_packed,
+    const uint8_t* __restrict__ mid_scales,
+    const float* __restrict__ mid_gs,
+    float* __restrict__ block_out
 ) {
-    // Register-pipelined 256-thread ld.global.cs.v4 -> 64B-swizzled SMEM layout (10.0 KiB -> 6 CTAs/SM!).
-    __shared__ __align__(128) uint8_t s_a[64][64];     // 4,096 B
-    __shared__ __align__(128) uint8_t s_w[64][64];     // 4,096 B (XOR-swizzled)
-    __shared__ __align__(16) uint8_t s_asc[64][8];     //   512 B
-    __shared__ __align__(16) uint8_t s_wsc[64][8];     //   512 B
-    __shared__ __align__(16) int32_t s_tok[64];        //   256 B
-    __shared__ __align__(16) int32_t s_ts[64];         //   256 B
-    __shared__ __align__(16) float s_scale[64];        //   256 B (mid_gs * down_ts * rw)
+    __shared__ __align__(128) uint8_t s_a[64][64];
+    __shared__ __align__(128) uint8_t s_w[64][64];
+    __shared__ __align__(16) uint8_t s_asc[64][8];
+    __shared__ __align__(16) uint8_t s_wsc[64][8];
+    __shared__ __align__(16) int32_t s_tok[64];
+    __shared__ __align__(16) int32_t s_ts[64];
+    __shared__ __align__(16) float s_scale[64];
 
     pdl_wait_primary();
 
@@ -3307,8 +3117,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_v3
     const int ac = (tid & 3) << 4;
     const int sw_ac = v26_swz64(ar, ac);
 
-    // V15 Batch 8B: Partition N=2048 into 8 L2-resident strips of 4 N-blocks (256 cols -> 4 MiB
-    // FP32 block_out at B=4096, 100% resident in GB10 24 MiB L2 so atomicAdds never thrash DRAM!).
     const int total_tiles = tile_offsets[256];
     const int strip_work = total_tiles * 4;
 
@@ -3372,7 +3180,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_v3
             ? *reinterpret_cast<const uint2*>(down_sc + sc_row_off)
             : make_uint2(0u, 0u);
 
-        // K = 512 -> 4 K-tiles of 128 elems (= 64 bytes packed, 8 scale bytes).
         #pragma unroll 1
         for (int kt = 0; kt < 4; ++kt) {
             *reinterpret_cast<uint4*>(&s_w[ar][sw_ac]) = p_w;
@@ -3436,7 +3243,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_v3
             __syncthreads();
         }
 
-        // Fused weighted reduce directly into block_out[tok, col].
         #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             const int r_lo = (mg << 5) + (mt << 4) + g;
@@ -3465,17 +3271,10 @@ extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_v3
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V34-22: Zero-barrier, zero-atomic warp-per-token MoE Top-8 Router for Prefill
-// Replaces 1-CTA/token 18-barrier + 16K-atomic `moe_router_top8_256_fast_hist_v13_sm120`
-// (~1,323 us/layer at B=2048 -> ~25 us/layer, ~50x faster).
-// 1 warp (32 lanes) owns 1 token, holding 8 experts/lane in registers (coalesced 128B reads).
-// Grid: ((B + 3) / 4, 1, 1), Block: (128, 1, 1). Exact tie-breaking of `argmax_update_sm120`.
-// ============================================================================
 extern "C" __global__ __launch_bounds__(128, 8) void moe_router_top8_256_prefill_warp_v34_sm120(
-    const float* __restrict__ logits,     // [B, 256] f32
-    int32_t* __restrict__ top_idx,        // [B, 8] i32
-    float* __restrict__ top_weights,      // [B, 8] f32
+    const float* __restrict__ logits,
+    int32_t* __restrict__ top_idx,
+    float* __restrict__ top_weights,
     int B
 ) {
     const int warp_id = threadIdx.x >> 5;
@@ -3558,26 +3357,17 @@ extern "C" __global__ __launch_bounds__(128, 8) void moe_router_top8_256_prefill
     }
 }
 
-// V34-33 (V15 Batch 2B): Shared-Down NVFP4 x BF16 TC GEMM + Fused Sigmoid Gate
-// Identical 15,872 B SMEM (4 CTAs/SM) and BF16-exponent accuracy to V28_SHARED_DOWN,
-// fusing `acc * tensor_scale * sigmoid(sh_gate_scalar[r])` directly into `block_out`
-// to eliminate 40x 32 MiB `s.sh_out` round trips.
-// Grid: ((N + 63) / 64, (M + 31) / 32, 1), Block: (128, 1, 1).
-// ============================================================================
 extern "C" __global__ __launch_bounds__(128, 4) void shared_down_bf16_tc_gated_v34_sm120(
-    const uint8_t* __restrict__ w_packed,       // [N, K / 2] e2m1
-    const uint8_t* __restrict__ w_scales,       // [N, K / 16] ue4m3
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ w_scales,
     float tensor_scale,
-    const float* __restrict__ X,                // [M, K] f32
-    const float* __restrict__ sh_gate_scalar,   // [M] f32 (nullable)
-    float* __restrict__ Y,                      // [M, N] f32 (writes block_out directly!)
+    const float* __restrict__ X,
+    const float* __restrict__ sh_gate_scalar,
+    float* __restrict__ Y,
     int M,
     int N,
     int K
 ) {
-    // V15 Batch 5D / Batch 7C: Single-buffered SMEM (~11.3 KiB <= 16.9 KiB, 4 CTAs/SM) supporting
-    // both 32x64 tiles (small M < 256) and 32x128 wide-N tiles (prefill M >= 256: 2x fewer FP32 X
-    // reads/conversions and 2x A-fragment register reuse!).
     __shared__ __align__(16) __nv_bfloat16 s_x[32][V28_X_LD];
     __shared__ __align__(16) uint8_t s_w[128][V28_W_LD];
     __shared__ __align__(16) uint8_t s_wsc[128][4];
@@ -3739,15 +3529,13 @@ extern "C" __global__ __launch_bounds__(128, 4) void shared_down_bf16_tc_gated_v
     pdl_launch_dependents();
 }
 
-// V34-47: Fused MoE expert grouping + M16 tile planning for concurrent B = 9..511.
-// Grid: (1, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 1) void moe_w4a4_group_and_plan_m16_v34_sm120(
-    const int32_t* __restrict__ topk_ids,      // [B * 8]
-    int32_t* __restrict__ expert_counts,       // [256]
-    int32_t* __restrict__ expert_offsets,      // [256]
-    int32_t* __restrict__ sorted_tok_slot,     // [B * 8]
-    int32_t* __restrict__ active_experts,      // [256]
-    int32_t* __restrict__ tile_offsets,        // [257] (M16 tiles per expert)
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ expert_counts,
+    int32_t* __restrict__ expert_offsets,
+    int32_t* __restrict__ sorted_tok_slot,
+    int32_t* __restrict__ active_experts,
+    int32_t* __restrict__ tile_offsets,
     int B
 ) {
     __shared__ int32_t s_cnt[256];
@@ -3807,8 +3595,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_w4a4_group_and_plan_m16
     tile_offsets[tid] = toff;
     if (tid == 255) {
         tile_offsets[256] = tbase + tincl;
-        tile_offsets[257] = 0; // persistent gate_up atomic tile-queue cursor
-        tile_offsets[258] = 0; // persistent down_reduce atomic tile-queue cursor
+        tile_offsets[257] = 0;
+        tile_offsets[258] = 0;
     }
     __syncthreads();
 
@@ -3823,55 +3611,50 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_w4a4_group_and_plan_m16
     pdl_launch_dependents();
 }
 
-// V34-48: Persistent 128-thread M16 W4A4 gate_up + SwiGLU + HW NVFP4 quant + shared seed (B = 9..511).
-// Eliminates 4 launches/layer (160 launches/step) vs V30/V26, uses ld_l2_256b_u4_sm120 when e_cnt > 16
-// always uses ld_l2_256b_u4_sm120 so both 64B halves of every 128B GDDR7 line hit L2, packs 8-byte uint2 mid_packed stores, 0 spills, CUDA-Graph compatible.
-// Static SMEM: 10,560 B (fits 4-6 CTAs/SM). Grid: (sm_count * 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120(
-    const uint8_t* __restrict__ gate_u8,          // [256, 512, 1024] e2m1
-    const uint8_t* __restrict__ gate_sc,          // [256, 512, 128] ue4m3
-    const float* __restrict__ gate_ts,            // [256]
-    const uint8_t* __restrict__ up_u8,            // [256, 512, 1024] e2m1
-    const uint8_t* __restrict__ up_sc,            // [256, 512, 128] ue4m3
-    const float* __restrict__ up_ts,              // [256]
-    const int32_t* __restrict__ expert_counts,    // [256]
-    const int32_t* __restrict__ expert_offsets,   // [256]
-    int32_t* __restrict__ tile_offsets,           // [260] (M16 tiles + [257..258] atomic cursors)
-    const int32_t* __restrict__ sorted_tok_slot,  // [B * 8]
-    const uint8_t* __restrict__ act_packed,       // [B, 1024] e2m1
-    const uint8_t* __restrict__ act_scales,       // [B, 128] ue4m3
-    const float* __restrict__ act_gs,             // [B] f32
-    uint8_t* __restrict__ mid_packed,             // [B * 8, 256] e2m1 (output)
-    uint8_t* __restrict__ mid_scales,             // [B * 8, 32] ue4m3 (output)
-    float* __restrict__ mid_gs,                   // [B * 8] f32 (output)
-    const float* __restrict__ sh_out,             // [B, 2048] f32 (nullable)
-    const float* __restrict__ sh_gate_scalar,     // [B] f32 (nullable)
-    float* __restrict__ block_out,                // [B, 2048] f32 (seeded when sh_out != nullptr)
+    const uint8_t* __restrict__ gate_u8,
+    const uint8_t* __restrict__ gate_sc,
+    const float* __restrict__ gate_ts,
+    const uint8_t* __restrict__ up_u8,
+    const uint8_t* __restrict__ up_sc,
+    const float* __restrict__ up_ts,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    int32_t* __restrict__ tile_offsets,
+    const int32_t* __restrict__ sorted_tok_slot,
+    const uint8_t* __restrict__ act_packed,
+    const uint8_t* __restrict__ act_scales,
+    const float* __restrict__ act_gs,
+    uint8_t* __restrict__ mid_packed,
+    uint8_t* __restrict__ mid_scales,
+    float* __restrict__ mid_gs,
+    const float* __restrict__ sh_out,
+    const float* __restrict__ sh_gate_scalar,
+    float* __restrict__ block_out,
     int B
 ) {
-    __shared__ __align__(128) uint8_t s_a[16][64];     // 1,024 B
-    __shared__ __align__(128) uint8_t s_wg[64][64];    // 4,096 B (XOR-swizzled)
-    __shared__ __align__(128) uint8_t s_wu[64][64];    // 4,096 B (XOR-swizzled)
-    __shared__ __align__(16) uint8_t s_asc[16][8];     //   128 B
-    __shared__ __align__(16) uint8_t s_gsc[64][8];     //   512 B
-    __shared__ __align__(16) uint8_t s_usc[64][8];     //   512 B
-    __shared__ __align__(16) int32_t s_tok[16];        //    64 B
-    __shared__ __align__(16) int32_t s_ts[16];         //    64 B
-    __shared__ __align__(16) float s_ags[16];          //    64 B
+    __shared__ __align__(128) uint8_t s_a[2][16][64];
+    __shared__ __align__(128) uint8_t s_wg[2][64][64];
+    __shared__ __align__(128) uint8_t s_wu[2][64][64];
+    __shared__ __align__(16) uint8_t s_asc[2][16][8];
+    __shared__ __align__(16) uint8_t s_gsc[2][64][8];
+    __shared__ __align__(16) uint8_t s_usc[2][64][8];
+    __shared__ __align__(16) int32_t s_tok[16];
+    __shared__ __align__(16) int32_t s_ts[16];
+    __shared__ __align__(16) float s_ags[16];
 
     pdl_wait_primary();
 
     const int tid = threadIdx.x;
-    const int warp = tid >> 5;     // 0..3 (4 warps cover 64 output cols = 16 cols/warp)
+    const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int g = lane >> 2;       // 0..7
-    const int t = lane & 3;        // 0..3
-    const int wr0 = tid >> 2;      // 0..31
-    const int wc = (tid & 3) << 4; // 0, 16, 32, 48
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int wr0 = tid >> 2;
+    const int wc = (tid & 3) << 4;
     const int sw_wc0 = v26_swz64(wr0, wc);
     const int sw_wc1 = v26_swz64(wr0 + 32, wc);
 
-    // Seed block_out[b, d] = sh_out[b, d] * sigmoid(sh_gate_scalar[b]) in parallel across CTAs.
     if (sh_out != nullptr && block_out != nullptr) {
         const size_t total_f4 = (size_t)B * 512;
         const size_t stride_f4 = (size_t)gridDim.x * 128;
@@ -3884,10 +3667,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_gate_up_swiglu
     }
 
     const int total_tiles = tile_offsets[256];
-    const int total_work = total_tiles * 8; // 8 N-blocks of 64 cols = 512
+    const int total_work = total_tiles * 8;
 
-    // Zero-atomic static grid-stride loop: every M16 tile executes the exact same 16 K-tiles of
-    // m16n8k64, so static striding gives 100% 752-CTA utilization with 0 atomic contention!
     for (int work = (int)blockIdx.x; work < total_work; work += (int)gridDim.x) {
         const int tile_id = work >> 3;
         const int nb = work & 7;
@@ -3933,76 +3714,68 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_gate_up_swiglu
             }
         }
 
-        // Always use L2::256B prefetching on weight tiles: each K-tile reads 64B per row
-        // (half of a 128B GDDR7 cache line), so `ld.global.cs` (evict_first) previously evicted
-        // the second 64B half before `kt + 1`, causing a 2.0x GDDR7 bandwidth collapse at B=16..256!
-        uint4 pg0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(gate_u8 + w0_row_off));
-        uint4 pg1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(gate_u8 + w1_row_off));
-        uint4 pu0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(up_u8 + w0_row_off));
-        uint4 pu1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(up_u8 + w1_row_off));
-        uint4 pa = load_a ? *reinterpret_cast<const uint4*>(act_packed + a_row_off)
-                          : make_uint4(0u, 0u, 0u, 0u);
-        uint2 pasc = load_asc ? *reinterpret_cast<const uint2*>(act_scales + asc_row_off)
-                              : make_uint2(0u, 0u);
-        uint2 pgsc = (tid < 64) ? *reinterpret_cast<const uint2*>(gate_sc + sc_row_off)
-                                : make_uint2(0u, 0u);
-        uint2 pusc = (tid < 64) ? *reinterpret_cast<const uint2*>(up_sc + sc_row_off)
-                                : make_uint2(0u, 0u);
-
-        // K = 2048 -> 16 K-tiles of 128 elems (64 bytes packed, 8 scale bytes).
-        #pragma unroll 1
-        for (int kt = 0; kt < 16; ++kt) {
-            *reinterpret_cast<uint4*>(&s_wg[wr0][sw_wc0]) = pg0;
-            *reinterpret_cast<uint4*>(&s_wg[wr0 + 32][sw_wc1]) = pg1;
-            *reinterpret_cast<uint4*>(&s_wu[wr0][sw_wc0]) = pu0;
-            *reinterpret_cast<uint4*>(&s_wu[wr0 + 32][sw_wc1]) = pu1;
+        auto stage_tile = [&](int kt) {
+            const int stage = kt & 1;
+            const int k = kt * 64;
+            const int scale = kt * 8;
+            auto copy_weight = [](void* dst, const uint8_t* src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1210)
+                *reinterpret_cast<uint4*>(dst) =
+                    ld_l2_normal_u4_sm120(reinterpret_cast<const uint4*>(src));
+#else
+                asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;"
+                    :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+#endif
+            };
+            auto copy_scale = [](void* dst, const uint8_t* src, int bytes) {
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
+                    :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src), "r"(bytes) : "memory");
+            };
+            copy_weight(&s_wg[stage][wr0][sw_wc0], gate_u8 + w0_row_off + k);
+            copy_weight(&s_wg[stage][wr0 + 32][sw_wc1], gate_u8 + w1_row_off + k);
+            copy_weight(&s_wu[stage][wr0][sw_wc0], up_u8 + w0_row_off + k);
+            copy_weight(&s_wu[stage][wr0 + 32][sw_wc1], up_u8 + w1_row_off + k);
             if (tid < 64) {
-                *reinterpret_cast<uint4*>(&s_a[wr0][sw_wc0]) = pa;
-                *reinterpret_cast<uint2*>(&s_gsc[tid][0]) = pgsc;
-                *reinterpret_cast<uint2*>(&s_usc[tid][0]) = pusc;
+                v9p_cp_async_ca_16(&s_a[stage][wr0][sw_wc0], act_packed + a_row_off + k, load_a ? 16 : 0);
+                copy_scale(&s_gsc[stage][tid][0], gate_sc + sc_row_off + scale, 8);
+                copy_scale(&s_usc[stage][tid][0], up_sc + sc_row_off + scale, 8);
             }
             if (tid < 16) {
-                *reinterpret_cast<uint2*>(&s_asc[tid][0]) = pasc;
+                copy_scale(&s_asc[stage][tid][0], act_scales + asc_row_off + scale, load_asc ? 8 : 0);
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        };
+
+        stage_tile(0);
+        #pragma unroll 1
+        for (int kt = 0; kt < 16; ++kt) {
+            const int stage = kt & 1;
+            if (kt < 15) {
+                stage_tile(kt + 1);
+                asm volatile("cp.async.wait_group 1;" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
             }
             __syncthreads();
-
-            if (kt + 1 < 16) {
-                const size_t nk = (size_t)(kt + 1) * 64;
-                const size_t nks = (size_t)(kt + 1) * 8;
-                pg0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(gate_u8 + w0_row_off + nk));
-                pg1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(gate_u8 + w1_row_off + nk));
-                pu0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(up_u8 + w0_row_off + nk));
-                pu1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(up_u8 + w1_row_off + nk));
-                pa = load_a ? *reinterpret_cast<const uint4*>(act_packed + a_row_off + nk)
-                            : make_uint4(0u, 0u, 0u, 0u);
-                if (tid < 16) {
-                    pasc = load_asc ? *reinterpret_cast<const uint2*>(act_scales + asc_row_off + nks)
-                                    : make_uint2(0u, 0u);
-                }
-                if (tid < 64) {
-                    pgsc = *reinterpret_cast<const uint2*>(gate_sc + sc_row_off + nks);
-                    pusc = *reinterpret_cast<const uint2*>(up_sc + sc_row_off + nks);
-                }
-            }
 
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 const int bo = (ks << 5) + (t << 2);
                 const int so = ks << 2;
-                const uint32_t af0 = lds_b32_v26(&s_a[g][v26_swz64(g, bo)]);
-                const uint32_t af1 = lds_b32_v26(&s_a[g + 8][v26_swz64(g + 8, bo)]);
-                const uint32_t af2 = lds_b32_v26(&s_a[g][v26_swz64(g, bo + 16)]);
-                const uint32_t af3 = lds_b32_v26(&s_a[g + 8][v26_swz64(g + 8, bo + 16)]);
-                const uint32_t sfa = *reinterpret_cast<const uint32_t*>(&s_asc[g + ((t & 1) << 3)][so]);
+                const uint32_t af0 = lds_b32_v26(&s_a[stage][g][v26_swz64(g, bo)]);
+                const uint32_t af1 = lds_b32_v26(&s_a[stage][g + 8][v26_swz64(g + 8, bo)]);
+                const uint32_t af2 = lds_b32_v26(&s_a[stage][g][v26_swz64(g, bo + 16)]);
+                const uint32_t af3 = lds_b32_v26(&s_a[stage][g + 8][v26_swz64(g + 8, bo + 16)]);
+                const uint32_t sfa = *reinterpret_cast<const uint32_t*>(&s_asc[stage][g + ((t & 1) << 3)][so]);
                 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int n = (warp << 4) + (nt << 3) + g;
-                    const uint32_t gb0 = lds_b32_v26(&s_wg[n][v26_swz64(n, bo)]);
-                    const uint32_t gb1 = lds_b32_v26(&s_wg[n][v26_swz64(n, bo + 16)]);
-                    const uint32_t sfg = *reinterpret_cast<const uint32_t*>(&s_gsc[n][so]);
-                    const uint32_t ub0 = lds_b32_v26(&s_wu[n][v26_swz64(n, bo)]);
-                    const uint32_t ub1 = lds_b32_v26(&s_wu[n][v26_swz64(n, bo + 16)]);
-                    const uint32_t sfu = *reinterpret_cast<const uint32_t*>(&s_usc[n][so]);
+                    const uint32_t gb0 = lds_b32_v26(&s_wg[stage][n][v26_swz64(n, bo)]);
+                    const uint32_t gb1 = lds_b32_v26(&s_wg[stage][n][v26_swz64(n, bo + 16)]);
+                    const uint32_t sfg = *reinterpret_cast<const uint32_t*>(&s_gsc[stage][n][so]);
+                    const uint32_t ub0 = lds_b32_v26(&s_wu[stage][n][v26_swz64(n, bo)]);
+                    const uint32_t ub1 = lds_b32_v26(&s_wu[stage][n][v26_swz64(n, bo + 16)]);
+                    const uint32_t sfu = *reinterpret_cast<const uint32_t*>(&s_usc[stage][n][so]);
                     mma_nvfp4_m16n8k64_v26(af0, af1, af2, af3, gb0, gb1, sfa, sfg, g_acc[nt]);
                     mma_nvfp4_m16n8k64_v26(af0, af1, af2, af3, ub0, ub1, sfa, sfu, u_acc[nt]);
                 }
@@ -4010,8 +3783,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_gate_up_swiglu
             __syncthreads();
         }
 
-        // Fused SwiGLU + HW NVFP4 E2M1 quant + 8-byte uint2 packed mid_packed store.
-        const int blk_idx = (n_base >> 4) + warp; // 0..31 (16 cols per warp = 1 scale block)
+        const int blk_idx = (n_base >> 4) + warp;
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const int r = (half << 3) + g;
@@ -4035,22 +3807,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_gate_up_swiglu
             const float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
             const uint8_t b0 = live_r ? encode_e2m1x2_hw_sm120(sw0 * inv_sc, sw1 * inv_sc) : 0u;
             const uint8_t b1 = live_r ? encode_e2m1x2_hw_sm120(sw2 * inv_sc, sw3 * inv_sc) : 0u;
-            const int qbase = lane & ~3;
-            const uint32_t w0 = ((uint32_t)__shfl_sync(0xffffffffu, b0, qbase + 0))
-                              | ((uint32_t)__shfl_sync(0xffffffffu, b0, qbase + 1) << 8)
-                              | ((uint32_t)__shfl_sync(0xffffffffu, b0, qbase + 2) << 16)
-                              | ((uint32_t)__shfl_sync(0xffffffffu, b0, qbase + 3) << 24);
-            const uint32_t w1 = ((uint32_t)__shfl_sync(0xffffffffu, b1, qbase + 0))
-                              | ((uint32_t)__shfl_sync(0xffffffffu, b1, qbase + 1) << 8)
-                              | ((uint32_t)__shfl_sync(0xffffffffu, b1, qbase + 2) << 16)
-                              | ((uint32_t)__shfl_sync(0xffffffffu, b1, qbase + 3) << 24);
+            const uint32_t both = uint32_t(b0) | (uint32_t(b1) << 8);
+            const uint32_t pair = both | (__shfl_xor_sync(0xffffffffu, both, 1) << 16);
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, pair, 2);
+            const uint32_t w0 = __byte_perm(pair, other, 0x6420);
+            const uint32_t w1 = __byte_perm(pair, other, 0x7531);
             if (live_r && t == 0) {
                 const size_t dst_pk = (size_t)ts * 256 + (size_t)blk_idx * 8;
                 *reinterpret_cast<uint2*>(mid_packed + dst_pk) = make_uint2(w0, w1);
                 mid_scales[(size_t)ts * 32 + blk_idx] = sc_u8;
-                if (blk_idx == 0) {
-                    mid_gs[ts] = 1.0f;
-                }
             }
         }
         __syncthreads();
@@ -4059,48 +3824,43 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_gate_up_swiglu
     pdl_launch_dependents();
 }
 
-// V34-49: Persistent 128-thread M16 W4A4 down_proj + fused weighted reduce into block_out (B = 9..511).
-// Static SMEM: 5,952 B (fits 6 CTAs/SM), 0 spills, CUDA-Graph compatible.
-// Grid: (sm_count * 4, 1, 1), Block: (128, 1, 1).
-extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_down_reduce_m16_v34_sm120(
-    const uint8_t* __restrict__ down_u8,          // [256, 2048, 256] e2m1 (K = 512)
-    const uint8_t* __restrict__ down_sc,          // [256, 2048, 32] ue4m3
-    const float* __restrict__ down_ts,            // [256]
-    const int32_t* __restrict__ expert_counts,    // [256]
-    const int32_t* __restrict__ expert_offsets,   // [256]
-    int32_t* __restrict__ tile_offsets,           // [260] (M16 tiles + [257..258] atomic cursors)
-    const int32_t* __restrict__ sorted_tok_slot,  // [B * 8]
-    const float* __restrict__ topk_weights,       // [B * 8]
-    const uint8_t* __restrict__ mid_packed,       // [B * 8, 256] e2m1
-    const uint8_t* __restrict__ mid_scales,       // [B * 8, 32] ue4m3
-    const float* __restrict__ mid_gs,             // [B * 8]
-    float* __restrict__ block_out                 // [B, 2048] f32 (pre-seeded)
+extern "C" __global__ __launch_bounds__(128, 6) void moe_w4a4_tma_down_reduce_m16_v34_sm120(
+    const uint8_t* __restrict__ down_u8,
+    const uint8_t* __restrict__ down_sc,
+    const float* __restrict__ down_ts,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    int32_t* __restrict__ tile_offsets,
+    const int32_t* __restrict__ sorted_tok_slot,
+    const float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ mid_packed,
+    const uint8_t* __restrict__ mid_scales,
+    const float* __restrict__ mid_gs,
+    float* __restrict__ block_out
 ) {
-    __shared__ __align__(128) uint8_t s_a[16][64];     // 1,024 B
-    __shared__ __align__(128) uint8_t s_w[64][64];     // 4,096 B (XOR-swizzled)
-    __shared__ __align__(16) uint8_t s_asc[16][8];     //   128 B
-    __shared__ __align__(16) uint8_t s_wsc[64][8];     //   512 B
-    __shared__ __align__(16) int32_t s_tok[16];        //    64 B
-    __shared__ __align__(16) int32_t s_ts[16];         //    64 B
-    __shared__ __align__(16) float s_scale[16];        //    64 B
+    __shared__ __align__(128) uint8_t s_a[2][16][64];
+    __shared__ __align__(128) uint8_t s_w[2][64][64];
+    __shared__ __align__(16) uint8_t s_asc[2][16][8];
+    __shared__ __align__(16) uint8_t s_wsc[2][64][8];
+    __shared__ __align__(16) int32_t s_tok[16];
+    __shared__ __align__(16) int32_t s_ts[16];
+    __shared__ __align__(16) float s_scale[16];
 
     pdl_wait_primary();
 
     const int tid = threadIdx.x;
-    const int warp = tid >> 5;     // 0..3
+    const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int wr0 = tid >> 2;      // 0..31
-    const int wc = (tid & 3) << 4; // 0, 16, 32, 48
+    const int wr0 = tid >> 2;
+    const int wc = (tid & 3) << 4;
     const int sw_wc0 = v26_swz64(wr0, wc);
     const int sw_wc1 = v26_swz64(wr0 + 32, wc);
 
     const int total_tiles = tile_offsets[256];
-    const int total_work = total_tiles * 32; // 32 N-blocks of 64 cols = 2048
+    const int total_work = total_tiles * 32;
 
-    // Zero-atomic static grid-stride loop: every M16 down tile executes 4 K-tiles of m16n8k64,
-    // giving 100% 752-CTA utilization across all 188 SMs with zero atomic contention!
     for (int work = (int)blockIdx.x; work < total_work; work += (int)gridDim.x) {
         const int tile_id = work >> 5;
         const int nb = work & 31;
@@ -4119,7 +3879,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_down_reduce_m1
             const int ts = valid ? sorted_tok_slot[e_off + row0 + tid] : -1;
             s_ts[tid] = ts;
             s_tok[tid] = valid ? (ts >> 3) : -1;
-            s_scale[tid] = valid ? (mid_gs[ts] * d_ts * topk_weights[ts]) : 0.0f;
+            s_scale[tid] = valid ? (d_ts * topk_weights[ts]) : 0.0f;
         }
         __syncthreads();
 
@@ -4140,69 +3900,76 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_down_reduce_m1
         const int ts_asc = load_asc ? s_ts[tid] : -1;
         const size_t asc_row_off = (ts_asc >= 0) ? ((size_t)ts_asc * 32) : 0u;
 
-        // Always use L2::256B prefetching on down_proj weight tiles (K=512 = 256B/row = 1 single
-        // 256B L2 line! `ld_cs` evicted the remaining 192B after kt=0, causing 2-4x DRAM re-reads!).
-        uint4 pw0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + w0_row_off));
-        uint4 pw1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + w1_row_off));
-        uint4 pa = (ts_a >= 0) ? *reinterpret_cast<const uint4*>(mid_packed + a_row_off)
-                               : make_uint4(0u, 0u, 0u, 0u);
-        uint2 pasc = (ts_asc >= 0) ? *reinterpret_cast<const uint2*>(mid_scales + asc_row_off)
-                                   : make_uint2(0u, 0u);
-        uint2 pwsc = (tid < 64) ? *reinterpret_cast<const uint2*>(down_sc + sc_row_off)
-                                : make_uint2(0u, 0u);
-
-        // K = 512 -> 4 K-tiles of 128 elems.
-        #pragma unroll 1
-        for (int kt = 0; kt < 4; ++kt) {
-            *reinterpret_cast<uint4*>(&s_w[wr0][sw_wc0]) = pw0;
-            *reinterpret_cast<uint4*>(&s_w[wr0 + 32][sw_wc1]) = pw1;
+        const bool cache_w = (e_cnt > 16);
+        auto stage_tile = [&](int kt) {
+            const int st = kt & 1;
+            const size_t k = (size_t)kt * 64;
+            const size_t sc = (size_t)kt * 8;
+            auto copy_w = [&](void* dst, const uint8_t* src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1210)
+                *reinterpret_cast<uint4*>(dst) = ld_l2_normal_u4_sm120(reinterpret_cast<const uint4*>(src));
+#elif defined(QWEN4_L2_96MB_STREAM_EXPERTS)
+                if (cache_w) {
+                    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;"
+                        :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+                } else {
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                        :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+                }
+#else
+                asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;"
+                    :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+#endif
+            };
+            auto copy_s = [](void* dst, const uint8_t* src, int bytes) {
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
+                    :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src), "r"(bytes) : "memory");
+            };
+            copy_w(&s_w[st][wr0][sw_wc0], down_u8 + w0_row_off + k);
+            copy_w(&s_w[st][wr0 + 32][sw_wc1], down_u8 + w1_row_off + k);
             if (tid < 64) {
-                *reinterpret_cast<uint4*>(&s_a[wr0][sw_wc0]) = pa;
-                *reinterpret_cast<uint2*>(&s_wsc[tid][0]) = pwsc;
+                v9p_cp_async_ca_16(&s_a[st][wr0][sw_wc0], mid_packed + a_row_off + k, (ts_a >= 0) ? 16 : 0);
+                copy_s(&s_wsc[st][tid][0], down_sc + sc_row_off + sc, 8);
             }
             if (tid < 16) {
-                *reinterpret_cast<uint2*>(&s_asc[tid][0]) = pasc;
+                copy_s(&s_asc[st][tid][0], mid_scales + asc_row_off + sc, (ts_asc >= 0) ? 8 : 0);
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        };
+
+        stage_tile(0);
+        #pragma unroll 1
+        for (int kt = 0; kt < 4; ++kt) {
+            const int st = kt & 1;
+            if (kt < 3) {
+                stage_tile(kt + 1);
+                asm volatile("cp.async.wait_group 1;" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
             }
             __syncthreads();
-
-            if (kt + 1 < 4) {
-                const size_t nk = (size_t)(kt + 1) * 64;
-                const size_t nks = (size_t)(kt + 1) * 8;
-                pw0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + w0_row_off + nk));
-                pw1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + w1_row_off + nk));
-                pa = (ts_a >= 0) ? *reinterpret_cast<const uint4*>(mid_packed + a_row_off + nk)
-                                 : make_uint4(0u, 0u, 0u, 0u);
-                if (tid < 16) {
-                    pasc = (ts_asc >= 0) ? *reinterpret_cast<const uint2*>(mid_scales + asc_row_off + nks)
-                                         : make_uint2(0u, 0u);
-                }
-                if (tid < 64) {
-                    pwsc = *reinterpret_cast<const uint2*>(down_sc + sc_row_off + nks);
-                }
-            }
 
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 const int bo = (ks << 5) + (t << 2);
                 const int so = ks << 2;
-                const uint32_t af0 = lds_b32_v26(&s_a[g][v26_swz64(g, bo)]);
-                const uint32_t af1 = lds_b32_v26(&s_a[g + 8][v26_swz64(g + 8, bo)]);
-                const uint32_t af2 = lds_b32_v26(&s_a[g][v26_swz64(g, bo + 16)]);
-                const uint32_t af3 = lds_b32_v26(&s_a[g + 8][v26_swz64(g + 8, bo + 16)]);
-                const uint32_t sfa = *reinterpret_cast<const uint32_t*>(&s_asc[g + ((t & 1) << 3)][so]);
+                const uint32_t af0 = lds_b32_v26(&s_a[st][g][v26_swz64(g, bo)]);
+                const uint32_t af1 = lds_b32_v26(&s_a[st][g + 8][v26_swz64(g + 8, bo)]);
+                const uint32_t af2 = lds_b32_v26(&s_a[st][g][v26_swz64(g, bo + 16)]);
+                const uint32_t af3 = lds_b32_v26(&s_a[st][g + 8][v26_swz64(g + 8, bo + 16)]);
+                const uint32_t sfa = *reinterpret_cast<const uint32_t*>(&s_asc[st][g + ((t & 1) << 3)][so]);
                 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int n = (warp << 4) + (nt << 3) + g;
-                    const uint32_t b0 = lds_b32_v26(&s_w[n][v26_swz64(n, bo)]);
-                    const uint32_t b1 = lds_b32_v26(&s_w[n][v26_swz64(n, bo + 16)]);
-                    const uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_wsc[n][so]);
+                    const uint32_t b0 = lds_b32_v26(&s_w[st][n][v26_swz64(n, bo)]);
+                    const uint32_t b1 = lds_b32_v26(&s_w[st][n][v26_swz64(n, bo + 16)]);
+                    const uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_wsc[st][n][so]);
                     mma_nvfp4_m16n8k64_v26(af0, af1, af2, af3, b0, b1, sfa, sfb, acc[nt]);
                 }
             }
             __syncthreads();
         }
 
-        // Weighted scatter-add into block_out[tok, col].
         const int r_lo = g;
         const int r_hi = g + 8;
         const int tok_lo = s_tok[r_lo];
@@ -4213,12 +3980,26 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_down_reduce_m1
         for (int nt = 0; nt < 2; ++nt) {
             const int col0 = n_base + (warp << 4) + (nt << 3) + (t << 1);
             if (tok_lo >= 0) {
-                atomicAdd(&block_out[(size_t)tok_lo * 2048 + col0], acc[nt][0] * sc_lo);
-                atomicAdd(&block_out[(size_t)tok_lo * 2048 + col0 + 1], acc[nt][1] * sc_lo);
+                float* dst_lo = &block_out[(size_t)tok_lo * 2048 + col0];
+                const float v0 = acc[nt][0] * sc_lo;
+                const float v1 = acc[nt][1] * sc_lo;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+                asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};" :: "l"(dst_lo), "f"(v0), "f"(v1) : "memory");
+#else
+                atomicAdd(dst_lo, v0);
+                atomicAdd(dst_lo + 1, v1);
+#endif
             }
             if (tok_hi >= 0) {
-                atomicAdd(&block_out[(size_t)tok_hi * 2048 + col0], acc[nt][2] * sc_hi);
-                atomicAdd(&block_out[(size_t)tok_hi * 2048 + col0 + 1], acc[nt][3] * sc_hi);
+                float* dst_hi = &block_out[(size_t)tok_hi * 2048 + col0];
+                const float v2 = acc[nt][2] * sc_hi;
+                const float v3 = acc[nt][3] * sc_hi;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+                asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};" :: "l"(dst_hi), "f"(v2), "f"(v3) : "memory");
+#else
+                atomicAdd(dst_hi, v2);
+                atomicAdd(dst_hi + 1, v3);
+#endif
             }
         }
         __syncthreads();
@@ -4227,30 +4008,26 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_w4a4_tma_down_reduce_m1
     pdl_launch_dependents();
 }
 
-// 9. 188-SM Fused Shared Expert `gate_proj + up_proj + SwiGLU` Blackwell Native NVFP4 W4A4:
-//    Replaces 2x 4-CTA `cuBLASLt` launches + `swiglu_vec` (120 launches/step -> 40 launches/step)
-//    across all 40 MoE layers at `B = 16..512`, reading `x_packed` & `x_scales_128x4` ONCE.
-//    Grid: (N / 8 = 64, ceil(B / 16), 1), Block: (128, 1, 1). Requires N % 8 == 0, K % 128 == 0.
 extern "C" __global__ __launch_bounds__(128, 4) void fused_shared_gu_swiglu_w4a4_v36_sm120(
-    const uint8_t* __restrict__ wg_u8,           // [N, K/2] packed E2M1
-    const uint8_t* __restrict__ wg_sc,           // [N, K/16] row-major UE4M3
-    float gate_alpha,                            // gate_ts * act_ts
-    const uint8_t* __restrict__ wu_u8,           // [N, K/2] packed E2M1
-    const uint8_t* __restrict__ wu_sc,           // [N, K/16] row-major UE4M3
-    float up_alpha,                              // up_ts * act_ts
-    const uint8_t* __restrict__ x_packed,        // [B_pad, K/2] packed E2M1
-    const uint8_t* __restrict__ x_scales_128x4,  // cuBLASLt 128x4 swizzled UE4M3
-    float* __restrict__ y_f32,                   // [B, N] FP32 (silu(gate) * up)
+    const uint8_t* __restrict__ wg_u8,
+    const uint8_t* __restrict__ wg_sc,
+    float gate_alpha,
+    const uint8_t* __restrict__ wu_u8,
+    const uint8_t* __restrict__ wu_sc,
+    float up_alpha,
+    const uint8_t* __restrict__ x_packed,
+    const uint8_t* __restrict__ x_scales_128x4,
+    float* __restrict__ y_f32,
     int N,
     int K,
     int B
 ) {
-    __shared__ __align__(128) uint8_t s_a[4][16][64];
-    __shared__ __align__(128) uint8_t s_wg[4][8][64];
-    __shared__ __align__(128) uint8_t s_wu[4][8][64];
-    __shared__ __align__(16) uint8_t s_asc[4][16][8];
-    __shared__ __align__(16) uint8_t s_wsg[4][8][8];
-    __shared__ __align__(16) uint8_t s_wsu[4][8][8];
+    __shared__ __align__(128) uint8_t s_a[4][2][16][64];
+    __shared__ __align__(128) uint8_t s_wg[4][2][8][64];
+    __shared__ __align__(128) uint8_t s_wu[4][2][8][64];
+    __shared__ __align__(16) uint8_t s_asc[4][2][16][8];
+    __shared__ __align__(16) uint8_t s_wsg[4][2][8][8];
+    __shared__ __align__(16) uint8_t s_wsu[4][2][8][8];
     __shared__ __align__(16) float s_red[2][4][32][4];
 
     pdl_wait_primary();
@@ -4282,22 +4059,20 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_shared_gu_swiglu_w4a4
             + (size_t)((gr_sc & 127) >> 5) * 4)
         : 0u;
 
-    float acc_g[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float acc_u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-    #pragma unroll 1
-    for (int kt = warp; kt < num_k128; kt += 4) {
+    auto stage_tile = [&](int kt, int st) {
         const size_t kb = (size_t)(kt << 6);
         const size_t ks_off = (size_t)(kt << 3);
         const size_t tk0 = (size_t)(kt << 1);
-
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const int r = (p << 3) + g;
             const int gr = m0 + r;
-            *reinterpret_cast<uint4*>(&s_a[warp][r][v26_swz64(r, c)]) = (gr < B)
-                ? *reinterpret_cast<const uint4*>(x_packed + (size_t)gr * (size_t)k_bytes + kb + (size_t)c)
-                : make_uint4(0u, 0u, 0u, 0u);
+            const bool ok_a = (gr < B);
+            cp_async_cg_16b_l2_256b_zero_sm120a(
+                &s_a[warp][st][r][v26_swz64(r, c)],
+                ok_a ? (x_packed + (size_t)gr * (size_t)k_bytes + kb + (size_t)c) : x_packed,
+                ok_a
+            );
         }
         if (lane < 16) {
             uint32_t sc0 = 0u, sc1 = 0u;
@@ -4305,32 +4080,42 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_shared_gu_swiglu_w4a4
                 sc0 = *reinterpret_cast<const uint32_t*>(x_scales_128x4 + xsc_row_base + tk0 * 512u);
                 sc1 = *reinterpret_cast<const uint32_t*>(x_scales_128x4 + xsc_row_base + (tk0 + 1u) * 512u);
             }
-            *reinterpret_cast<uint32_t*>(&s_asc[warp][lane][0]) = sc0;
-            *reinterpret_cast<uint32_t*>(&s_asc[warp][lane][4]) = sc1;
+            *reinterpret_cast<uint32_t*>(&s_asc[warp][st][lane][0]) = sc0;
+            *reinterpret_cast<uint32_t*>(&s_asc[warp][st][lane][4]) = sc1;
         }
         {
-            const size_t w_off = (size_t)gn_w * (size_t)k_bytes + kb + (size_t)c;
-            const uint4* wgp = reinterpret_cast<const uint4*>(wg_u8 + w_off);
-            const uint4* wup = reinterpret_cast<const uint4*>(wu_u8 + w_off);
-#ifdef QWEN4_WIDE_L2_SM120A
-            const uint4 wgv = (gn_w < N) ? ld_l2_256b_u4_sm120(wgp) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 wuv = (gn_w < N) ? ld_l2_256b_u4_sm120(wup) : make_uint4(0u, 0u, 0u, 0u);
-#else
-            const uint4 wgv = (gn_w < N) ? __ldg(wgp) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 wuv = (gn_w < N) ? __ldg(wup) : make_uint4(0u, 0u, 0u, 0u);
-#endif
+            const bool ok_w = (gn_w < N);
+            const size_t w_off = ok_w ? ((size_t)gn_w * (size_t)k_bytes + kb + (size_t)c) : 0u;
             const int sw = v26_swz64(g, c);
-            *reinterpret_cast<uint4*>(&s_wg[warp][g][sw]) = wgv;
-            *reinterpret_cast<uint4*>(&s_wu[warp][g][sw]) = wuv;
+            cp_async_cg_16b_l2_256b_zero_sm120a(&s_wg[warp][st][g][sw], wg_u8 + w_off, ok_w);
+            cp_async_cg_16b_l2_256b_zero_sm120a(&s_wu[warp][st][g][sw], wu_u8 + w_off, ok_w);
         }
         if (lane < 8) {
-            const size_t ws_off = (size_t)gn_sc * (size_t)k_sc + ks_off;
-            *reinterpret_cast<uint2*>(&s_wsg[warp][lane][0]) = (gn_sc < N)
-                ? *reinterpret_cast<const uint2*>(wg_sc + ws_off)
-                : make_uint2(0u, 0u);
-            *reinterpret_cast<uint2*>(&s_wsu[warp][lane][0]) = (gn_sc < N)
-                ? *reinterpret_cast<const uint2*>(wu_sc + ws_off)
-                : make_uint2(0u, 0u);
+            const bool ok_ws = (gn_sc < N);
+            const size_t ws_off = ok_ws ? ((size_t)gn_sc * (size_t)k_sc + ks_off) : 0u;
+            cp_async_8_zfill_v26(&s_wsg[warp][st][lane][0], wg_sc + ws_off, ok_ws ? 8u : 0u);
+            cp_async_8_zfill_v26(&s_wsu[warp][st][lane][0], wu_sc + ws_off, ok_ws ? 8u : 0u);
+        }
+    };
+
+    float acc_g[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc_u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    if (warp < num_k128) {
+        stage_tile(warp, 0);
+        v9p_cp_async_commit();
+    }
+
+    int stage = 0;
+    #pragma unroll 1
+    for (int kt = warp; kt < num_k128; kt += 4) {
+        const bool has_next = (kt + 4 < num_k128);
+        if (has_next) {
+            stage_tile(kt + 4, stage ^ 1);
+            v9p_cp_async_commit();
+            v9p_cp_async_wait<1>();
+        } else {
+            v9p_cp_async_wait<0>();
         }
         __syncwarp();
 
@@ -4338,23 +4123,24 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_shared_gu_swiglu_w4a4
         for (int ks = 0; ks < 2; ++ks) {
             const int bo = (ks << 5) + (t << 2);
             const int so = ks << 2;
-            const uint32_t af0 = lds_b32_v26(&s_a[warp][g][v26_swz64(g, bo)]);
-            const uint32_t af1 = lds_b32_v26(&s_a[warp][g + 8][v26_swz64(g + 8, bo)]);
-            const uint32_t af2 = lds_b32_v26(&s_a[warp][g][v26_swz64(g, bo + 16)]);
-            const uint32_t af3 = lds_b32_v26(&s_a[warp][g + 8][v26_swz64(g + 8, bo + 16)]);
-            const uint32_t sfa = *reinterpret_cast<const uint32_t*>(&s_asc[warp][g + ((t & 1) << 3)][so]);
+            const uint32_t af0 = lds_b32_v26(&s_a[warp][stage][g][v26_swz64(g, bo)]);
+            const uint32_t af1 = lds_b32_v26(&s_a[warp][stage][g + 8][v26_swz64(g + 8, bo)]);
+            const uint32_t af2 = lds_b32_v26(&s_a[warp][stage][g][v26_swz64(g, bo + 16)]);
+            const uint32_t af3 = lds_b32_v26(&s_a[warp][stage][g + 8][v26_swz64(g + 8, bo + 16)]);
+            const uint32_t sfa = *reinterpret_cast<const uint32_t*>(&s_asc[warp][stage][g + ((t & 1) << 3)][so]);
             const int sw0 = v26_swz64(g, bo);
             const int sw1 = v26_swz64(g, bo + 16);
-            const uint32_t bg0 = lds_b32_v26(&s_wg[warp][g][sw0]);
-            const uint32_t bg1 = lds_b32_v26(&s_wg[warp][g][sw1]);
-            const uint32_t sfg = *reinterpret_cast<const uint32_t*>(&s_wsg[warp][g][so]);
-            const uint32_t bu0 = lds_b32_v26(&s_wu[warp][g][sw0]);
-            const uint32_t bu1 = lds_b32_v26(&s_wu[warp][g][sw1]);
-            const uint32_t sfu = *reinterpret_cast<const uint32_t*>(&s_wsu[warp][g][so]);
+            const uint32_t bg0 = lds_b32_v26(&s_wg[warp][stage][g][sw0]);
+            const uint32_t bg1 = lds_b32_v26(&s_wg[warp][stage][g][sw1]);
+            const uint32_t sfg = *reinterpret_cast<const uint32_t*>(&s_wsg[warp][stage][g][so]);
+            const uint32_t bu0 = lds_b32_v26(&s_wu[warp][stage][g][sw0]);
+            const uint32_t bu1 = lds_b32_v26(&s_wu[warp][stage][g][sw1]);
+            const uint32_t sfu = *reinterpret_cast<const uint32_t*>(&s_wsu[warp][stage][g][so]);
             mma_nvfp4_m16n8k64_v26(af0, af1, af2, af3, bg0, bg1, sfa, sfg, acc_g);
             mma_nvfp4_m16n8k64_v26(af0, af1, af2, af3, bu0, bu1, sfa, sfu, acc_u);
         }
         __syncwarp();
+        stage ^= 1;
     }
 
     #pragma unroll
@@ -4388,20 +4174,13 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_shared_gu_swiglu_w4a4
     pdl_launch_dependents();
 }
 
-// 9b. 188-SM Hardware W4A4 Gated Shared Expert `down_proj` (`shared_down_w4a4_gated_v36_sm120`):
-//     Exact 9-arg drop-in replacement for `shared_down_bf16_tc_gated_v34_sm120` at `M = 9..512`.
-//     Quantizes FP32 SwiGLU activations on-the-fly in SMEM with per-row dynamic scale `g_row`
-//     (zero clipping on SwiGLU spikes, zero extra DRAM passes!) and executes native Blackwell
-//     `mma_nvfp4_m16n8k64_v26` across 256+ CTAs (100% of 188 SMs vs 32-64 CTAs in v34 BF16,
-//     cutting 36.2 us -> ~5.5 us x 40 layers = -1.2 ms/round on JSON/Tool C=8 & C=16..64!).
-//     Grid: (N / 8, (M <= 64 ? 1 : ceil(M / 16)), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void shared_down_w4a4_gated_v36_sm120(
-    const uint8_t* __restrict__ w_packed,       // [N, K / 2] e2m1
-    const uint8_t* __restrict__ w_scales,       // [N, K / 16] ue4m3
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ w_scales,
     float tensor_scale,
-    const float* __restrict__ X,                // [M, K] f32
-    const float* __restrict__ sh_gate_scalar,   // [M] f32 (nullable)
-    float* __restrict__ Y,                      // [M, N] f32 (writes block_out directly!)
+    const float* __restrict__ X,
+    const float* __restrict__ sh_gate_scalar,
+    float* __restrict__ Y,
     int M,
     int N,
     int K
@@ -4430,8 +4209,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void shared_down_w4a4_gated_v36_
     const int g = lane >> 2;
     const int t = lane & 3;
     const int c = t << 4;
-    const int q_r0 = lane >> 3;   // 0..3 (4 rows at a time per warp)
-    const int q_blk = lane & 7;   // 0..7 (8 blocks of 16 floats = 128 floats/row)
+    const int q_r0 = lane >> 3;
+    const int q_blk = lane & 7;
 
     const int k_bytes = K >> 1;
     const int k_sc = K >> 4;
@@ -4448,26 +4227,48 @@ extern "C" __global__ __launch_bounds__(128, 4) void shared_down_w4a4_gated_v36_
         acc[mt][3] = 0.0f;
     }
 
-    #pragma unroll 1
-    for (int kt = warp; kt < num_k128; kt += 4) {
-        const size_t kb = (size_t)(kt << 6);
-        const size_t ks_off = (size_t)(kt << 3);
-
-        {
-            const uint4* wp = reinterpret_cast<const uint4*>(w_packed + (size_t)gn_w * (size_t)k_bytes + kb + (size_t)c);
+    uint4 p_w = make_uint4(0u, 0u, 0u, 0u);
+    uint2 p_wsc = make_uint2(0u, 0u);
+    if (warp < num_k128) {
+        const size_t kb0 = (size_t)(warp << 6);
+        const size_t ks0 = (size_t)(warp << 3);
+        const uint4* wp = reinterpret_cast<const uint4*>(w_packed + (size_t)gn_w * (size_t)k_bytes + kb0 + (size_t)c);
 #ifdef QWEN4_WIDE_L2_SM120A
-            const uint4 wv = (gn_w < N) ? ld_l2_256b_u4_sm120(wp) : make_uint4(0u, 0u, 0u, 0u);
+        p_w = (gn_w < N) ? ld_l2_256b_u4_sm120(wp) : make_uint4(0u, 0u, 0u, 0u);
 #else
-            const uint4 wv = (gn_w < N) ? __ldg(wp) : make_uint4(0u, 0u, 0u, 0u);
+        p_w = (gn_w < N) ? __ldg(wp) : make_uint4(0u, 0u, 0u, 0u);
 #endif
-            *reinterpret_cast<uint4*>(&s_w[warp][g][v26_swz64(g, c)]) = wv;
-        }
         if (lane < 8) {
-            *reinterpret_cast<uint2*>(&s_wsc[warp][lane][0]) = (gn_sc < N)
-                ? *reinterpret_cast<const uint2*>(w_scales + (size_t)gn_sc * (size_t)k_sc + ks_off)
+            p_wsc = (gn_sc < N)
+                ? *reinterpret_cast<const uint2*>(w_scales + (size_t)gn_sc * (size_t)k_sc + ks0)
                 : make_uint2(0u, 0u);
         }
+    }
+
+    #pragma unroll 1
+    for (int kt = warp; kt < num_k128; kt += 4) {
+        *reinterpret_cast<uint4*>(&s_w[warp][g][v26_swz64(g, c)]) = p_w;
+        if (lane < 8) {
+            *reinterpret_cast<uint2*>(&s_wsc[warp][lane][0]) = p_wsc;
+        }
         __syncwarp();
+
+        if (kt + 4 < num_k128) {
+            const int nkt = kt + 4;
+            const size_t nkb = (size_t)(nkt << 6);
+            const size_t nks = (size_t)(nkt << 3);
+            const uint4* nwp = reinterpret_cast<const uint4*>(w_packed + (size_t)gn_w * (size_t)k_bytes + nkb + (size_t)c);
+#ifdef QWEN4_WIDE_L2_SM120A
+            p_w = (gn_w < N) ? ld_l2_256b_u4_sm120(nwp) : make_uint4(0u, 0u, 0u, 0u);
+#else
+            p_w = (gn_w < N) ? __ldg(nwp) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+            if (lane < 8) {
+                p_wsc = (gn_sc < N)
+                    ? *reinterpret_cast<const uint2*>(w_scales + (size_t)gn_sc * (size_t)k_sc + nks)
+                    : make_uint2(0u, 0u);
+            }
+        }
 
         uint32_t b0_reg[2], b1_reg[2], sfb_reg[2];
         #pragma unroll
@@ -4505,7 +4306,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void shared_down_w4a4_gated_v36_
                     bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w))));
                     bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w))));
                 }
-                // All 32 lanes execute __shfl_xor_sync unconditionally (avoid warp deadlock when M % 4 != 0).
                 float rmax = bmax;
                 rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 4));
                 rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));

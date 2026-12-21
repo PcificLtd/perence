@@ -19,7 +19,6 @@ fn live_engine_config_resolves_rtx5090_and_gb10_profiles_and_overrides() {
 
     let rtx = cfg.resolve_runtime_settings(&HardwareProfile::rtx_5090());
     assert_eq!(rtx.kv_cache_dtype, KvCacheDType::FP8E4M3);
-    // Discrete >= 28 GiB cards (RTX 5090 / PRO 6000) prefill 2,048-token chunks.
     let rtx_profile = HardwareProfile::rtx_5090();
     assert_eq!(resolve_prefill_chunk(None, &rtx_profile, 32 << 30), 2048);
     assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::rtx_pro_6000(), 96 << 30), 2048);
@@ -30,11 +29,9 @@ fn live_engine_config_resolves_rtx5090_and_gb10_profiles_and_overrides() {
 
     let gb10 = cfg.resolve_runtime_settings(&HardwareProfile::gb10_spark());
     assert_eq!(gb10.kv_cache_dtype, KvCacheDType::FP8E4M3);
-    // GB10 unified memory defaults to FP8 KV and 2048-token prefill chunks.
     assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::gb10_spark(), 121 << 30), 2048);
     assert!(gb10.use_cuda_graphs);
     assert!(!gb10.pin_ssm_in_l2);
-    // Explicitly verify both host RAM policies rather than relying on macOS returning `None`.
     let expected_gb10_engram = resolve_engram_cache_policy(
         &HardwareProfile::gb10_spark(),
         effective_host_ram_for_engram(
@@ -100,8 +97,6 @@ fn cublaslt_nvfp4_abi_constants_and_struct_layouts_match_cuda_12_8_plus() {
     assert_eq!(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, 18);
     assert_eq!(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, 31);
     assert_eq!(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, 32);
-    // Official CUDA 12.8+/13.0 `cublasLtMatmulMatrixScale_t`:
-    // 0=SCALAR_32F, 1=VEC16_UE4M3, 2=VEC32_UE8M0, 3=OUTER_VEC_32F, 4=VEC128_32F.
     assert_eq!(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, 1);
     assert_eq!(CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, 1);
     assert_eq!(std::mem::size_of::<CublasLtMatmulAlgo>(), 64);
@@ -127,7 +122,6 @@ fn decode_graph_mode_selects_single_fp8_graph_for_b1_to_b8_and_bf16_fallback() {
         );
     }
 
-    // BF16 keeps 11-segment graph for B=1 and eager for B=2..8.
     assert_eq!(
         plan_decode_graph_mode(true, 1, KvCacheDType::BF16, true, true),
         DecodeGraphMode::SegmentedBf16B1
@@ -137,7 +131,6 @@ fn decode_graph_mode_selects_single_fp8_graph_for_b1_to_b8_and_bf16_fallback() {
         DecodeGraphMode::Eager
     );
 
-    // FP8 without devpos kernels falls back to segmented B=1 / eager B>1.
     assert_eq!(
         plan_decode_graph_mode(true, 1, KvCacheDType::FP8E4M3, false, true),
         DecodeGraphMode::SegmentedBf16B1
@@ -147,7 +140,6 @@ fn decode_graph_mode_selects_single_fp8_graph_for_b1_to_b8_and_bf16_fallback() {
         DecodeGraphMode::Eager
     );
 
-    // Disabled graphs or out-of-range batch sizes fall back to eager.
     assert_eq!(
         plan_decode_graph_mode(false, 1, KvCacheDType::FP8E4M3, true, true),
         DecodeGraphMode::Eager
@@ -164,11 +156,9 @@ fn decode_graph_mode_selects_single_fp8_graph_for_b1_to_b8_and_bf16_fallback() {
 
 #[test]
 fn sm120_splitk_pdl_and_cublaslt_act_scale_guard_tuning() {
-    // PDL is enabled exclusively on sm_120a (RTX 5090); GB10 sm_121a regressed -7.7% at C=1.
     assert!(should_enable_pdl(&HardwareProfile::rtx_5090()));
     assert!(!should_enable_pdl(&HardwareProfile::gb10_spark()));
 
-    // Safe activation tensor_scale avoids FP8 E4M3 underflow for small activations and guards invalid scales.
     let (act_ts, alpha) =
         nvfp4_prefill_act_tensor_scale(0.5).expect("valid positive weight tensor_scale");
     assert!(act_ts > 0.0 && act_ts < 1.0);
@@ -217,15 +207,12 @@ fn should_auto_enable_cublaslt_from_flat_header() {
         ],
         ..plain_header
     };
-    // Even with `swizzle_nvfp4_scales = false`, a loaded `.q4bin` containing `.nvfp4_scale_128x4`
-    // auto-enables `CublasLtNvfp4`.
     assert!(should_auto_enable_cublaslt_nvfp4(false, &swizzled_header));
     assert!(should_auto_enable_cublaslt_nvfp4(true, &swizzled_header));
 }
 
 #[test]
 fn hc_and_shared_fusion_selectors() {
-    // Fused HC norm + down NVFP4 B=1..=4 on sm_120a
     for b in 1..=4 {
         assert!(can_use_fused_hc_norm_down_nvfp4_b1(
             true, b, true, 256, 8192, true
@@ -247,7 +234,6 @@ fn hc_and_shared_fusion_selectors() {
         true, 1, true, 256, 8192, false
     ));
 
-    // Fused HC inject + combine (BF16 and FP8) B=1..=4 on sm_120a
     for b in 1..=4 {
         assert_eq!(
             select_hc_inject_combine_path(true, b, true, false, true, true),
@@ -282,7 +268,6 @@ fn hc_and_shared_fusion_selectors() {
 
 #[test]
 fn v6_mega_fusion_selectors_and_hc_ping_pong_parity() {
-    // 1. Mega-Fusion 1A: fused_router_and_shared_gate_up_v7_sm120 (B=1..=8).
     for b in 1..=8 {
         assert!(can_use_fused_router_and_shared_gate_up_sm120(
             true, b, true, true, true, true
@@ -310,7 +295,6 @@ fn v6_mega_fusion_selectors_and_hc_ping_pong_parity() {
         true, 1, true, true, true, false
     ));
 
-    // 2. Mega-Fusion 1B: fused_top8_and_shared_down_v7_sm120 (B=1..=8).
     for b in 1..=8 {
         assert!(can_use_fused_top8_and_shared_down_sm120(
             true, b, true, true, true, true
@@ -338,7 +322,6 @@ fn v6_mega_fusion_selectors_and_hc_ping_pong_parity() {
         true, 1, true, true, true, false
     ));
 
-    // 3. V7 4-block fused_hc_inject_rmsnorm_fp16_{bf16,fp8}_sm120 (B=1..=8).
     for b in 1..=8 {
         assert_eq!(
             select_hc_inject_rmsnorm_v7_path(true, b, true, false, true, true, true),
@@ -374,9 +357,6 @@ fn v6_mega_fusion_selectors_and_hc_ping_pong_parity() {
         None
     );
 
-    // 4. Ping-pong parity invariant across all 40 layers (with/without PLE and lm_head):
-    //    EVERY configuration MUST leave `hc_streams` in `HcBufSlot::Primary` at Layer-1 PLE,
-    //    at every full-attention midpoint, and after Layer 39 (+ optional final_hc) for MTP!
     for ple_active in [false, true] {
         for include_lm_head in [false, true] {
             let mut state = HcPingPongState::primary();
@@ -389,19 +369,15 @@ fn v6_mega_fusion_selectors_and_hc_ping_pong_parity() {
                 } else {
                     true
                 };
-                // Every layer starts in Primary.
                 assert_eq!(
                     state.slot,
                     HcBufSlot::Primary,
                     "layer {layer_idx} must start in Primary (ple={ple_active}, lm={include_lm_head})"
                 );
-                // Attn HC mix consumes any pending fused norm+down.
                 state.consume_hc_mix();
-                // Full-attn midpoint is always Primary with next_norm_down_done=false.
                 assert_eq!(state, HcPingPongState::primary());
 
                 if has_next_hc {
-                    // Paired flip: attn->mlp (Primary -> Alt), mlp mix, mlp->next (Alt -> Primary).
                     state.advance_fused_inject_norm_down();
                     assert_eq!(state.slot, HcBufSlot::Alt);
                     assert!(state.next_norm_down_done);
@@ -416,12 +392,10 @@ fn v6_mega_fusion_selectors_and_hc_ping_pong_parity() {
                     assert!(state.next_norm_down_done);
                     fused_boundaries += 1;
                 } else {
-                    // Unfused layer keeps Primary and leaves next_norm_down_done = false.
                     state.consume_hc_mix();
                     assert_eq!(state, HcPingPongState::primary());
                 }
 
-                // Layer-1 PLE runs right after Layer 0 and MUST see Primary with no pending norm+down!
                 if layer_idx == 0 && ple_active {
                     assert_eq!(state, HcPingPongState::primary());
                 }
@@ -470,7 +444,6 @@ fn v7_cublaslt_nvfp4_bucket_m_rounds_to_canonical_multiples_of_16() {
 
 #[test]
 fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
-    // 1. 68-byte decode control block packs 8 tokens + 8 positions + seq_pos.
     assert_eq!(DECODE_CTRL_BYTES, 68);
     assert_eq!(DECODE_CTRL_TOKS_BYTE_OFF, 0);
     assert_eq!(DECODE_CTRL_POS_BYTE_OFF, 32);
@@ -488,7 +461,6 @@ fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
     }
     assert_eq!(i32::from_le_bytes(packed[64..68].try_into().unwrap()), 999);
 
-    // 2. Single FP8 CUDA Graph covers B = 1..=8 and falls back to Eager for B = 9.
     for b in 1..=8 {
         assert_eq!(
             plan_decode_graph_mode(true, b, KvCacheDType::FP8E4M3, true, true),
@@ -517,7 +489,6 @@ fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
         9
     ));
 
-    // 3. Split-KV splits across B = 1..=8 saturate SMs without exceeding scratch.
     assert_eq!(decode_graph_splitkv_splits(1), 8);
     assert_eq!(decode_graph_splitkv_splits(2), 8);
     assert_eq!(decode_graph_splitkv_splits(3), 4);
@@ -526,7 +497,6 @@ fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
         assert_eq!(decode_graph_splitkv_splits(b), 2);
     }
 
-    // 4. V7 SMEM-staged GEMV selector covers B = 1..=8 + SmallNBatched.
     let all_caps = Nvfp4Fp16xCaps {
         has_f32_to_fp16: true,
         has_b1: true,
@@ -563,7 +533,6 @@ fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
         Some(Nvfp4Fp16xKernel::B8Exact)
     );
 
-    // 5. V11 MoE path dispatch by B: 1 -> DirectStreamingB1, 2..=8 -> DirectL2Batched (fallback GroupedFp16x if !has_direct_l2), 9+ -> GroupedPrefill.
     assert_eq!(
         select_moe_decode_path(true, 1, true, true, true, true),
         MoeDecodePath::DirectStreamingB1
@@ -585,7 +554,6 @@ fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
         MoeDecodePath::GroupedPrefill
     );
 
-    // 6. Unlocked b > 4 HC inject combine for prefill.
     assert_eq!(
         select_hc_inject_combine_path(true, 1024, true, false, true, true),
         HcInjectCombinePath::FusedBf16B1
@@ -595,7 +563,6 @@ fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
         HcInjectCombinePath::FusedFp8B1
     );
 
-    // 7. V7 4-block HC inject + RMSNorm + small_n_batched selector for B = 1..=8.
     for b in 1..=8 {
         assert_eq!(
             select_hc_inject_rmsnorm_v7_path(true, b, true, false, true, true, true),
@@ -613,7 +580,6 @@ fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
     }
     assert!(!can_use_fused_hc_up_mix_v7(true, 9, true));
 
-    // 8. Bit-exact PLE conv_state zero-rollback splice across all verify_b in 2..=8 and adv in 1..verify_b!
     let channels = 4usize;
     let pre: Vec<f32> = (0..channels * 9).map(|i| i as f32 + 1.0).collect();
     for verify_b in 2..=8 {
@@ -643,22 +609,18 @@ fn v7_b1_to_b8_decode_ctrl_graphs_kernels_and_moe_dispatch() {
 
 #[test]
 fn v8_cublaslt_nvfp4_bypass_for_shared_down_and_all_11_canonical_buckets() {
-    // Regular dense NVFP4 prefill (B >= 16, aligned N/K) allows cuBLASLt W4A4.
     assert!(can_use_cublaslt_nvfp4_for_dense(
         16, 2048, 512, true, true, true, 16
     ));
     assert!(can_use_cublaslt_nvfp4_for_dense(
         1024, 4096, 2048, true, true, true, 16
     ));
-    // `moe.shared_down_proj` MUST bypass fixed-scale W4A4 (`allow_cublaslt_nvfp4 = false`) so
-    // SwiGLU spikes > 65,504 are never clipped at 168.0.
     assert!(!can_use_cublaslt_nvfp4_for_dense(
         64, 2048, 512, false, true, true, 16
     ));
     assert!(!can_use_cublaslt_nvfp4_for_dense(
         1024, 2048, 512, false, true, true, 16
     ));
-    // Rejects B < 16, missing swizzled scales, missing cuBLASLt, or misaligned dims.
     assert!(!can_use_cublaslt_nvfp4_for_dense(
         8, 2048, 512, true, true, true, 16
     ));
@@ -686,7 +648,6 @@ fn v8_cublaslt_nvfp4_bypass_for_shared_down_and_all_11_canonical_buckets() {
 
 #[test]
 fn v11_kernel_selectors_and_env_config_parsers() {
-    // 1. lmhead_topk_b4 covers B = 3..=4.
     for b in [3, 4] {
         assert!(should_use_v11_lmhead_topk_b4(b, true));
         assert!(!should_use_v11_lmhead_topk_b4(b, false));
@@ -695,9 +656,7 @@ fn v11_kernel_selectors_and_env_config_parsers() {
         assert!(!should_use_v11_lmhead_topk_b4(b, true));
     }
 
-    // 3. QWEN4_MTP_STEPS env parser: V12 default 3, valid 1..=4, clamped to 1..=4.
     assert_eq!(DEFAULT_V12_MTP_STEPS, 3);
-    assert_eq!(DEFAULT_V11_MTP_STEPS, 3);
     assert_eq!(parse_mtp_steps_env(None), 3);
     assert_eq!(parse_mtp_steps_env(Some("")), 3);
     assert_eq!(parse_mtp_steps_env(Some("  ")), 3);
@@ -710,7 +669,6 @@ fn v11_kernel_selectors_and_env_config_parsers() {
     assert_eq!(parse_mtp_steps_env(Some("5")), 4);
     assert_eq!(parse_mtp_steps_env(Some("99")), 4);
 
-    // 4. QWEN4_MAX_PROSE_DRAFTS env parser: V12 default 4 (B <= 5), clamped to 1..=7.
     assert_eq!(parse_max_prose_drafts_env(None), 4);
     assert_eq!(parse_max_prose_drafts_env(Some("")), 4);
     assert_eq!(parse_max_prose_drafts_env(Some("0")), 1);
@@ -834,6 +792,7 @@ fn wave2a_prewarm_plan_puts_first_request_path_first_and_covers_every_graph() {
         &[
             StateBankUpload,
             CublasLtPlans,
+            QsaGraphs,
             StochasticGraph(1),
             StochasticGraph(4)
         ]
@@ -855,10 +814,8 @@ fn wave2a_prewarm_plan_puts_first_request_path_first_and_covers_every_graph() {
             "mtp {b}"
         );
     }
-    // 2 (StateBankUpload + CublasLtPlans) + 3 * MAX_DECODE_BATCH + 1 (VitPlans) + 5 (ConcurrentBucket).
-    assert_eq!(plan.len(), 2 + 3 * MAX_DECODE_BATCH + 6);
-    // Greedy B=1/B=4 follow the critical prefix before the long tail.
-    assert_eq!(&plan[4..6], &[GreedyGraph(1), GreedyGraph(4)]);
+    assert_eq!(plan.len(), 3 + 3 * MAX_DECODE_BATCH + 6);
+    assert_eq!(&plan[5..7], &[GreedyGraph(1), GreedyGraph(4)]);
 }
 
 #[test]
@@ -880,7 +837,6 @@ fn finish_fused_stoch_verify_is_opt_in_via_env_and_needs_kernel_and_b_le_8() {
 
 #[test]
 fn wave4b_gpu_topk_reduce_candidates_sample_like_raw_logits() {
-    // Raw top-32 logits of one row and their neutral (`T = 1`, no filter) softmax.
     let logits: Vec<f32> = (0..32).map(|i| 9.0 - 0.37 * i as f32).collect();
     let ids: Vec<i32> = (0..32).map(|i| 500 + 3 * i).collect();
     let max = logits[0];
@@ -889,7 +845,6 @@ fn wave4b_gpu_topk_reduce_candidates_sample_like_raw_logits() {
     let cands = gpu_topk_probs_to_candidates(&ids, &probs, 32);
     assert_eq!(cands.len(), 32);
     assert_eq!(cands[0].0, 500);
-    // Invalid / padded entries are dropped.
     assert_eq!(gpu_topk_probs_to_candidates(&ids, &probs, 3).len(), 3);
     let mut padded_ids = ids.clone();
     padded_ids[5] = -1;
@@ -967,8 +922,6 @@ fn wave5b_cublaslt_min_b_opens_b8_only_when_lowered_and_pads_into_a_16_row_buffe
     assert!(!can_use_cublaslt_nvfp4_for_dense(4, 2048, 512, true, true, true, 8));
     assert!(!can_use_cublaslt_nvfp4_for_dense(8, 2048, 512, false, true, true, 4));
     assert_eq!(cublaslt_nvfp4_bucket_m(8), 16);
-    // `B < 16` writes 16 padded rows, so it goes through the 16-row pad buffer and only
-    // the first `B` rows are copied out to `y`.
     assert!(cublaslt_y_needs_pad(8, cublaslt_nvfp4_bucket_m(8)));
     assert!(!cublaslt_y_needs_pad(16, 16));
     assert!(!cublaslt_y_needs_pad(32, 32));
@@ -976,8 +929,6 @@ fn wave5b_cublaslt_min_b_opens_b8_only_when_lowered_and_pads_into_a_16_row_buffe
     assert!(!cublaslt_pad_fits(16, CUBLASLT_PAD_Y_MAX_N + 16));
     assert!(!cublaslt_pad_fits(32, 1024));
     assert_eq!(CUBLASLT_PAD_Y_BYTES, 16 * CUBLASLT_PAD_Y_MAX_N * 4);
-    // Non-bucket dense batches >= 16 (e.g., C=15*8=120, C=31*8=248, tail prefill 385) must
-    // write straight into ScratchGpu without falling back to serial 8-row GEMVs.
     for b in [16, 24, 48, 120, 248, 360, 385, 1023, 1536, 2048] {
         let b_gemm = cublaslt_nvfp4_bucket_m(b);
         for n in [256, 512, 1024, 2048, 4096, 8192] {
@@ -1012,7 +963,6 @@ fn wave5b_v15_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     for (name, _) in abi {
         assert!(name.ends_with("_v15_sm120"), "{name}");
     }
-    // Once Wave 5A lands a kernel in the cubin source its parameter count must match.
     let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
@@ -1053,7 +1003,6 @@ fn wave6b_v16_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(V16_SHORTLIST_LMHEAD_TOPK_B8, abi[1].0);
     assert_eq!(V16_MOE_DOWN_BF16_SLOT, abi[2].0);
     assert_eq!(V16_MOE_REDUCE_BF16_SLOT, abi[3].0);
-    // Once Wave 6A lands a kernel in the cubin source its parameter count must match.
     let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
@@ -1061,8 +1010,6 @@ fn wave6b_v16_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
         }
     }
     assert_eq!(V16_SHORTLIST_LMHEAD_PARTIALS, 170);
-    // The Stage-2 reduce keeps its O(1) cursor-merge path only up to 256 partials, and the
-    // shared partial buffers hold 510 partials per row.
     const { assert!(V16_SHORTLIST_LMHEAD_PARTIALS <= 256) };
     assert_eq!(v16_dflash2_gemv_fp8_launch(2560), ((320, 1, 1), (256, 1, 1)));
     assert_eq!(v16_dflash2_gemv_fp8_launch(512), ((64, 1, 1), (256, 1, 1)));
@@ -1071,7 +1018,6 @@ fn wave6b_v16_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(v16_moe_down_bf16slot_launch(8), ((256, 64, 1), (256, 1, 1)));
     assert_eq!(v16_moe_down_bf16slot_launch(16), ((256, 128, 1), (256, 1, 1)));
     assert_eq!(v16_moe_reduce_bf16slot_launch(8), ((8, 8, 1), (256, 1, 1)));
-    // `[16, 8, 2048]` BF16 slots fit the existing `[16, 8, 2048]` f32 `slot_out` twice.
     assert_eq!(2 * (16 * 8 * 2048 * 2), 16 * 8 * 2048 * 4);
 }
 
@@ -1107,7 +1053,6 @@ fn wave6b_fp8_row_quantization_is_exact_e4m3_with_per_row_absmax_scales() {
         for (c, &w) in row.iter().enumerate() {
             let byte = q[r * k + c];
             assert_eq!(byte, qwen4_weights::f32_to_fp8_e4m3(w / scale), "row {r} col {c}");
-            // Independent arithmetic encoder agrees bit for bit.
             assert_eq!(byte, qwen4_kernels::encode_fp8_e4m3(w / scale), "row {r} col {c}");
             let deq = qwen4_weights::fp8_e4m3_to_f32(byte) * scale;
             let tol = (w.abs() / 16.0).max(scale * (1.0 / 1024.0));
@@ -1143,7 +1088,6 @@ fn wave6b_fp8_layout_covers_the_four_large_matrices_and_kv_is_a_qkv_view() {
     assert_eq!(kv.w_off, l0.qkv.w_off + 2048 * 2048);
     assert_eq!(kv.s_off, l0.qkv.s_off + 2048 * 4);
     assert_eq!((kv.n, kv.k), (DFLASH2_KV_ROWS, DFLASH2_HIDDEN));
-    // Matrices are packed back to back without overlap.
     let mut spans: Vec<(usize, usize)> = lay
         .layers
         .iter()
@@ -1180,7 +1124,6 @@ fn wave6b_compact_bf16_layout_drops_only_the_fp8_linears() {
     assert!(!dflash2_is_fp8_linear("layers.0.self_attn.k_norm.weight"));
     assert!(!dflash2_is_fp8_linear("layers.0.mlp_conv.kernel_projection.weight"));
     assert!(dflash2_is_fp8_linear("fc.weight"));
-    // Every kept tensor keeps its size and lands inside the compact buffer, contiguous.
     let mut cursor = 0;
     for c in &compact.copies {
         assert_eq!(c.dst, cursor, "{}", c.name);
@@ -1247,7 +1190,6 @@ fn wave7b_v17_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(V17_HC_DOWN_K8192_B8, abi[3].0);
     assert_eq!(V17_DFLASH2_GEMV_FP8_TC_B8, abi[4].0);
     assert_eq!(V17_TOP8_SHARED_DOWN, abi[5].0);
-    // Once Wave 7A lands a kernel in the cubin source its parameter count must match.
     let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
@@ -1255,10 +1197,8 @@ fn wave7b_v17_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
         }
     }
 
-    // 16 rows per 128-thread block.
     assert_eq!(v17_tc_gemv_launch(2048), ((128, 1, 1), (128, 1, 1)));
     assert_eq!(v17_tc_gemv_launch(2056), ((129, 1, 1), (128, 1, 1)));
-    // GDN 4-way: 16-row tiles for qkv / z, one block per `a` / `b` row.
     assert_eq!(
         v17_gdn_4way_tc_launch(8192, 4096, 32, 32),
         ((512 + 256 + 32 + 32, 1, 1), (128, 1, 1))
@@ -1267,17 +1207,14 @@ fn wave7b_v17_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
         v17_qkv_3way_tc_launch(8192, 512, 512),
         ((512 + 32 + 32, 1, 1), (128, 1, 1))
     );
-    // `hc.down`: 2 rows per 256-thread block.
     assert_eq!(v17_hc_down_launch(512), ((256, 1, 1), (256, 1, 1)));
     assert_eq!(v17_hc_down_launch(6), ((3, 1, 1), (256, 1, 1)));
-    // `b` router blocks + 128 shared-down blocks.
     assert_eq!(v17_top8_shared_down_launch(8), ((136, 1, 1), (128, 1, 1)));
     assert_eq!(v17_top8_shared_down_launch(2), ((130, 1, 1), (128, 1, 1)));
 }
 
 #[test]
 fn wave7b_v17_selection_predicates_follow_the_frozen_eligibility_rules() {
-    // Dense TC GEMV (`gdn_out_proj` / `full_attn_o_proj` `[2048, 4096]`).
     assert!(should_use_v17_tc_dense(tc(true, 2), true, 2, 2048, 4096, true));
     assert!(should_use_v17_tc_dense(tc(true, 2), true, 8, 2048, 4096, true));
     assert!(!should_use_v17_tc_dense(tc(true, 2), true, 1, 2048, 4096, true));
@@ -1289,7 +1226,6 @@ fn wave7b_v17_selection_predicates_follow_the_frozen_eligibility_rules() {
     assert!(!should_use_v17_tc_dense(tc(true, 2), false, 4, 2048, 4096, true), "sm_120 only");
     assert!(!should_use_v17_tc_dense(tc(true, 2), true, 4, 2048, 4096, false), "kernel missing");
 
-    // `hc.down` (`K = 8192`, small N), B = 1..=8.
     for b in 1..=8 {
         assert!(should_use_v17_hc_down(true, true, b, 8, 8192, true));
     }
@@ -1302,7 +1238,6 @@ fn wave7b_v17_selection_predicates_follow_the_frozen_eligibility_rules() {
     assert!(!should_use_v17_hc_down(true, false, 4, 8, 8192, true));
     assert!(!should_use_v17_hc_down(true, true, 4, 8, 8192, false));
 
-    // GDN 4-way conv: never for the multi-slot forward.
     assert!(should_use_v17_gdn_4way(tc(true, 2), true, 8, (8192, 4096), 2048, false, true));
     assert!(!should_use_v17_gdn_4way(tc(true, 2), true, 1, (8192, 4096), 2048, false, true));
     assert!(!should_use_v17_gdn_4way(tc(true, 2), true, 8, (8192, 4096), 2048, true, true));
@@ -1311,14 +1246,12 @@ fn wave7b_v17_selection_predicates_follow_the_frozen_eligibility_rules() {
     assert!(!should_use_v17_gdn_4way(tc(true, 2), true, 8, (8192, 4096), 2050, false, true));
     assert!(!should_use_v17_gdn_4way(tc(false, 2), true, 8, (8192, 4096), 2048, false, true));
 
-    // QKV 3-way.
     assert!(should_use_v17_qkv_3way(tc(true, 2), true, 5, (8192, 512, 512), 2048, true));
     assert!(!should_use_v17_qkv_3way(tc(true, 2), true, 1, (8192, 512, 512), 2048, true));
     assert!(!should_use_v17_qkv_3way(tc(true, 2), true, 5, (8192, 520, 512), 2048, true));
     assert!(!should_use_v17_qkv_3way(tc(true, 2), true, 5, (8192, 512, 512), 2050, true));
     assert!(!should_use_v17_qkv_3way(tc(true, 2), false, 5, (8192, 512, 512), 2048, true));
 
-    // DFlash2 FP8 TC GEMV: B = 1..=8, no `sm_120` gate.
     assert!(should_use_v17_dflash2_fp8(true, 1, 2560, 2048, true));
     assert!(should_use_v17_dflash2_fp8(true, 8, 2048, 6144, true));
     assert!(!should_use_v17_dflash2_fp8(true, 9, 2048, 6144, true));
@@ -1326,7 +1259,6 @@ fn wave7b_v17_selection_predicates_follow_the_frozen_eligibility_rules() {
     assert!(!should_use_v17_dflash2_fp8(false, 8, 2048, 2048, true));
     assert!(!should_use_v17_dflash2_fp8(true, 8, 2048, 2048, false));
 
-    // Top-8 + shared down.
     assert!(should_use_v17_top8_shared_down(tc(true, 2), true, 2, true));
     assert!(should_use_v17_top8_shared_down(tc(true, 2), true, 8, true));
     assert!(!should_use_v17_top8_shared_down(tc(true, 2), true, 1, true));
@@ -1389,9 +1321,7 @@ fn wave8b_v17_tc_min_b_defaults_to_5_and_rejects_out_of_range() {
         assert!(should_use_v17_top8_shared_down(tc(true, min_b), true, b, true));
     }
     assert!(!should_use_v17_tc_dense(tc(true, min_b), true, 9, 2048, 4096, true));
-    // `hc.down` V17 (2 rows / 256 threads, not m16n8k16) keeps B = 1..=8.
     assert!(should_use_v17_hc_down(true, true, 2, 256, 8192, true));
-    // `QWEN4_V17_TC_MIN_B=2` restores the V17 B = 2..=8 window.
     assert!(should_use_v17_tc_dense(tc(true, 2), true, 2, 2048, 4096, true));
 }
 
@@ -1414,7 +1344,6 @@ fn wave8b_v18_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(V18_DFLASH2_GEMV_BF16_TC_B8, abi[4].0);
     assert_eq!(V18_LMHEAD_TOPK_TC_B8, abi[5].0);
     assert_eq!(V18_SHORTLIST_LMHEAD_TOPK_TC_B8, abi[6].0);
-    // Once Wave 8A lands a kernel in the cubin source its parameter count must match.
     let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
@@ -1422,7 +1351,6 @@ fn wave8b_v18_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
         }
     }
 
-    // Scratch sizes: [8 split-K][8 rows][256] f32 partials, 16 per-tile done counters.
     assert_eq!(V18_HC_LOW_PARTIALS_BYTES, 65_536);
     assert_eq!(V18_HC_DOWN_DONE_BYTES, 64);
 
@@ -1433,7 +1361,6 @@ fn wave8b_v18_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(v18_top8_shared_down_launch(5), ((133, 1, 1), (128, 1, 1)));
     assert_eq!(v18_dflash2_gemv_bf16_launch(2048), ((128, 1, 1), (128, 1, 1)));
     assert_eq!(v18_dflash2_gemv_bf16_launch(2056), ((129, 1, 1), (128, 1, 1)));
-    // Partials per row must match what Stage-2 Top-K reduces.
     assert_eq!(v18_lmhead_topk_launch(), ((510, 1, 1), (128, 1, 1)));
     assert_eq!(v18_lmhead_topk_launch().0.0, V12_FULL_LMHEAD_TOPK_PARTIALS as u32);
     assert_eq!(v18_shortlist_lmhead_launch(), ((170, 1, 1), (128, 1, 1)));
@@ -1481,10 +1408,8 @@ fn wave9b_v19_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(V19_DFLASH2_GEMV_NVFP4_TC_B8, abi[3].0);
     assert_eq!(V19_DFLASH2_GATE_UP_SWIGLU_NVFP4_TC_B8, abi[4].0);
     assert_eq!(V19_DFLASH2_CONV_RMSNORM, abi[5].0);
-    // The GDN 4-way and lm_head kernels keep the ABI of the kernels they replace.
     assert_eq!(abi[1].1, 24);
     assert_eq!(abi[2].1, 10);
-    // Once Wave 9A lands a kernel in the cubin source its parameter count must match.
     let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
@@ -1496,7 +1421,6 @@ fn wave9b_v19_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(v19_moe_down_atomic_launch(8), ((128, 64, 1), (256, 1, 1)));
     assert_eq!(v19_moe_down_atomic_launch(16), ((128, 128, 1), (256, 1, 1)));
     assert_eq!(v19_moe_down_atomic_launch(17), ((128, 128, 1), (256, 1, 1)));
-    // GDN: 8192 / 16 + 4096 / 16 + 32 / 16 + 32 / 16 = 512 + 256 + 2 + 2.
     assert_eq!(v19_gdn_4way_tc_launch(8192, 4096, 32, 32), ((772, 1, 1), (128, 1, 1)));
     assert_eq!(v19_gdn_4way_tc_launch(8200, 4096, 33, 32), ((513 + 256 + 3 + 2, 1, 1), (128, 1, 1)));
     assert_eq!(v19_lmhead_topk_fast_launch(), ((510, 1, 1), (256, 1, 1)));
@@ -1522,7 +1446,6 @@ fn wave9b_v19_moe_fused_pair_needs_v18_router_v15_expert_major_and_the_tc_window
     assert!(!should_use_v19_moe_fused_pair(g, true, true, false, 8, true, false), "sm120");
     assert!(!should_use_v19_moe_fused_pair(g, true, true, true, 8, false, false), "both kernels");
     assert!(should_use_v19_moe_fused_pair(g, true, true, true, 8, true, true), "multi-slot enabled");
-    // `QWEN4_V17_TC_MIN_B=2` widens the window like every other TC kernel.
     assert!(should_use_v19_moe_fused_pair(tc(true, 2), true, true, true, 2, true, false));
 }
 
@@ -1543,14 +1466,12 @@ fn wave9b_v19_gdn_4way_and_lmhead_fast_predicates() {
     assert!(!should_use_v19_gdn_4way(g, true, 8, n, 2048, false, false), "kernel");
     assert!(!should_use_v19_gdn_4way(g, false, 8, n, 2048, false, true), "sm120");
     assert!(!should_use_v19_gdn_4way(tc(false, 5), true, 8, n, 2048, false, true), "v19");
-    // `QWEN4_V19_GDN` (default off) gates the V19 GDN 4-way on top of `QWEN4_V19`.
     assert!(should_use_v19_gdn_4way(v19_gdn_gate(g, true), true, 8, n, 2048, false, true));
     assert!(!should_use_v19_gdn_4way(v19_gdn_gate(g, false), true, 8, n, 2048, false, true), "v19_gdn");
     assert!(!should_use_v19_gdn_4way(v19_gdn_gate(tc(false, 5), true), true, 8, n, 2048, false, true));
     assert_eq!(v19_gdn_gate(tc(true, 2), true), tc(true, 2));
     assert_eq!(v19_gdn_gate(tc(true, 2), false), tc(false, 2));
 
-    // Stochastic verify only (`top_k = 32`) at `B = 5..=8`; greedy and `B = 2` / `B = 4` stay.
     for b in 5..=8 {
         assert!(should_use_v19_lmhead_fast(true, true, b, 32, false, true), "b = {b}");
         assert!(!should_use_v19_lmhead_fast(true, true, b, 1, false, true), "greedy b = {b}");
@@ -1566,7 +1487,6 @@ fn wave9b_v19_gdn_4way_and_lmhead_fast_predicates() {
 
 #[test]
 fn wave9b_quantize_rows_nvfp4_matches_the_reference_quantizer_bit_for_bit() {
-    // 37 rows: an uneven split across worker threads.
     let (rows, k) = (37usize, 64usize);
     let vals: Vec<f32> = (0..rows * k)
         .map(|i| {
@@ -1586,7 +1506,6 @@ fn wave9b_quantize_rows_nvfp4_matches_the_reference_quantizer_bit_for_bit() {
     assert_eq!(packed, reference.packed_weights);
     assert_eq!(scales, reference.block_scales);
 
-    // An all-zero matrix keeps tensor scale 1 and zero codes.
     let zeros = vec![0u8; 4 * 32 * 2];
     let (mut p, mut s) = (vec![0xFFu8; 4 * 16], vec![0xFFu8; 4 * 2]);
     assert_eq!(quantize_rows_nvfp4_into(&zeros, 32, &mut p, &mut s), 1.0);
@@ -1605,7 +1524,6 @@ fn wave10b_v20_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(V20_FULL_ATTN_DECODE_FP8_TC_B8, abi[1].0);
     assert_eq!(abi[0].1, 15);
     assert_eq!(abi[1].1, 13);
-    // Once Wave 10A lands a kernel in the cubin source its parameter count must match.
     let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
@@ -1621,7 +1539,6 @@ fn wave10b_v20_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     for b in 1..=8 {
         assert_eq!(v20_full_attn_tc_splits(b), 16, "b = {b}");
     }
-    // 2 KV heads x 16 splits x ceil(B / 2) row pairs: 128 blocks at B = 8, 96 at B = 5..6.
     assert_eq!(v20_full_attn_tc_launch(8, 16), ((2, 16, 4), (128, 1, 1)));
     assert_eq!(v20_full_attn_tc_launch(7, 16), ((2, 16, 4), (128, 1, 1)));
     assert_eq!(v20_full_attn_tc_launch(6, 16), ((2, 16, 3), (128, 1, 1)));
@@ -1659,7 +1576,6 @@ fn wave10b_moe_pair_selects_v20_parallel_router() {
     assert_eq!(select_moe_pair_top8(false, true), None);
     assert_eq!(select_moe_pair_top8(false, false), None);
 
-    // `v20_top8` is `select_moe_pair_top8(..) == Some(V20ParallelRouter)`.
     let g = tc(true, DEFAULT_V17_TC_MIN_B);
     for b in 5..=8 {
         assert!(should_use_v20_moe_fused_pair(true, g, true, true, true, b, false), "b = {b}");
@@ -1692,10 +1608,6 @@ fn wave10b_profile_fields_expose_v20_kernels_and_knobs() {
     assert_eq!(on["v19_gdn"], true);
     assert_eq!(on["v20_kernels_loaded"]["top8_groups_shared_down"], false);
 }
-
-// ========================================================================================
-// Wave 11B: V21 fused HC down + up_mix and three DFlash2 speedups.
-// ========================================================================================
 
 #[test]
 fn wave11b_knobs_default_on_and_the_master_gate_disables_every_v21_kernel() {
@@ -1745,7 +1657,6 @@ fn wave11b_v21_names_and_arg_counts_match_the_frozen_abi() {
     assert_eq!(V21_DFLASH2_ATTN_SLIDING_BF16_TC_B8, abi[1].0);
     assert_eq!(V21_SHORTLIST_LMHEAD_TOPK_FAST, abi[2].0);
     assert_eq!(V21_DFLASH2_CONV_PROJ_GROUPED_CONV, abi[3].0);
-    // Once Wave 11A lands a kernel in the cubin source its parameter count must match.
     let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
@@ -1758,7 +1669,6 @@ fn wave11b_v21_names_and_arg_counts_match_the_frozen_abi() {
 fn wave11b_v21_launch_geometry() {
     assert_eq!(v21_hc_down_up_mix_launch(), ((64, 1, 1), (128, 1, 1)));
     assert_eq!(V21_DFLASH2_SPLITKV_SPLITS, 16);
-    // 2 KV heads x 16 splits x 4 row pairs = 128 blocks at the 8-token block.
     assert_eq!(
         v21_dflash2_attn_tc_launch(DFLASH2_BLOCK_SIZE, V21_DFLASH2_SPLITKV_SPLITS as i32),
         ((2, 16, 4), (128, 1, 1))
@@ -1772,20 +1682,16 @@ fn wave11b_v21_launch_geometry() {
 
 #[test]
 fn wave11b_v21_buffers_fit_the_existing_scratch() {
-    // The 340 V21 shortlist partials fit `lmhead_partial_vals` / `_ids` (510 per row).
     const { assert!(V21_SHORTLIST_LMHEAD_PARTIALS as i32 <= V12_FULL_LMHEAD_TOPK_PARTIALS) };
     assert_eq!(dflash2_shortlist_stage1_partials(true), 340);
     assert_eq!(dflash2_shortlist_stage1_partials(false), V16_SHORTLIST_LMHEAD_PARTIALS as i32);
-    // DFlash2 split-KV partials hold 16 splits: `[8, 16, 16, 128]` + 2 x `[8, 16, 16]` f32.
     assert_eq!(DFLASH2_SPLITKV_OUT_F32S, 8 * 16 * 16 * 128);
     assert_eq!(DFLASH2_SPLITKV_ML_F32S, 8 * 16 * 16);
     const {
         assert!((DFLASH2_SPLITKV_OUT_F32S + 2 * DFLASH2_SPLITKV_ML_F32S) * 4 <= 1024 * 1024 + 16 * 1024);
     }
-    // `hc_low_fp16`: `[8, 256]` fp16 = 4 KiB; `hc_down_up_done`: 18 u32 = 72 B.
     assert_eq!(V21_HC_LOW_FP16_BYTES, 4096);
     assert_eq!(V21_HC_DOWN_UP_DONE_BYTES, 72);
-    // The fused kernel reuses the V18 `[8, 8, 256]` f32 split-K partials.
     assert_eq!(V18_HC_LOW_PARTIALS_BYTES, 8 * 8 * 256 * 4);
 }
 
@@ -1815,7 +1721,6 @@ fn wave11b_hc_state_defers_the_down_to_the_fused_v21_kernel() {
     assert!(st.take_v21_down_pending());
     assert!(st.consume_hc_mix(), "norm is done, so the block skips its own norm");
     assert!(!st.take_v21_down_pending(), "pending is consumed once");
-    // The V7 boundary never defers the down.
     st.advance_fused_inject_norm_down();
     assert!(!st.take_v21_down_pending());
 }
@@ -1889,9 +1794,6 @@ fn wave11b_target_hc_counts_never_double_count_the_fused_kernel() {
     assert_eq!(count(&split, "hc_down"), Some(80));
     assert_eq!(count(&split, "hc_down_up_mix"), Some(0));
     let fused = target_hc_component_counts(true);
-    // The 79 V7 inject boundaries (40 attention + 39 MLP exits; the last layer combines)
-    // each fold their `hc_down` and the next block's `hc_up_mix` into one launch. Exactly
-    // those launches move, so the rest of each estimate is unchanged.
     assert_eq!(count(&fused, "hc_down_up_mix"), Some(2 * qwen4_core::NUM_LAYERS - 1));
     assert_eq!(count(&fused, "hc_up_mix"), Some(81 - 79));
     assert_eq!(count(&fused, "hc_down"), Some(80 - 79));
@@ -1899,14 +1801,9 @@ fn wave11b_target_hc_counts_never_double_count_the_fused_kernel() {
     assert_eq!(launches(&split) - launches(&fused), 79, "-79 launches per decode step");
 }
 
-// ========================================================================================
-// Wave 12B (V22): FP8 DFlash2 `fc`, captured context ingest, pinned DFlash2 control.
-// ========================================================================================
-
 #[test]
 fn wave12b_fp8_layout_appends_fc_and_saves_20_96_mb_vs_bf16() {
     let lay = plan_dflash2_fp8_layout();
-    // `fc` packs after the 5 layers, so every layer offset is unchanged.
     assert_eq!(
         lay.fc,
         Dflash2Fp8Mat {
@@ -2054,7 +1951,7 @@ fn wave0b_profile_fields_report_hardware_scaling() {
     );
     assert_eq!(v["total_vram_mib"].as_f64(), Some(96.0 * 1024.0));
     assert_eq!(v["max_seq_len"], 131_072);
-    assert_eq!(v["sm_grid"]["full_lmhead_partials"], 564);
+    assert_eq!(v["sm_grid"]["full_lmhead_partials"], 376);
     assert_eq!(v["sm_grid"]["top8_shared_down_grid_x"], 188);
     assert_eq!(v["concurrent_pool_slots"], 64);
     assert_eq!(v["concurrent_pool_kv_pages"], 49_152);
@@ -2067,7 +1964,7 @@ fn wave0b_profile_fields_report_hardware_scaling() {
         None,
     );
     assert_eq!(off["sm_count"], 170);
-    assert_eq!(off["sm_grid"]["full_lmhead_partials"], 510);
+    assert_eq!(off["sm_grid"]["full_lmhead_partials"], 340);
     assert_eq!(off["concurrent_pool_slots"], 0);
     assert_eq!(off["concurrent_pool_kv_pages"], 0);
 }
@@ -2085,12 +1982,10 @@ fn wave1b2a_memcpy2d_abi_and_stage1_kernel_index_match_cuda() {
     assert_eq!(std::mem::offset_of!(CuMemcpy2D, dst_pitch), 104);
     assert_eq!(std::mem::offset_of!(CuMemcpy2D, width_in_bytes), 112);
     assert_eq!(std::mem::offset_of!(CuMemcpy2D, height), 120);
-    // Tap `j` of a `[8192, 3]` F32 conv state -> one contiguous `[8192]` history row.
     let c = CuMemcpy2D::device(0x2000, 4, 0x1000 + 8, 12, 4, 8192);
     assert_eq!((c.src_memory_type, c.dst_memory_type), (CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_DEVICE));
     assert_eq!((c.src_device, c.src_pitch, c.dst_device, c.dst_pitch), (0x1008, 12, 0x2000, 4));
     assert_eq!((c.width_in_bytes, c.height, c.src_host, c.dst_array), (4, 8192, 0, 0));
-    // Host block `[c = 2, 4 rows x 128 B]` scattered at a 11-row (1,408 B) device stride.
     let host = [0u8; 1024];
     let h = CuMemcpy2D::host_to_device(0x4000 + 7 * 128, 11 * 128, host.as_ptr(), 512, 512, 2);
     assert_eq!((h.src_memory_type, h.dst_memory_type), (CU_MEMORYTYPE_HOST, CU_MEMORYTYPE_DEVICE));
@@ -2115,7 +2010,6 @@ fn wave3c_v26_and_v27_abi_match_the_kernel_headers() {
         "full_attn_paged_fp8_qsa_sparse_verify_v26_sm120"
     );
     assert_eq!(V27_KERNEL_ABI[V27_GDN_PREP].0, "gdn_prefill_tc_chunk16_prep_v27_sm120");
-    // The fused lm_head writes exactly the Stage-1 partial layout the verify reads.
     assert_eq!(V27_LMHEAD_V_BLOCKS, CONCURRENT_SPEC_LMHEAD_BLOCKS);
 }
 
@@ -2160,10 +2054,6 @@ fn wave3c_profile_fields_report_loaded_kernels_switches_and_counters() {
     assert_eq!(f["interleaved_prefill_admissions"], 3);
 }
 
-// ========================================================================================
-// V28 (Wave 4A): BF16 TC shared_down, full-warp GDN recurrence.
-// ========================================================================================
-
 #[test]
 fn v28_kernel_abi_matches_cuh_headers() {
     let all: HashMap<String, usize> = wave3c_cuh_kernel_arg_counts(super::SM120_ALL_CUDA_SRC)
@@ -2174,9 +2064,7 @@ fn v28_kernel_abi_matches_cuh_headers() {
     }
     assert_eq!(V28_KERNEL_ABI[V28_SHARED_DOWN_BF16_TC], ("nvfp4_gemm_bf16_tc_v28_sm120", 8));
     assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR], ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12));
-    // The header's launch contract: (32, 4, 1) x (128, 1, 1), anything else returns early.
     assert_eq!(V28_GDN_RECUR_DIMS, ((32, 4, 1), (128, 1, 1)));
-    // `qwen4_sm120.cu` compiles both domain headers into the cubin the engine loads.
     let cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
     assert!(cu.contains("#include \"sm120/gemv_gemm.cuh\""));
     assert!(cu.contains("#include \"sm120/gdn.cuh\""));
@@ -2194,16 +2082,13 @@ fn v28_knobs_default_on_and_env_disables_cleanly() {
         ]);
         let k = Wave3cKnobs::from_lookup(|key| env.get(key).map(|v| v.to_string()));
         assert!(!k.v28_shared_down && !k.v28_w4a16_moe && !k.v28_gdn, "{off}");
-        // V28 switches never touch the V26 / V27 ones.
         assert!(k.qsa_sparse && k.v27_gdn_tc && k.v27_fused_lmhead);
         assert_eq!(k.w4a4_prefill_min_b, None);
     }
-    // Each env var disables exactly its own path.
     let only_gdn_off = Wave3cKnobs::from_lookup(|k| (k == "QWEN4_V28_GDN").then(|| "0".to_string()));
     assert!(only_gdn_off.v28_shared_down && only_gdn_off.v28_w4a16_moe);
     assert!(!only_gdn_off.v28_gdn);
 
-    // Resolution against the loaded kernels and `use_sm120`.
     let all = [true; 2];
     let on = V28Switches::resolve(&none, all, true, true);
     assert_eq!(on, V28Switches { shared_down: true, w4a16_moe: false, gdn: true });
@@ -2221,7 +2106,6 @@ fn v28_knobs_default_on_and_env_disables_cleanly() {
         V28Switches { shared_down: false, ..on }
     );
 
-    // Per-launch predicates.
     assert!(should_use_v28_shared_down(true, 2, 2048, 512));
     assert!(should_use_v28_shared_down(true, 8192, 2048, 512), "no 1024-row cap");
     assert!(!should_use_v28_shared_down(true, 1, 2048, 512), "decode keeps its fused path");
@@ -2233,7 +2117,6 @@ fn v28_knobs_default_on_and_env_disables_cleanly() {
     assert!(!should_use_v28_gdn(false, true, 1024));
     assert!(!should_use_v28_gdn(true, false, 1024), "raw y needs the RMSNorm gate after it");
 
-    // Profile fields.
     let mut loaded = [true; 2];
     loaded[V28_GDN_RECUR] = false;
     let f = wave3c_profile_fields(&Wave3cProfile {
@@ -2255,7 +2138,6 @@ fn qsa_score_grid_is_two_ctas_per_sm_within_the_score_scratch() {
         assert!((1..=QSA_SCORE_MAX_GRID).contains(&score_grid));
         assert_eq!(score_grid, (2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID));
     }
-    // 2 x 170 SMs = 340 CTAs covers the full RTX 5090 SM grid without artificial 128-CTA cap.
     assert_eq!(qsa_score_grid(170), 340);
 }
 
@@ -2265,7 +2147,6 @@ fn v28_dispatch_order_keeps_w4a4_first_and_v13_v9_v27_fallbacks() {
     let at = |needle: &str, from: usize| -> usize {
         from + engine[from..].find(needle).unwrap_or_else(|| panic!("missing `{needle}`"))
     };
-    // Every V28 kernel has a launch site (the index is the second argument of `launch_v28(`).
     let launched: Vec<&str> = engine
         .match_indices("launch_v28(\n")
         .filter_map(|(i, _)| engine[i..].lines().nth(2).map(str::trim))
@@ -2276,16 +2157,13 @@ fn v28_dispatch_order_keeps_w4a4_first_and_v13_v9_v27_fallbacks() {
     ] {
         assert!(launched.contains(&idx), "no launch_v28 of {idx}: {launched:?}");
     }
-    // shared_down: V28 BF16 TC first, then the no-W4A4 GEMV fallback.
     let moe = at("fn dispatch_moe_block(", 0);
     let v28_sd = at("launch_v28_shared_down_bf16_tc(", moe);
     let no_w4a4 = at("launch_dense_no_w4a4(", v28_sd);
     assert!(v28_sd < no_w4a4);
-    // Grouped prefill MoE: W4A4 (b >= min_b) first.
     let grouped = at("MoeDecodePath::GroupedPrefill => {", moe);
     let w4a4 = at("dispatch_moe_w4a4_prefill(", grouped);
     assert!(w4a4 > grouped);
-    // GDN: V28 inside the V27 chunk-16 block.
     let v27_block = at("should_use_v27_gdn_tc(b,", 0);
     let v28_gdn = at("should_use_v28_gdn(", v27_block);
     let v28_recur = at("V28_GDN_RECUR,", v27_block);
@@ -2295,7 +2173,6 @@ fn v28_dispatch_order_keeps_w4a4_first_and_v13_v9_v27_fallbacks() {
 #[test]
 fn verify_layer_profile_sums_stages_across_layers() {
     use VerifyLayerStage::*;
-    // Two layers: a GDN layer then a full-attention layer.
     let marks = [
         (Hc, 0.5),
         (GdnProj, 1.0),
@@ -2341,7 +2218,6 @@ fn l2_pin_report_is_zero_when_set_window_fails() {
 
 #[test]
 fn cublaslt_enabled_profile_requires_scales_and_handle() {
-    // b, n, k, allow, has_swizzled_scales, has_cublaslt, min_b
     assert!(can_use_cublaslt_nvfp4_for_dense(64, 2048, 2048, true, true, true, 16));
     assert!(!can_use_cublaslt_nvfp4_for_dense(64, 2048, 2048, true, false, true, 16));
     assert!(!can_use_cublaslt_nvfp4_for_dense(64, 2048, 2048, true, true, false, 16));
@@ -2410,9 +2286,6 @@ fn every_engine_kernel_name_exists_in_cu_sources() {
 
 #[test]
 fn wave3c_gdn_conv_hist_layer_offset_matches_the_v25_rollback_indexing() {
-    // `gdn_conv_rollback_all30_multi_slot_v25_sm120` reads
-    // `((layer * C + c) * (K + 3) + adv) * 8192` floats; V25-1 of layer `lin` writes slot `c`
-    // row `i` at `(c * (K + 3) + i) * 8192` past its layer base.
     let rollback = |layer: usize, c_total: usize, c: usize, k: usize, adv: usize| {
         ((layer * c_total + c) * (k + 3) + adv) * 8192 * 4
     };
@@ -2428,11 +2301,9 @@ fn wave3c_gdn_conv_hist_layer_offset_matches_the_v25_rollback_indexing() {
             }
         }
     }
-    // C = 2, K = 8, layer 1: 2 slots x 11 rows into the pool, not the 15-row worst case.
     assert_eq!(gdn_conv_hist_layer_offset_bytes(1, 2, 8), 2 * 11 * 8192 * 4);
     assert_ne!(gdn_conv_hist_layer_offset_bytes(1, 2, 8), 2 * CONCURRENT_SPEC_GDN_CONV_HIST_ROWS * 8192 * 4);
     assert_eq!(gdn_conv_hist_layer_offset_bytes(1, 2, 12), 2 * 15 * 8192 * 4);
-    // The whole `[30, C, K + 3, 8192]` packing fits the pool sized for 32 slots x K = 12.
     let lay = ConcurrentSpecLayout::new(32, qwen4_core::VOCAB_SIZE);
     assert_eq!(gdn_conv_hist_layer_offset_bytes(30, 32, 12), lay.gdn_conv_hist);
 }
@@ -2446,8 +2317,6 @@ fn w6e_qsa_multimodal_switch_indexes_image_chunks_without_gaps() {
     assert!(qsa_chunk_eligible(true, false));
     assert!(qsa_chunk_eligible(false, false));
     assert!(!qsa_chunk_eligible(false, true));
-    // Text, image, text chunks of one 6K prompt: with the switch on every chunk indexes
-    // contiguous positions, so `valid_len` never gaps and the chunks past 2K go sparse.
     let run = |qsa_multimodal: bool| {
         let mut valid_len = 0usize;
         let mut plans = Vec::new();
@@ -2464,13 +2333,8 @@ fn w6e_qsa_multimodal_switch_indexes_image_chunks_without_gaps() {
         (plans, valid_len)
     };
     assert_eq!(run(true), (vec![Some(false), Some(true), Some(true)], 6144));
-    // Off: the image chunk leaves a gap, so the text chunk after it stays dense too.
     assert_eq!(run(false), (vec![Some(false), None, None], 2048));
 }
-
-// ---------------------------------------------------------------------------------------
-// Track E2 (V29)
-// ---------------------------------------------------------------------------------------
 
 #[test]
 fn w6e_v30_abi_matches_the_kernel_header_and_its_predecessor_abis() {
@@ -2518,7 +2382,6 @@ fn v29_abi_matches_the_kernel_header() {
         V29_KERNEL_ABI[V29_DFLASH2_SHORTLIST_DYNLEN],
         ("dflash2_shortlist_lmhead_dynlen_v29_sm120", 11)
     );
-    // The wide HC kernel keeps the ABI of the V7 kernel it extends.
     assert_eq!(V29_KERNEL_ABI[V29_HC_INJECT_WIDE].1, 9);
     let src = super::SM120_ALL_CUDA_SRC;
     assert!(src.contains("#define V29_LM_VBLOCKS 32"));
@@ -2588,7 +2451,6 @@ fn v29_profile_fields_report_loaded_missing_and_enabled() {
 
 #[test]
 fn v29_dispatch_predicates_and_launch_shapes() {
-    // Shared gate: every b >= 2 forward (verify and 2K prefill), only the [1, 2048] gate.
     assert!(!should_use_v29_shared_gate(true, 1, 1, 2048));
     assert!(should_use_v29_shared_gate(true, 2, 1, 2048));
     assert!(should_use_v29_shared_gate(true, 2048, 1, 2048));
@@ -2597,7 +2459,6 @@ fn v29_dispatch_predicates_and_launch_shapes() {
     assert!(!should_use_v29_shared_gate(false, 16, 1, 2048));
     assert_eq!(v29_shared_gate_dims(2048), ((512, 1, 1), (128, 1, 1)));
     assert_eq!(v29_shared_gate_dims(9), ((3, 1, 1), (128, 1, 1)));
-    // Wide HC inject: B = 9..=2048; SIMT HC up-mix caps at 512 so 2K prefill uses cuBLASLt TC.
     assert!(!should_use_v29_hc_wide(true, 8));
     assert!(should_use_v29_hc_wide(true, 9));
     assert!(should_use_v29_hc_wide(true, 2048));
@@ -2612,12 +2473,10 @@ fn v29_dispatch_predicates_and_launch_shapes() {
     assert_eq!(v29_hc_up_mix_dims(9), ((256, 1, 1), (256, 1, 1)));
     assert_eq!(v29_hc_up_mix_dims(2048), ((256, 128, 1), (256, 1, 1)));
     assert_eq!(v29_hc_up_mix_dims(17), ((256, 2, 1), (256, 1, 1)));
-    // lm_head: 32 slices -> 384 CTAs at C = 32 x K = 12.
     assert_eq!(v29_lmhead_dims(384, V29_LMHEAD_V_BLOCKS), ((32, 12, 1), (128, 1, 1)));
     assert_eq!(v29_lmhead_dims(256, V29_LMHEAD_V_BLOCKS), ((32, 8, 1), (128, 1, 1)));
     assert_eq!(concurrent_verify_lmhead_blocks(true), 32);
     assert_eq!(concurrent_verify_lmhead_blocks(false), CONCURRENT_SPEC_LMHEAD_BLOCKS);
-    // The stage-1 scratch holds the widest layout.
     let lay = ConcurrentSpecLayout::new(32, qwen4_core::VOCAB_SIZE);
     assert!(lay.lmhead_stage1 >= lay.b_max * concurrent_verify_lmhead_blocks(true) * 32 * 4);
 }
@@ -2638,15 +2497,9 @@ fn verify_profile_arms_on_a_warmed_round() {
     assert!(!c32.fires(1, 32));
 }
 
-// ========================================================================================
-// Track W7-E: C = 16..32 engine (V30 dispatch, split-KV verify, graph cache, auto prefix
-// pins, stall-budget admission, KV OOM safety, per-slot speculation, thinking budgets).
-// ========================================================================================
-
 #[test]
 fn w7e_v30_switches_default_on_and_need_their_kernels() {
     let all = [true; 3];
-    // V30 experimental MoE/LM-head paths default off (opt-in via env) after RTX 5090 A/B.
     assert_eq!(V30Switches::resolve(|_| None, all, true, true), V30Switches::default());
     let all_on = |_: &str| Some("1".to_string());
     let on = V30Switches::resolve(all_on, all, true, true);
@@ -2704,8 +2557,6 @@ fn w7e_profile_fields_report_wave7_switches_and_counters() {
 
 #[test]
 fn area2_penalized_greedy_matches_full_sampler() {
-    // Tokens 0..31 score 0.5, token 32 scores 0.25 and is the only generated token: a
-    // presence penalty of -1 lifts it to 1.25, outside the raw top-32.
     let mut logits = vec![0.5f32; 40];
     logits[32] = 0.25;
     for l in &mut logits[33..] {
@@ -2716,7 +2567,6 @@ fn area2_penalized_greedy_matches_full_sampler() {
     let expected = TokenSampler::new(11).sample(&logits, &p, &generated);
     assert_eq!(expected, 32);
 
-    // Truncating raw scores first loses token 32 for good.
     let ids: Vec<i32> = (0..40).collect();
     let cands = merge_lmhead_topk_partials(&logits, &ids, 32);
     assert!(cands.iter().all(|c| c.0 != 32));
@@ -2729,12 +2579,10 @@ fn area2_penalized_greedy_matches_full_sampler() {
 #[test]
 fn v4_v30_lmhead_defaults_on_only_for_uma() {
     let all = [true; 3];
-    // GB10 unified memory defaults V30 64-row LM head ON (halves 286 MB vocab rereads on 237 GB/s bus).
     let uma = V30Switches::resolve_for_hardware(|_| None, all, true, true, true);
     assert!(uma.lmhead);
     assert!(!uma.moe_m16);
     assert!(!uma.gdn_2warp);
-    // Env opt-out still works on UMA.
     let uma_off = V30Switches::resolve_for_hardware(
         |k| (k == "QWEN4_V30_LMHEAD").then(|| "0".to_string()),
         all,
@@ -2743,15 +2591,12 @@ fn v4_v30_lmhead_defaults_on_only_for_uma() {
         true,
     );
     assert!(!uma_off.lmhead);
-    // Discrete RTX 5090 / RTX PRO 6000 keeps V29 default (V30 opt-in only).
     let discrete = V30Switches::resolve_for_hardware(|_| None, all, true, true, false);
     assert!(!discrete.lmhead);
 }
 
 #[test]
 fn v6_opus_review_gates_lru_and_v25_k1_vs_v13_numerical_parity() {
-    // 1. Hardware gate for V25 plain attention: default ON across sm_120 (UMA GB10 and
-    //    discrete Blackwell RTX 5090 / PRO 6000); `QWEN4_V25_PLAIN_ATTN=0` opts out.
     assert!(resolve_v25_plain_attn_for_hw(true, true, None));
     assert!(!resolve_v25_plain_attn_for_hw(true, true, Some("0")));
     assert!(resolve_v25_plain_attn_for_hw(true, false, None));
@@ -2759,19 +2604,15 @@ fn v6_opus_review_gates_lru_and_v25_k1_vs_v13_numerical_parity() {
     assert!(resolve_v25_plain_attn_for_hw(true, false, Some("1")));
     assert!(!resolve_v25_plain_attn_for_hw(false, true, Some("1")));
 
-    // 2. Bounded decode graph LRU cache evicts oldest key at capacity (prevents 32 GB OOM).
     let mut lru = std::collections::VecDeque::new();
     assert_eq!(lru_touch_decode_graph_key(&mut lru, (4usize, 1usize), 2), None);
     assert_eq!(lru_touch_decode_graph_key(&mut lru, (8, 4), 2), None);
-    // Touching (4, 1) refreshes it so (8, 4) becomes LRU and is evicted next.
     assert_eq!(lru_touch_decode_graph_key(&mut lru, (4, 1), 2), None);
     assert_eq!(lru_touch_decode_graph_key(&mut lru, (16, 2), 2), Some((8, 4)));
 
-    // 3. Exact CPU-reference numerical parity between V13 scalar paged decode (16 Q heads,
-    //    8:1 GQA, `len = base_len + 1`) and V25 GQA-8 Split-K at `K = 1` (`splits = 1` & `4`).
     let kv_len = 73usize;
     let base_len = kv_len - 1;
-    let head_dim = 16usize; // representative subspace matching exact online softmax math
+    let head_dim = 16usize;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
     let mut q = vec![0.0f32; 16 * head_dim];
     let mut gate = vec![0.0f32; 16 * head_dim];
@@ -2791,7 +2632,6 @@ fn v6_opus_review_gates_lru_and_v25_k1_vs_v13_numerical_parity() {
     }
     let sigmoid = |x: f32| 1.0f32 / (1.0f32 + (-x).exp());
 
-    // V13 scalar reference over 0..kv_len per query head.
     let mut out_v13 = vec![0.0f32; 16 * head_dim];
     for qh in 0..16 {
         let kvh = qh >> 3;
@@ -2817,7 +2657,6 @@ fn v6_opus_review_gates_lru_and_v25_k1_vs_v13_numerical_parity() {
         }
     }
 
-    // V25 GQA-8 Split-K reference with `K = 1`, `max_kv_len = base_len + 1`, `splits = 4`.
     let splits = 4usize;
     let max_kv_len = base_len + 1;
     assert_eq!(max_kv_len, kv_len);
@@ -2877,20 +2716,15 @@ fn v6_opus_review_gates_lru_and_v25_k1_vs_v13_numerical_parity() {
 
 #[test]
 fn lever6_qsa_score_grid_and_v31_moe_m64_and_workload_chunk() {
-    // QSA score grid scales past 128 on 170-SM RTX 5090 (340 CTAs = 2x SMs).
     assert_eq!(qsa_score_grid_for_sm(170, 4096), 256);
     assert_eq!(qsa_score_grid_for_sm(170, 8192), 340);
-    // Idle single-stream long prefill widens chunk to 4096 when VRAM allows; concurrent stays 1024.
     assert_eq!(workload_aware_prefill_chunk(0, 2048, 4096, 32_768), 4096);
     assert_eq!(workload_aware_prefill_chunk(8, 2048, 4096, 32_768), 1024);
-    // V31 BM=64 W4A4 prefill MoE activates for B >= 512 when loaded.
     assert!(!should_use_v31_moe_m64(true, 256, true));
     assert!(should_use_v31_moe_m64(true, 512, true));
     assert!(should_use_v31_moe_m64(true, 2048, true));
 }
 
-/// Standalone GB10 ViT microbenchmark comparing BF16 vs FP8 E4M3 (`CUBLASLT_MATMUL_DESC_FAST_ACCUM=1`)
-/// + `HOST_NUMA` VMM zero-copy input packing on 15 `1024x1024` images (61,440 patches / 15,360 visual tokens).
 #[cfg(feature = "cuda")]
 #[ignore]
 #[test]
@@ -2913,7 +2747,6 @@ fn gb10_live_vit_bf16_vs_fp8_proof() {
     .expect("qwen4_sm121a.cubin");
 
     let backend = Arc::new(CudaBackend::new(0).expect("CudaBackend::new(0)"));
-    // 15 synthetic 1024x1024 images -> 15 * 4096 = 61,440 patches -> 15,360 visual tokens.
     let num_images = 15usize;
     let imgs: Vec<PreprocessedImage> = (0..num_images)
         .map(|idx| {
@@ -2932,12 +2765,10 @@ fn gb10_live_vit_bf16_vs_fp8_proof() {
     let refs: Vec<&PreprocessedImage> = imgs.iter().collect();
 
     let bench = |mode_label: &str, fp8_flag: &str| -> (f64, Vec<f32>) {
-        // SAFETY: Single-threaded ignored test process.
         unsafe {
             std::env::set_var("QWEN4_VIT_FP8", fp8_flag);
         }
         let vit = VisionEncoderGpu::load(&backend, ckpt, cubin).expect("load VisionEncoderGpu");
-        // Warmup (fills cuBLAS/cuBLASLt heuristic caches).
         let (dev_out, _) = vit
             .encode_image_refs_to_device(&backend, &refs)
             .expect("warmup encode");
@@ -2991,7 +2822,6 @@ fn tdd_cuda_graph_capture_failure_is_per_key_not_global_kill_switch() {
         !fn_body.contains("self.use_cuda_graphs = false"),
         "single decode graph capture failure must never flip global self.use_cuda_graphs = false"
     );
-    // `lm_head` must be included in CublasLtPlans prewarm.
     let prewarm_start = src
         .find("macro_rules! push_unique_nvfp4 {")
         .expect("cublaslt prewarm");
@@ -3004,20 +2834,17 @@ fn tdd_cuda_graph_capture_failure_is_per_key_not_global_kill_switch() {
 
 #[test]
 fn v13_phase_a_qsa_tc_indexer_and_pair2_sparse_dispatch_and_grid_bounds() {
-    // 2-query-paired native FP8 m16n8k32 sparse attention activates for b >= 2 on sm120+.
     assert!(!should_use_v34_qsa_sparse_prefill_pair2(true, 1, true));
     assert!(should_use_v34_qsa_sparse_prefill_pair2(true, 2, true));
     assert!(should_use_v34_qsa_sparse_prefill_pair2(true, 2048, true));
     assert!(!should_use_v34_qsa_sparse_prefill_pair2(true, 2048, false));
     assert!(!should_use_v34_qsa_sparse_prefill_pair2(false, 2048, true));
 
-    // BF16 Tensor-Core 16-query QSA indexer activates for prefill chunks (b >= 16) on sm120+.
     assert!(!should_use_v34_qsa_score_topk_tc(true, 8, true));
     assert!(should_use_v34_qsa_score_topk_tc(true, 16, true));
     assert!(should_use_v34_qsa_score_topk_tc(true, 2048, true));
     assert!(!should_use_v34_qsa_score_topk_tc(true, 2048, false));
 
-    // Verify strict scratch memory-safety invariant across 8K, 16K, 40K, and 131K contexts.
     let max_blocks = 131_072usize / QSA_BLOCK_TOKENS;
     let score_u32_rows = qsa_score_scratch_rows(48);
     for max_pos in [8_191usize, 16_383, 39_877, 131_071] {
@@ -3031,7 +2858,6 @@ fn v13_phase_a_qsa_tc_indexer_and_pair2_sparse_dispatch_and_grid_bounds() {
             "overflow at max_pos={max_pos}: grid={grid} stride={stride}"
         );
     }
-    // On 48-SM GB10 at 16K and 40K, grid must saturate all 48 SMs.
     let (g16, _) = qsa_tc_score_grid_and_stride(48, 2048, 16_383, max_blocks, score_u32_rows);
     let (g40, _) = qsa_tc_score_grid_and_stride(48, 2048, 39_877, max_blocks, score_u32_rows);
     assert!(g16 >= 48, "16K grid {g16} should saturate 48 SMs");
@@ -3040,35 +2866,29 @@ fn v13_phase_a_qsa_tc_indexer_and_pair2_sparse_dispatch_and_grid_bounds() {
 
 #[test]
 fn v15_b1_bf16_hc_unbypassed_for_piecewise_nonple_and_verify() {
-    // Entry decision applies uniformly to eager, piecewise (32..1024), non-PLE, and verify.
     assert!(!should_enter_v34_bf16_hc_after_layer0(true, 31, true, false, true, true));
     for b in [32, 64, 128, 180, 256, 512, 1024, 2048] {
         assert!(should_enter_v34_bf16_hc_after_layer0(true, b, true, false, true, true));
     }
-    // Blocked when fuse_into_final_hc is set, sm120/kernels missing, or wide_v29 ineligible.
     assert!(!should_enter_v34_bf16_hc_after_layer0(true, 256, true, true, true, true));
     assert!(!should_enter_v34_bf16_hc_after_layer0(false, 256, true, false, true, true));
     assert!(!should_enter_v34_bf16_hc_after_layer0(true, 256, false, false, true, true));
     assert!(!should_enter_v34_bf16_hc_after_layer0(true, 256, true, false, true, false));
 
-    // Layer 0 MUST skip FP32 next_hc when entering BF16 HC even when !ple_active!
     assert!(!should_skip_layer0_next_hc(false, false));
     assert!(should_skip_layer0_next_hc(true, false));
     assert!(should_skip_layer0_next_hc(false, true));
     assert!(should_skip_layer0_next_hc(true, true));
 
-    // Layer 39 in spec verify MUST exit BF16 HC back to FP32 hc_streams before final_hc.
     assert!(!should_exit_bf16_hc_before_final(false));
     assert!(should_exit_bf16_hc_before_final(true));
 }
 
 #[test]
 fn v15_b1_hc_mix_bf16_fused_quant_m_pad_and_reuse() {
-    // Without fused quant, grid_x = b and m_pad = b.
     assert_eq!(hc_mix_bf16_quant_launch_dims(180, None), (180, 180));
     assert_eq!(hc_mix_bf16_quant_launch_dims(2048, None), (2048, 2048));
 
-    // With fused quant, grid_x MUST be pad128(b_gemm) so padded scale rows are zeroed!
     let b180_gemm = cublaslt_nvfp4_bucket_m(180);
     let (grid_180, mpad_180) = hc_mix_bf16_quant_launch_dims(180, Some(b180_gemm));
     assert_eq!(mpad_180, b180_gemm);
@@ -3082,7 +2902,6 @@ fn v15_b1_hc_mix_bf16_fused_quant_m_pad_and_reuse() {
     assert_eq!(grid_1903 % 128, 0);
     assert!(grid_1903 as i32 >= b1903_gemm);
 
-    // Buffer fit checks for K = HIDDEN_SIZE (2048): packed = b_gemm * 1024, scales = pad128(b_gemm) * 128.
     assert!(hc_mix_bf16_quant_buffers_fit(180, b180_gemm, 2048, 2048 * 1024, 2048 * 128));
     assert!(hc_mix_bf16_quant_buffers_fit(2048, 2048, 2048, 2048 * 1024, 2048 * 128));
     assert!(!hc_mix_bf16_quant_buffers_fit(8, 16, 2048, 2048 * 1024, 2048 * 128));
@@ -3092,13 +2911,11 @@ fn v15_b1_hc_mix_bf16_fused_quant_m_pad_and_reuse() {
 
 #[test]
 fn v15_b1_gdn_in_proj_ab_single_bf16_convert_or_stacked() {
-    // Shared single f32_to_bf16_vec + two cuBLAS BF16 GEMMs fires for b >= 8 with cuBLAS + BF16 a/b.
     assert!(!should_share_gdn_ab_bf16_convert(1, true, true, true, 2048, 2048));
     assert!(!should_share_gdn_ab_bf16_convert(7, true, true, true, 2048, 2048));
     assert!(should_share_gdn_ab_bf16_convert(8, true, true, true, 2048, 2048));
     assert!(should_share_gdn_ab_bf16_convert(180, true, true, true, 2048, 2048));
     assert!(should_share_gdn_ab_bf16_convert(2048, true, true, true, 2048, 2048));
-    // Disabled without cuBLAS, with non-BF16 weight, or mismatched/zero K.
     assert!(!should_share_gdn_ab_bf16_convert(2048, false, true, true, 2048, 2048));
     assert!(!should_share_gdn_ab_bf16_convert(2048, true, false, true, 2048, 2048));
     assert!(!should_share_gdn_ab_bf16_convert(2048, true, true, false, 2048, 2048));
@@ -3107,20 +2924,16 @@ fn v15_b1_gdn_in_proj_ab_single_bf16_convert_or_stacked() {
 
 #[test]
 fn v15_b2_hc_mix_multi_outputs_and_moe_x_in_skip() {
-    // Skip 16 MiB F32 s.x_in write only when multi-output kernel is loaded AND all
-    // downstream consumers read BF16/NVFP4/sh_gate_scalar directly.
     assert!(hc_mix_multi_should_skip_f32_out(true, true));
     assert!(!hc_mix_multi_should_skip_f32_out(false, true));
     assert!(!hc_mix_multi_should_skip_f32_out(true, false));
 
-    // Routed W4A4 TMA MoE reuses act_nvfp4_packed + linear scales/gs emitted by hc_mix_multi.
     assert!(should_reuse_hc_nvfp4_for_moe_routed(true, true, true, true));
     assert!(!should_reuse_hc_nvfp4_for_moe_routed(false, true, true, true));
     assert!(!should_reuse_hc_nvfp4_for_moe_routed(true, false, true, true));
     assert!(!should_reuse_hc_nvfp4_for_moe_routed(true, true, false, true));
     assert!(!should_reuse_hc_nvfp4_for_moe_routed(true, true, true, false));
 
-    // QSA index_qk_proj and MoE router_gate reuse x_bf16_tmp directly when b >= 8 + cuBLAS + BF16.
     assert!(should_use_hc_bf16_for_qsa_indexer(128, true, true, true));
     assert!(should_use_hc_bf16_for_qsa_indexer(2048, true, true, true));
     assert!(!should_use_hc_bf16_for_qsa_indexer(7, true, true, true));
@@ -3135,8 +2948,6 @@ fn v15_b2_hc_mix_multi_outputs_and_moe_x_in_skip() {
 
 #[test]
 fn v15_b2_shared_down_gated_epilogue_skips_sh_out_seed() {
-    // Direct gated shared_down -> block_out fires only when V34 TMA MoE will atomicAdd onto
-    // block_out and V28 shared_down geometry (N=2048, K=512, B>=2) holds.
     assert!(should_use_v34_shared_down_gated_direct(true, true, 128, true, 2048, 512, true));
     assert!(should_use_v34_shared_down_gated_direct(true, true, 2048, true, 2048, 512, true));
     assert!(!should_use_v34_shared_down_gated_direct(true, true, 1, true, 2048, 512, true));
@@ -3145,15 +2956,12 @@ fn v15_b2_shared_down_gated_epilogue_skips_sh_out_seed() {
     assert!(!should_use_v34_shared_down_gated_direct(true, true, 2048, true, 2048, 512, false));
     assert!(!should_use_v34_shared_down_gated_direct(false, true, 2048, true, 2048, 512, true));
 
-    // When block_out is pre-seeded by shared_down_bf16_tc_gated_v34_sm120, V34_MOE_TMA_GATE_UP_QUANT
-    // receives (0, 0) for (sh_out, sh_gate_scalar) so it skips reading s.sh_out and overwriting block_out.
     assert_eq!(v34_tma_moe_seed_ptrs(true, 0x1000, 0x2000), (0, 0));
     assert_eq!(v34_tma_moe_seed_ptrs(false, 0x1000, 0x2000), (0x1000, 0x2000));
 }
 
 #[test]
 fn v15_b2_hc_silu_div4_quant_dispatch_and_pad() {
-    // 4 rows per 128-thread CTA, padded to multiple of 128 rows for cuBLASLt 128x4 swizzle.
     assert_eq!(hc_silu_div4_quant_launch_dims(128, 128), (32, 128));
     assert_eq!(hc_silu_div4_quant_launch_dims(2048, 2048), (512, 2048));
     let b180_gemm = cublaslt_nvfp4_bucket_m(180);
@@ -3162,7 +2970,6 @@ fn v15_b2_hc_silu_div4_quant_dispatch_and_pad() {
     assert_eq!((grid_180 * 4) % 128, 0);
     assert!((grid_180 * 4) as i32 >= b180_gemm);
 
-    // Buffer fit checks for K = HC_LOWRANK (256): packed = b_gemm * 128, scales = pad128(b_gemm) * 16.
     assert!(hc_silu_div4_quant_buffers_fit(180, b180_gemm, 2048, 2048 * 128, 2048 * 16));
     assert!(hc_silu_div4_quant_buffers_fit(2048, 2048, 2048, 2048 * 128, 2048 * 16));
     assert!(!hc_silu_div4_quant_buffers_fit(8, 16, 2048, 2048 * 128, 2048 * 16));
@@ -3284,37 +3091,31 @@ fn v15_b5_deferred_gdn_replay_state_machine_and_flush_on_plain_or_finish() {
     let mut tracker = DeferredGdnReplayTracker::new(8);
     let mut ssm_bank = vec![0u8; 8];
 
-    // Round 1: slots [0, 1, 2], all start clean -> prev_adv = [0, 0, 0].
     let (prev_adv, prev_bank, out_bank) = tracker.prepare_round(&[0, 1, 2]);
     assert_eq!(prev_adv, vec![0, 0, 0]);
     assert_eq!(prev_bank, vec![0, 0, 0]);
     assert_eq!(out_bank, vec![0, 0, 0]);
-    // Slot 0 accepts all K=8 (flips bank, clean); Slot 1 accepts 3 (<8, deferred); Slot 2 accepts 5 (<8, deferred).
     tracker.finish_round(&[0, 1, 2], &out_bank, &[8, 3, 5], 8, &mut ssm_bank);
     assert_eq!(ssm_bank[0], 1);
     assert_eq!(ssm_bank[1], 0);
     assert_eq!(ssm_bank[2], 0);
     assert_eq!(tracker.dirty_slots_in(&[0, 1, 2]), vec![(1, 3, 0), (2, 5, 0)]);
 
-    // Round 2: slot 0 finished, slots reordered [2, 1] -> each reads its own prev_adv and writes opposite bank!
     let (prev_adv2, prev_bank2, out_bank2) = tracker.prepare_round(&[2, 1]);
     assert_eq!(prev_adv2, vec![5, 3]);
     assert_eq!(prev_bank2, vec![0, 0]);
     assert_eq!(out_bank2, vec![1, 1], "must ping-pong to opposite bank when prev_adv > 0");
-    // Slot 2 accepts all K=8 (flips bank, clean); Slot 1 accepts 2 (<8, stays deferred on bank 1).
     tracker.finish_round(&[2, 1], &out_bank2, &[8, 2], 8, &mut ssm_bank);
     assert_eq!(ssm_bank[2], 1);
     assert_eq!(ssm_bank[1], 0);
     assert_eq!(tracker.dirty_slots_in(&[1, 2]), vec![(1, 2, 1)]);
 
-    // Transition slot 1 to plain decode -> explicit flush flips its bank and clears pending!
     let dirty = tracker.dirty_slots_in(&[1, 2]);
     assert_eq!(dirty, vec![(1, 2, 1)]);
     tracker.mark_flushed(&[1], &mut ssm_bank);
     assert_eq!(ssm_bank[1], 1);
     assert!(tracker.dirty_slots_in(&[1, 2]).is_empty());
 
-    // Partial accept followed by finish/evict clears pending state cleanly.
     let (_, _, out_bank3) = tracker.prepare_round(&[1]);
     tracker.finish_round(&[1], &out_bank3, &[4], 8, &mut ssm_bank);
     assert_eq!(tracker.dirty_slots_in(&[1]).len(), 1);
@@ -3351,7 +3152,6 @@ fn v15_b5_moe_m16_3launch_dispatch_range_9_to_511() {
 }
 #[test]
 fn v15_b9a_mixed_gdn_bf16_deep_and_mixed_full_attn_qsa_gates() {
-    // Wave 9A: MixedGdn unlocks V34 BF16 deep GDN whenever total_b >= 128 and p_rows >= 16.
     assert!(should_use_v34_mixed_gdn_bf16_deep(true, 256, 244, true, true));
     assert!(should_use_v34_mixed_gdn_bf16_deep(true, 128, 16, true, true));
     assert!(!should_use_v34_mixed_gdn_bf16_deep(true, 128, 15, true, true));
@@ -3359,14 +3159,12 @@ fn v15_b9a_mixed_gdn_bf16_deep_and_mixed_full_attn_qsa_gates() {
     assert!(!should_use_v34_mixed_gdn_bf16_deep(true, 256, 244, false, true));
     assert!(!should_use_v34_mixed_gdn_bf16_deep(false, 256, 244, true, true));
 
-    // Wave 9A: MixedAttn unlocks V34 BF16+NVFP4 full attention (+ QSA sparse) when total_b >= 128 and p_rows >= 16.
     assert!(should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 372, true, true, true));
     assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 15, true, true, true));
     assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 64, 52, true, true, true));
     assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 372, false, true, true));
     assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 372, true, false, true));
 
-    // Verify V34 CUDA kernel source exports the new zero-spill BF16 multi-slot kernels + dst_row_offset.
     let cuh = super::SM120_ALL_CUDA_SRC;
     assert!(
         cuh.contains("void gdn_decode_multi_slot_bf16io_v34_sm120("),
@@ -3421,15 +3219,10 @@ fn mixed_attn_nvfp4_quantize_padded_uses_256_threads_and_k_by_m_grid() {
 
 #[test]
 fn pr2_codex_splitkv_preserves_fp32_out_when_cublaslt_or_fallback_consumes_it() {
-    // When cuBLASLt is preferred (lt_first: b < 16 && b >= cublaslt_min_b && has_cublaslt),
-    // launch_dense_with_fp16x skips FP16 and reads FP32 s.attn_out -> MUST NOT omit FP32 out.
     assert!(!should_omit_splitkv_fp32_out(true, 4, 4, true, true, false, true));
     assert!(!should_omit_splitkv_fp32_out(true, 8, 4, true, true, false, true));
-    // When FP16x GEMV kernel is unavailable, launch_dense falls back to FP32 -> MUST NOT omit.
     assert!(!should_omit_splitkv_fp32_out(true, 4, 16, true, true, false, false));
-    // When BF16 NVFP4 o_proj path is active, MUST NOT omit.
     assert!(!should_omit_splitkv_fp32_out(true, 4, 16, true, true, true, true));
-    // When FP16x GEMV is guaranteed to consume out16, omitting FP32 out is safe.
     assert!(should_omit_splitkv_fp32_out(true, 4, 16, true, true, false, true));
     assert!(should_omit_splitkv_fp32_out(true, 1, 4, true, true, false, true));
 }
@@ -3437,14 +3230,10 @@ fn pr2_codex_splitkv_preserves_fp32_out_when_cublaslt_or_fallback_consumes_it() 
 #[test]
 fn pro6000_fix2_qsa_188_sm_grid_and_high_vram_scratch_saturate_256k_512k_1m() {
     let gib = 1024 * 1024 * 1024usize;
-    // 188-SM PRO 6000 must reach full 376 CTAs (2 CTAs/SM), not clamp at 340.
     assert_eq!(qsa_score_grid(188), 376);
     assert_eq!(qsa_score_grid_for_sm(188, 8192), 376);
-    // RTX 5090 (170 SMs) stays at 340 CTAs.
     assert_eq!(qsa_score_grid(170), 340);
 
-    // On 96 GiB PRO 6000, QSA score scratch scales up to 4 GiB so 256K, 512K, and 1M all
-    // saturate 376 CTAs (2 CTAs/SM) for v35 and 256 CTAs (1 single wave!) for BM=32 1-pass.
     for ctx in [262_144usize, 524_288, 1_048_576] {
         let max_blocks = ctx / QSA_BLOCK_TOKENS;
         let rows = qsa_score_scratch_rows_for_ctx_and_vram(188, max_blocks, 96 * gib);
@@ -3460,9 +3249,43 @@ fn pro6000_fix2_qsa_188_sm_grid_and_high_vram_scratch_saturate_256k_512k_1m() {
         );
     }
 
-    // 32 GiB RTX 5090 preserves its 192 MiB discrete cap.
     let rows_5090_256k = qsa_score_scratch_rows_for_ctx_and_vram(170, 65_536, 32 * gib);
-    assert!(rows_5090_256k * 65_536 * 4 <= QSA_SCORE_SCRATCH_MAX_BYTES_DISCRETE);
+    let (grid, stride) = qsa_bm32_grid_and_stride(170, 8192, 262_143, 65_536, rows_5090_256k);
+    assert_eq!(grid, 128);
+    assert_eq!(grid * stride * 32 * 2, rows_5090_256k * 65_536 * 4);
+    assert_eq!(qsa_score_scratch_rows_for_ctx_and_vram(144, 65_536, 32 * gib), 768);
+}
+
+#[test]
+fn rtx5090_short_prose_saves_work_when_few_drafts_survive() {
+    let mut short = false;
+    for (accepted, pos, sms, enabled, limit, expected) in [
+        (1.5, 64, 170, true, 7, 3),
+        (2.3, 96, 170, true, 7, 3),
+        (2.5, 128, 170, true, 7, 7),
+        (2.3, 160, 170, true, 7, 7),
+        (1.0, 16_384, 170, true, 7, 7),
+        (1.0, 128, 170, false, 7, 7),
+        (1.0, 128, 170, true, 5, 5),
+        (1.0, 128, 144, true, 7, 7),
+    ] {
+        let state = AdaptiveDflash2State { ema_accept: accepted };
+        let count = select_adaptive_dflash2_draft_len_discrete(
+            &state, &mut short, enabled, limit, "prose", false, (sms, false, pos),
+        );
+        assert_eq!(count, expected);
+        assert_eq!(short, expected == 3);
+    }
+}
+
+#[test]
+fn rtx5090_500k_score_buffer_fits_one_full_prompt_chunk() {
+    let blocks = 500_000 / 4;
+    let rows = qsa_score_scratch_rows_for_ctx_and_vram(170, blocks, 32usize << 30);
+    let (grid, stride) = qsa_bm32_grid_and_stride(170, 3072, 499_999, blocks, rows);
+    assert_eq!(grid * 32, 3072);
+    assert!(grid * stride * 32 * 2 <= rows * blocks * 4);
+    assert!(rows * blocks * 4 <= 768 << 20);
 }
 
 #[test]
@@ -3471,7 +3294,6 @@ fn pro6000_lever1_qsa_sparse_decode_plan_and_threshold() {
     assert_eq!(resolve_qsa_decode_min_pos(Some(0)), 0);
     assert_eq!(resolve_qsa_decode_min_pos(Some(16_384)), 16_384);
 
-    // Long-context decode (pos >= 8192) with contiguous valid QSA cache activates sparse decode.
     for b in [1usize, 4, 8] {
         assert_eq!(
             qsa_decode_plan(524_288, 524_288, b, 1_048_576, 8_192),
@@ -3484,9 +3306,7 @@ fn pro6000_lever1_qsa_sparse_decode_plan_and_threshold() {
             "1M decode b={b} must activate QSA sparse decode"
         );
     }
-    // Short-context decode keeps dense attention while optionally keeping QSA index warm.
     assert_eq!(qsa_decode_plan(4_096, 4_096, 1, 1_048_576, 8_192), Some(false));
-    // Gap in QSA index, disabled (min_pos = 0), prefill b > 8, or past max_tokens returns None.
     assert_eq!(qsa_decode_plan(4_096, 16_384, 1, 1_048_576, 8_192), None);
     assert_eq!(qsa_decode_plan(16_384, 16_384, 1, 1_048_576, 0), None);
     assert_eq!(qsa_decode_plan(16_384, 16_384, 16, 1_048_576, 8_192), None);
@@ -3496,13 +3316,12 @@ fn pro6000_lever1_qsa_sparse_decode_plan_and_threshold() {
 #[test]
 fn pro6000_lever2_vram_resident_ple_policy_auto_enables_only_on_high_vram_discrete() {
     let gib = 1024 * 1024 * 1024usize;
-    let ple_bytes = 20_480 * 1024 * 1024usize; // ~20 GiB FP8 PLE table
+    let ple_bytes = 20_480 * 1024 * 1024usize;
 
     assert_eq!(PleVramMode::parse_str("auto"), Some(PleVramMode::Auto));
     assert_eq!(PleVramMode::parse_str("1"), Some(PleVramMode::ForceOn));
     assert_eq!(PleVramMode::parse_str("0"), Some(PleVramMode::ForceOff));
 
-    // 96 GiB discrete PRO 6000 with ~64 GiB free auto-enables VRAM-resident PLE.
     assert!(should_use_vram_resident_ple(
         PleVramMode::Auto,
         96 * gib,
@@ -3510,7 +3329,6 @@ fn pro6000_lever2_vram_resident_ple_policy_auto_enables_only_on_high_vram_discre
         ple_bytes,
         false
     ));
-    // 96 GiB discrete PRO 6000 when free VRAM is tight (< table + 16 GiB headroom) stays host-RAM.
     assert!(!should_use_vram_resident_ple(
         PleVramMode::Auto,
         96 * gib,
@@ -3518,7 +3336,6 @@ fn pro6000_lever2_vram_resident_ple_policy_auto_enables_only_on_high_vram_discre
         ple_bytes,
         false
     ));
-    // 32 GiB discrete RTX 5090 stays host-RAM.
     assert!(!should_use_vram_resident_ple(
         PleVramMode::Auto,
         32 * gib,
@@ -3526,7 +3343,6 @@ fn pro6000_lever2_vram_resident_ple_policy_auto_enables_only_on_high_vram_discre
         ple_bytes,
         false
     ));
-    // Unified-memory GB10 already uses zero-copy ATS directly over UMA, never duplicates into VRAM.
     assert!(!should_use_vram_resident_ple(
         PleVramMode::Auto,
         128 * gib,
@@ -3534,7 +3350,6 @@ fn pro6000_lever2_vram_resident_ple_policy_auto_enables_only_on_high_vram_discre
         ple_bytes,
         true
     ));
-    // ForceOff disables even on 96 GiB PRO 6000.
     assert!(!should_use_vram_resident_ple(
         PleVramMode::ForceOff,
         96 * gib,
@@ -3542,7 +3357,6 @@ fn pro6000_lever2_vram_resident_ple_policy_auto_enables_only_on_high_vram_discre
         ple_bytes,
         false
     ));
-    // ForceOn works on discrete when at least 4 GiB headroom remains.
     assert!(should_use_vram_resident_ple(
         PleVramMode::ForceOn,
         96 * gib,
@@ -3556,9 +3370,8 @@ fn pro6000_lever2_vram_resident_ple_policy_auto_enables_only_on_high_vram_discre
 fn pro6000_lever3_contiguous_l2_arena_packing_and_hot_routed_repack() {
     let mib = 1024 * 1024usize;
     let ssm_bank = 30 * mib;
-    let shared_40l = 68 * mib; // slightly larger than 66 MiB cap so clamping is exercised
+    let shared_40l = 68 * mib;
 
-    // SsmOnly: Bank 0 + Bank 1 adjacent (60 MiB), zero payload slice.
     let ssm_only = plan_contiguous_l2_arena_layout(
         L2ArenaPackMode::SsmOnly,
         ssm_bank,
@@ -3571,9 +3384,6 @@ fn pro6000_lever3_contiguous_l2_arena_packing_and_hot_routed_repack() {
     assert_eq!(ssm_only.bank1_offset, ssm_bank);
     assert_eq!(ssm_only.total_pinned_bytes, 60 * mib);
 
-    // SsmPlusSharedExpert on 80 MiB persisting PRO 6000:
-    // [Bank 0 (30 MiB) | Bank 1 (30 MiB) | Hot Payload (20 MiB)] = 80 MiB pinned so BOTH
-    // ping-pong SSM banks remain permanently inside persisting L2!
     let shared_80 = plan_contiguous_l2_arena_layout(
         L2ArenaPackMode::SsmPlusSharedExpert,
         ssm_bank,
@@ -3588,7 +3398,6 @@ fn pro6000_lever3_contiguous_l2_arena_packing_and_hot_routed_repack() {
     assert_eq!(shared_80.total_pinned_bytes, 80 * mib);
     assert_eq!(shared_80.total_arena_bytes, 80 * mib);
 
-    // SsmPlusSharedExpert on 96 MiB persisting cap: [Bank 0 (30 MiB) | Bank 1 (30 MiB) | Payload (36 MiB)] = 96 MiB!
     let shared = plan_contiguous_l2_arena_layout(
         L2ArenaPackMode::SsmPlusSharedExpert,
         ssm_bank,
@@ -3604,8 +3413,6 @@ fn pro6000_lever3_contiguous_l2_arena_packing_and_hot_routed_repack() {
     assert_eq!(shared.total_pinned_bytes, 96 * mib);
     assert_eq!(shared.total_arena_bytes, 96 * mib);
 
-    // Packing shared expert slices into the contiguous payload produces exact 256B-aligned
-    // relocated addresses fitting strictly within `shared.payload_bytes`.
     let fake_slices: Vec<(u64, usize)> = (0..40).map(|l| (0x1000_0000 + l * 0x20_0000, 1_600 * 1024)).collect();
     let packed = plan_shared_expert_pack(0x8000_0000, shared.payload_offset, shared.payload_bytes, &fake_slices);
     assert!(packed.packed_count >= 20 && packed.packed_count <= 40);
@@ -3615,8 +3422,6 @@ fn pro6000_lever3_contiguous_l2_arena_packing_and_hot_routed_repack() {
         assert!(entry.dst_ptr >= 0x8000_0000 + shared.payload_offset as u64);
     }
 
-    // SsmPlusHotRouted: HotRoutedArenaManager tracks hits with hysteresis and redirects
-    // expert pointers into the contiguous staging arena on sustained shift.
     let mut mgr = HotRoutedArenaManager::new(HotRoutedArenaConfig {
         num_layers: 2,
         num_experts: 256,
@@ -3632,11 +3437,10 @@ fn pro6000_lever3_contiguous_l2_arena_packing_and_hot_routed_repack() {
     for _ in 0..8 {
         if let Some(copies) = mgr.record_step(&[&dom_a, &dom_a]) {
             repacks += 1;
-            assert_eq!(copies.len(), 8); // 2 layers x 4 hot experts
+            assert_eq!(copies.len(), 8);
         }
     }
     assert_eq!(repacks, 1);
-    // Domain shift to experts 200..204 triggers a repack and updates pointer table entries.
     let dom_b = [200u16, 201, 202, 203];
     let mut shifted = false;
     for _ in 0..8 {
@@ -3646,18 +3450,40 @@ fn pro6000_lever3_contiguous_l2_arena_packing_and_hot_routed_repack() {
         }
     }
     assert!(shifted, "sustained shift must repack hot routed arena");
+
+    assert_eq!(L2ArenaPackMode::parse_str("shared"), Some(L2ArenaPackMode::SharedExpertOnly));
+    assert_eq!(L2ArenaPackMode::parse_str("unpinned"), Some(L2ArenaPackMode::Unpinned));
+    let shared_only = plan_contiguous_l2_arena_layout(
+        L2ArenaPackMode::SharedExpertOnly,
+        ssm_bank,
+        shared_40l,
+        80 * mib,
+        128 * mib,
+    );
+    assert_eq!(shared_only.payload_offset, 0);
+    assert_eq!(shared_only.payload_bytes, 68 * mib);
+    assert_eq!(shared_only.total_pinned_bytes, 68 * mib);
+    assert_eq!(shared_only.bank0_offset, 68 * mib);
+    assert_eq!(shared_only.bank1_offset, 98 * mib);
+    assert_eq!(shared_only.total_arena_bytes, 128 * mib);
+    let unpinned = plan_contiguous_l2_arena_layout(
+        L2ArenaPackMode::Unpinned,
+        ssm_bank,
+        shared_40l,
+        80 * mib,
+        128 * mib,
+    );
+    assert_eq!(unpinned.payload_bytes, 0);
+    assert_eq!(unpinned.total_pinned_bytes, 0);
+    assert_eq!(unpinned.total_arena_bytes, 60 * mib);
 }
 
 #[test]
 fn pro6000_pass2_v35_qsa_fp8_graph_and_moe_m16_l2_grid_invariants() {
-    // 1. v34_moe_m16 Persistent Tile-Queue launches exact 4 CTAs/SM (752 on 188-SM PRO 6000,
-    //    680 on 5090, 80 on GB10) for 1 full on-chip wave with dynamic atomic work stealing.
     assert_eq!(v34_moe_m16_grid(188, 64), 752);
     assert_eq!(v34_moe_m16_grid(170, 64), 680);
     assert_eq!(v34_moe_m16_grid(20, 64), 80);
 
-    // 1b. Scenario-Bench Guard/Studio C=2..4 grammar spec stays unlocked on 188-SM PRO 6000
-    //     (1.0x masked overhead vs 1.50x on 5090), and C=4..8 prose steps up to K=6 at ema=2.4.
     let pro_prof = HardwareProfile::rtx_pro_6000();
     let pro_model = crate::adaptive_ecu::BlackwellCostModel::from_profile_with_bw(
         &pro_prof,
@@ -3681,15 +3507,11 @@ fn pro6000_pass2_v35_qsa_fp8_graph_and_moe_m16_l2_grid_invariants() {
         "PRO 6000 C=8 steps up to single-slab K=8 (B=64) at avg_ema >= 2.2"
     );
 
-    // 2. Verify 1024 verify-row cap unlocks C=64 K=4..8 and C=32 K=8 on PRO 6000.
     assert_eq!(adaptive_spec_k_max_verify_rows_for_hw(188, false), 1024);
     assert_eq!(adaptive_spec_k_max_verify_rows_for_hw(170, false), 384);
     assert_eq!(widest_concurrent_spec_k_for_cap(64, 1024, 1024), 16);
     assert_eq!(widest_concurrent_spec_k_for_cap(32, 1024, 1024), 16);
 
-    // 3. Static source guard: v34_moe_m16 uses unconditional ld_l2_256b_u4_sm120 + Persistent
-    //    MoE Tile-Queue (`atomicAdd(&tile_offsets[257/258]`), and V35 FP8 QSA prefill uses
-    //    native Blackwell FP8xFP8 `mma_m16n8k32_e4m3_f32_v34` with zero software unpack.
     let v34_cuh = super::SM120_ALL_CUDA_SRC;
     let m16_start = v34_cuh
         .find("void moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120(")
@@ -3724,8 +3546,6 @@ fn pro6000_pass2_v35_qsa_fp8_graph_and_moe_m16_l2_grid_invariants() {
         !qsa_pf_body.contains("fp8x2_to_bf16x2_u32_v35"),
         "qsa_indexer_score_topk_tc_fp8_v35_sm120 must not run software FP8->BF16 bit unpack"
     );
-    // Wave 2 V4: QSA decode scorer MUST use native Blackwell FP8 m16n8k32 MMA (zero SW unpack)
-    // and the 5 serial radix/reset kernels MUST be replaced by 1 fused ascending-sort launch!
     let qsa_dec_start = levers_cuh
         .find("void qsa_decode_score_splitk_tc_fp8_v35_sm120(")
         .expect("qsa decode fp8 scorer");
@@ -3763,43 +3583,36 @@ fn pro6000_pass2_v35_qsa_fp8_graph_and_moe_m16_l2_grid_invariants() {
             "superseded serial QSA kernel {deleted_sym} must be deleted"
         );
     }
-    // Right-sized QSA sparse decode splits: 12 splits at B=8 on 188 SMs (192 CTAs), 16 at B=4.
     assert_eq!(qsa_sparse_decode_num_splits(188, 8), 12);
     assert_eq!(qsa_sparse_decode_num_splits(188, 4), 16);
     assert_eq!(qsa_sparse_decode_num_splits(188, 1), 32);
 
-    // Adaptive single-stream B=4 <-> B=8 hysteresis inside <think> on wide-SM discrete GPUs:
-    // Outside <think> stays full B=8; inside <think> drops to B=4 below 2.2 and promotes at >= 2.5.
     let mut st = AdaptiveDflash2State::default();
     let mut in_b4 = false;
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&st, &mut in_b4, true, 7, "normal prose", false, (188, false, 128)),
         7
     );
-    st.ema_accept = 1.1; // ema_emit = 2.1 < 2.2 inside <think> -> step down to B=4 (draft_len=3)
+    st.ema_accept = 1.1;
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&st, &mut in_b4, true, 7, "<think>reasoning", false, (188, false, 128)),
         3
     );
-    st.ema_accept = 1.3; // ema_emit = 2.3 in hysteresis band [2.2, 2.5) -> stay in B=4
+    st.ema_accept = 1.3;
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&st, &mut in_b4, true, 7, "<think>reasoning", false, (188, false, 128)),
         3
     );
-    st.ema_accept = 2.4; // ema_emit = 3.4 >= 3.3 -> step back up to B=8 (draft_len=7)
+    st.ema_accept = 2.4;
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&st, &mut in_b4, true, 7, "<think>reasoning", false, (188, false, 128)),
         7
     );
-    // B=4 uses smooth EMA (no premature single-round jump that traps hard prose in B=8):
-    // one 3/3 round lifts 1.4 -> 1.96 (< 2.0, stays in fast 4.07ms B=4); a second consecutive
-    // 3/3 round lifts 1.96 -> 2.32 (>= 2.0 -> promotes cleanly to B=8 on JSON/code!).
     st.ema_accept = 1.4;
     st.observe_discrete(3, 3);
     assert!(st.ema_accept < 2.0, "single 3/3 in hard prose must stay in B=4: {}", st.ema_accept);
     st.observe_discrete(3, 3);
     assert!(st.ema_accept >= 2.0, "two consecutive 3/3 rounds must promote to B=8: {}", st.ema_accept);
-    // 188-SM parallel QSA decode select-sort uses gridDim.y splits + last-CTA reduction.
     assert!(
         levers_cuh.contains("blockIdx.y * 256") || levers_cuh.contains("gridDim.y"),
         "qsa_decode_topk_select_sort_v36_sm120 must parallelize score scan across gridDim.y splits"
@@ -3849,8 +3662,6 @@ fn pro6000_pass2_v35_qsa_fp8_graph_and_moe_m16_l2_grid_invariants() {
 
 #[test]
 fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
-    // 1. Long-context QSA decode (cur_pos >= 16384) NEVER shrinks B=8 -> B=4 (amortizes 320 MB
-    //    pooled_k_fp8 across all 7 drafts -> 1M decode > 350 tok/s!).
     let mut st = AdaptiveDflash2State { ema_accept: 1.5 };
     let mut in_b4 = false;
     assert_eq!(
@@ -3860,15 +3671,14 @@ fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
         7,
         "QSA long-context (cur_pos >= 16384) must keep full B=8 (draft_len=7)"
     );
-    // Inside <think> (< 2.2 emit) steps down to B=4, recovers at >= 2.5 emit back to B=8.
-    st.ema_accept = 1.1; // emit = 2.1 < 2.2 -> B=4
+    st.ema_accept = 1.1;
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(
             &st, &mut in_b4, true, 7, "<think>reasoning", false, (188, false, 128)
         ),
         3
     );
-    st.ema_accept = 2.4; // emit = 3.4 >= 3.3 -> back to B=8 on PRO 6000
+    st.ema_accept = 2.4;
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(
             &st, &mut in_b4, true, 7, "<think>reasoning", false, (188, false, 128)
@@ -3876,10 +3686,7 @@ fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
         7
     );
 
-    // 2. Single-pass 8-token MoE gate_up + ld_l2_256b down_atomic under QWEN4_WIDE_L2_SM120A.
     let v33_cuh = super::SM120_ALL_CUDA_SRC;
-    // 2. Wave 3C / 4.8C: moe_nvfp4_gate_up_swiglu_v33_sm120 uses 16 KiB s_x[4][256] (5 CTAs/SM)
-    //    with ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A.
     let gu_start = v33_cuh.find("void moe_nvfp4_gate_up_swiglu_v33_sm120(").expect("v33 gu");
     let gu_body = &v33_cuh[gu_start..];
     assert!(
@@ -3894,8 +3701,6 @@ fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
         "moe_nvfp4_down_atomic_v32_sm120 must use ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A"
     );
 
-    // 3. Zero-memset self-clearing precomputed_alpha in fused_hc_inject_rmsnorm_bf16_quant_v34_sm120
-    //    and sh_gate_scalar zeroing in attn_hc fused_hc_up_mix_bf16_v34_sm120.
     let v34_cuh = super::SM120_ALL_CUDA_SRC;
     let inj_start = v34_cuh.find("void fused_hc_inject_rmsnorm_bf16_quant_v34_sm120(").expect("hc inj");
     let inj_end = inj_start + v34_cuh[inj_start..].find("\nextern \"C\" __global__").unwrap_or(5000);
@@ -3912,13 +3717,11 @@ fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
         "fused_hc_up_mix_bf16_v34_sm120 must zero out_sh_gate_scalar on attn_hc (kills 40 cuMemsetD8Async/step)"
     );
 
-    // 4. C>=16 prose with sparse suffix bursts stays at K=4 (B=64) instead of bloated K=6 (B=96).
     assert_eq!(
         select_adaptive_spec_k_v10(&[5; 16], &[7; 16], &[2.05; 16], (1024, 16, 16), None, false),
         4,
         "C=16 prose with avg_ema=2.05 must stay at K=4 (B=64) even on transient suffix bursts"
     );
-    // High-acceptance C=16 (avg_ema >= 3.5) still steps up cleanly to K=6!
     assert_eq!(
         select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[3.5; 16], (1024, 16, 16), None, false),
         6
@@ -3927,8 +3730,6 @@ fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
 
 #[test]
 fn wave3d_pro6000_v4_zero_atomic_m16_wide_hc_up_mix_and_b8_ss() {
-    // 1. M16 MoE gate_up & down_reduce use ZERO-ATOMIC static grid-stride (100% 752-CTA fill,
-    //    no step=8 starvation leaving 527 of 752 CTAs idle!).
     let v34 = super::SM120_ALL_CUDA_SRC;
     let gu_start = v34.find("void moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120(").expect("m16 gu");
     let dn_start = v34.find("void moe_w4a4_tma_down_reduce_m16_v34_sm120(").expect("m16 dn");
@@ -3946,7 +3747,6 @@ fn wave3d_pro6000_v4_zero_atomic_m16_wide_hc_up_mix_and_b8_ss() {
         "m16 down_reduce must use zero-atomic static grid-stride loop"
     );
 
-    // 2. Wide BM=16 fused HC up_mix (`fused_hc_up_mix_bf16_wide_v36_sm120`) fills 188 SMs at B=4..512.
     assert!(should_use_wide_hc_up_mix_v36(4, 188, false));
     assert!(should_use_wide_hc_up_mix_v36(48, 188, false));
     assert!(should_use_wide_hc_up_mix_v36(64, 188, false));
@@ -3962,7 +3762,6 @@ fn wave3d_pro6000_v4_zero_atomic_m16_wide_hc_up_mix_and_b8_ss() {
         "pro6000_levers.cuh must define fused_hc_up_mix_bf16_wide_v36_sm120"
     );
 
-    // 3. GDN deferred replay pre-scales s_q/s_k once and streams in_head at C>=32.
     let rtx5090_cu = super::WIDE_SM120A_CUDA_SRC;
     let gdn_start = rtx5090_cu.find("void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(").expect("gdn c4");
     let gdn_end = gdn_start + rtx5090_cu[gdn_start..].find("void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(").unwrap_or(10000);
@@ -3974,15 +3773,13 @@ fn wave3d_pro6000_v4_zero_atomic_m16_wide_hc_up_mix_and_b8_ss() {
         "gdn_verify_deferred_replay_cluster4 must hoist s_q/s_k scaling and stream SSM loads at C>=32"
     );
 
-    // 4. Short-ctx SS prose on PRO 6000 uses fast 4.08 ms B=4 (draft_len=3) below 2.8,
-    //    promotes to B=8 at >= 2.9, and 512K..1M uses B=4 (345+ tok/s).
     let mut in_b4 = false;
     let prose = AdaptiveDflash2State { ema_accept: 1.5 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&prose, &mut in_b4, true, 7, "", false, (188, false, 128)),
         3
     );
-    let very_low = AdaptiveDflash2State { ema_accept: 1.1 }; // ema_emit = 2.1 < 2.2
+    let very_low = AdaptiveDflash2State { ema_accept: 1.1 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&very_low, &mut in_b4, true, 7, "<think>plan", false, (188, false, 128)),
         3
@@ -3999,7 +3796,6 @@ fn wave4_8_kernel_efficiency_tdd() {
     let v33 = super::SM120_ALL_CUDA_SRC;
     let cu = super::SM120_ALL_CUDA_SRC;
 
-    // 1. Wave 4.8A: masked_v31 & shortlist_v33 lm_head move top-32 state to SMEM (2 CTAs/SM!).
     let m31_pos = v31
         .find("void lmhead_nvfp4_w4a4_topk32_masked_v31_sm120(")
         .expect("masked_v31");
@@ -4010,6 +3806,9 @@ fn wave4_8_kernel_efficiency_tdd() {
             && m31_body.contains("s_tk_i[V30_LM_BM][V27_TOPK]"),
         "lmhead_nvfp4_w4a4_topk32_masked_v31_sm120 must keep top-32 state in SMEM (REG <= 184, 2 CTAs/SM)"
     );
+    let vote = m31_body.find("__syncthreads_or(").expect("all rows vote before skipping a vocabulary block");
+    assert!(vote < m31_body.find("load_tile(0,").unwrap());
+    assert!(m31_body[vote..].contains("out_ids[base]"));
     let s33_pos = v33
         .find("void dflash2_shortlist_lmhead_w4a4_v33_sm120(")
         .expect("shortlist_v33");
@@ -4022,9 +3821,6 @@ fn wave4_8_kernel_efficiency_tdd() {
         "dflash2_shortlist_lmhead_w4a4_v33_sm120 must use single-buffered register-pipelined loads + SMEM top-32"
     );
 
-    // 2. Wave 4.8B: moe_router_top8_256_fast_hist_v13_sm120 uses 2-stage warp-local top-8
-    //    (3 __syncthreads() instead of 20!) and gemv_nvfp4_lmhead_topk_batched_sm120 uses
-    //    ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A.
     let rtr_pos = cu
         .find("void moe_router_top8_256_fast_hist_v13_sm120(")
         .expect("moe_router_v13");
@@ -4044,8 +3840,6 @@ fn wave4_8_kernel_efficiency_tdd() {
         "gemv_nvfp4_lmhead_topk_batched_sm120 must use ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A"
     );
 
-    // 3. Wave 4.8C: moe_nvfp4_gate_up_swiglu_v33_sm120 uses 16 KiB s_x[4][256] (5 CTAs/SM instead
-    //    of 33.8 KiB 2 CTAs/SM!) with ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A.
     let gu_pos = v33
         .find("void moe_nvfp4_gate_up_swiglu_v33_sm120(")
         .expect("v33_gu");
@@ -4061,8 +3855,11 @@ fn wave4_8_kernel_efficiency_tdd() {
         "moe_nvfp4_gate_up_swiglu_v33_sm120 must use 16 KiB s_x[4][256] (5 CTAs/SM) + ld_l2_256b_u4_sm120"
     );
 
-    // 4. Wave 4.8D: wide HC up_mix floor lowered to B >= 4 (fuses shared_gate_bf16_dot on
-    //    C=1..3 draining tails!), and batched_short_prefill restores fast C=16/32 TTFT.
+    let dot = v33.split_once("void moe_gate_up_group_chunk_smem_v33_sm120(").unwrap().1;
+    let dot = dot.split_once("\n}").unwrap().0;
+    assert!(dot.contains("for (int t = 0; t < CHUNK; ++t)"));
+    assert!(!dot.contains("if (i == t)"));
+
     assert!(should_use_wide_hc_up_mix_v36(4, 188, false));
     assert!(should_use_wide_hc_up_mix_v36(8, 188, false));
     assert!(!should_use_wide_hc_up_mix_v36(2, 188, false));
@@ -4078,8 +3875,6 @@ fn wave4_10_c4_triple_fusion_b5_prose_and_b8_cliff_guard_tdd() {
     let prod_end = self_src.find("#[cfg(test)]\nmod tests {").unwrap_or(self_src.len());
     let prod_src = &self_src[..prod_end];
 
-    // 1. Wave 4.10A(i): fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120 supports conv_state == nullptr
-    //    so C=4/C=8 plain decode and B<=8 concurrent_spec use TC 4-way GDN in_proj (-160 us/step!).
     let gdn_pos = cu
         .find("void fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120(")
         .expect("v17 gdn 4way");
@@ -4090,8 +3885,6 @@ fn wave4_10_c4_triple_fusion_b5_prose_and_b8_cliff_guard_tdd() {
         "fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120 must bypass conv1d when conv_state == nullptr"
     );
 
-    // 2. Wave 4.10A(ii): V19/V20 fused MoE pair (v20 parallel top8 + down_atomic_v32) enabled for
-    //    multi_slot B=4..=8 (-242 us/step on C=4, C=8, and B<=8 concurrent_spec!).
     let g4 = V17TcGate { enabled: true, min_b: 4 };
     assert!(
         should_use_v19_moe_fused_pair(g4, true, true, true, 4, true, true),
@@ -4102,32 +3895,25 @@ fn wave4_10_c4_triple_fusion_b5_prose_and_b8_cliff_guard_tdd() {
         "C=8 multi_slot must use fused V20 atomic MoE pair"
     );
 
-    // 3. Wave 4.10A(iii): sample_concurrent_rows_fused_top32 uses top_k = 1 greedy argmax fast
-    //    path when all active rows in the chunk are greedy + unmasked (-80 us/step!).
     assert!(
         prod_src.contains("let chunk_top_k: i32 = if all_greedy { 1 } else { LMHEAD_TOPK_MAX_K as i32 };"),
         "sample_concurrent_rows_fused_top32 must use top_k=1 when all chunk rows are greedy & unmasked"
     );
 
-    // 4. Wave 4.10B: PRO 6000 single-stream prose uses B=5 (draft_len=4) for ema < 3.4, full B=8
-    //    for ema >= 3.4 and 16K..256K, and B=4 at >= 512K.
     let mut in_b4 = false;
-    let prose = AdaptiveDflash2State { ema_accept: 1.5 }; // ema_emit = 2.5 < 3.4
+    let prose = AdaptiveDflash2State { ema_accept: 1.5 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&prose, &mut in_b4, true, 7, "prose", false, (188, false, 128)),
         3,
         "PRO 6000 short-ctx prose uses fast 4.08 ms B=4 (draft_len=3)"
     );
-    let high = AdaptiveDflash2State { ema_accept: 2.5 }; // ema_emit = 3.5 >= 3.4
+    let high = AdaptiveDflash2State { ema_accept: 2.5 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&high, &mut in_b4, true, 7, "prose", false, (188, false, 128)),
         7,
         "PRO 6000 high-accept streak promotes to full B=8"
     );
 
-    // 5. Wave 4.10C: QWEN4_W4A4_PREFILL_MIN_B back to "9" (no 21.4ms B=16 fallback!), grammar
-    //    spec unlocked through <think>, C=1..4 stay <= B=8 cliff (2x faster draining tails!),
-    //    and C=5..8 cap K <= 6 (zero K=8/12 graph thrash!).
     assert!(
         pro_main.contains("(\"QWEN4_W4A4_PREFILL_MIN_B\", \"9\".to_string())"),
         "perence-pro6000 must keep QWEN4_W4A4_PREFILL_MIN_B=9 to avoid 21.4ms B=9..24 fallback"
@@ -4195,4 +3981,74 @@ fn pro6000_v4_hc_up_mix_wide_s_norm_war_barrier_tdd() {
         s_body[last_norm_read..].contains("__syncthreads();"),
         "fused_hc_up_mix_bf16_wide_v36_sm120 must __syncthreads() after reading s_norm before next s overwrites s_norm"
     );
+}
+
+#[test]
+fn rtx5090_grouped_fp16_respects_expert_precision_boundary() {
+    for (b, threshold, sms, expected) in [
+        (8, 0, 170, false),
+        (9, 0, 170, true),
+        (64, 65, 170, true),
+        (65, 65, 170, false),
+        (6144, 0, 170, true),
+        (6144, 9, 170, false),
+        (8, 0, 188, false),
+        (32, 0, 188, true),
+        (6144, 9, 188, false),
+    ] {
+        assert_eq!(use_rtx5090_grouped_fp16(b, threshold, sms), expected);
+    }
+}
+
+#[test]
+fn grouped_fp16_partitions_hot_routes_without_duplicating_tiles() {
+    for rows in [9, 32, 127, 512, 513, 4096, 6144, 8192] {
+        let groups = rtx5090_expert_groups(rows);
+        let mut counts = [0; 256];
+        for row in 0..rows {
+            for idx in 0..4 {
+                counts[idx * 64] += 1;
+                counts[idx * 64 + 1 + (row as usize % 31) * 2] += 1;
+            }
+        }
+        let mut offset = 0;
+        let mut next = 0;
+        for (id, count) in counts.into_iter().enumerate() {
+            let start = id as u32 + offset / 32;
+            assert!(start >= next);
+            next = start + u32::div_ceil(count, 32);
+            offset += count;
+        }
+        assert!(next <= groups);
+        assert_eq!(groups, 256 + rows.div_ceil(4));
+    }
+}
+
+#[test]
+fn wide_grouped_verification_trims_only_default_four_row_rounds() {
+    let width = |c, k, limit, sm, grammar, manual| {
+        grouped_verify_width(c, k, limit, sm, grammar, manual)
+    };
+    assert_eq!(width(24, 4, 0, 170, false, None), 4);
+    assert_eq!(width(25, 4, 0, 170, false, None), 3);
+    assert_eq!(width(32, 4, 0, 170, false, None), 3);
+    for k in [1, 2, 3, 6, 8, 12, 16] {
+        assert_eq!(width(32, k, 0, 170, false, None), k);
+    }
+    assert_eq!(width(32, 4, 9, 170, false, None), 4);
+    assert_eq!(width(32, 4, 0, 188, false, None), 3);
+    assert_eq!(width(32, 4, 9, 188, false, None), 4);
+    assert_eq!(width(32, 4, 0, 48, false, None), 4);
+    assert_eq!(width(32, 4, 0, 170, true, None), 4);
+    assert_eq!(width(32, 4, 0, 170, false, Some(4)), 4);
+}
+
+#[test]
+fn admission_drafting_and_replay_use_the_same_verify_policy() {
+    let source = include_str!("../decode_concurrent.rs");
+    assert_eq!(source.matches("self.select_concurrent_width(").count(), 3);
+    assert_eq!(source.matches("super::select_adaptive_spec_k_v10(").count(), 1);
+    assert_eq!(source.matches("constrained_verify_batch(").count(), 3);
+    assert_eq!(source.matches("constrained_batch,").count(), 2);
+    assert_eq!(source.matches("super::grouped_verify_width(").count(), 1);
 }

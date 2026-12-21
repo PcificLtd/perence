@@ -10,7 +10,6 @@ default = []
 cuda = []
 
 [dependencies]
-anyhow.workspace = true
 bytemuck.workspace = true
 half.workspace = true
 libc.workspace = true

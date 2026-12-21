@@ -1,19 +1,3 @@
-//! V31 Blackwell sm_120a / sm_121a regression and numerical TDD tests for
-//! `kernels/qwen4_sm120_v31.cuh` and `dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120`:
-//!   - source & ABI checks (always run): frozen 6-kernel `V31_KERNEL_ABI` names, parameter counts,
-//!     launch bounds, PDL wait/launch balance, `#include` ordering after V30, and 14-arg partial-ring
-//!     DFlash2 attention signature,
-//!   - exact CPU reference tests (always run):
-//!       * 64-row-tile W4A4 MoE planner & 8-warp `(m_grp, n_grp)` coverage,
-//!       * pre-top-32 vocabulary bitmasking rescuing a rank-#180,000 allowed token,
-//!       * partial-ring `d_ctx_from` clamping never reading uninitialized slots,
-//!   - live CUDA numerical tests (`#[cfg(feature = "cuda")]`, executed on DGX Spark `sm_121a`
-//!     and RTX 5090 `sm_120a`):
-//!       * `apply_vocab_bitmask_f32_v31_sm120` exact bitmasking on `[8, 248320]`,
-//!       * `moe_plan_tiles_m64_v31_sm120` exact prefix-sum tile offsets,
-//!       * `nvfp4_gemv_batched_b16_v31_sm120` vs exact CPU NVFP4 GEMV at `B = 9, 12, 15`,
-//!       * `lmhead_nvfp4_w4a4_topk32_masked_v31_sm120` unmasked parity + masked rank-#180,000 rescue.
-
 mod common;
 
 use std::collections::HashSet;
@@ -181,7 +165,6 @@ fn v31_moe_m64_planner_and_8warp_tile_coverage_are_exact() {
         offsets[256],
         total_rows / 64 + 256
     );
-    // Verify 256 threads = 8 warps (2 m_grp x 4 n_grp) cover every (r, col) in 64x64 exactly once.
     let mut visited = [[0u32; 64]; 64];
     for tid in 0..256 {
         let warp = tid >> 5;
@@ -495,7 +478,6 @@ mod cuda_numerical {
         let nvb = 4usize;
         let legal_id = 3777usize;
 
-        // Activations: all +1.0.
         let act_f32 = vec![1.0f32; b * k];
         let mut d_act_f32 = backend.alloc_device_bytes_raw(act_f32.len() * 4).unwrap();
         d_act_f32.copy_from_host(bytemuck::cast_slice(&act_f32)).unwrap();
@@ -525,8 +507,6 @@ mod cuda_numerical {
                 .unwrap();
         }
 
-        // Weights: every row has +1.0 (e2m1 nibble 0x2 -> 1.0) EXCEPT `legal_id` has -1.0 (0xA),
-        // so `legal_id` is the absolute LOWEST ranked token in the entire vocabulary!
         let mut w_pk = vec![0x22u8; v * (k / 2)];
         for byte in &mut w_pk[legal_id * (k / 2)..(legal_id + 1) * (k / 2)] {
             *byte = 0xAAu8;
@@ -629,8 +609,6 @@ mod cuda_numerical {
         let dn_v31 = module.get_function("moe_nvfp4_w4a4_down_m64_v31_sm120").unwrap();
         let quant = module.get_function("nvfp4_quantize_rows_v26_sm120").unwrap();
 
-        // 16 tokens x 8 slots = 128 routed rows; put 70 rows in expert 0 and 58 rows in expert 1
-        // so both >64 (multi-tile) and <64 (partial-tile) paths of BM=64 are exercised!
         let b = 16usize;
         let rows8 = b * 8;
         let mut counts = vec![0i32; 256];
@@ -643,9 +621,6 @@ mod cuda_numerical {
         let sorted_tok_slot: Vec<i32> = (0..rows8 as i32).collect();
         let topk_weights: Vec<f32> = (0..rows8).map(|i| 0.125 + ((i % 5) as f32) * 0.05).collect();
 
-        // Allocate small weights for 2 active experts only (zero-filled beyond expert 1? No,
-        // experts 2..255 have count=0 so never read; allocate full 256-expert slice or only 2?
-        // Expert 0 and 1 offsets are at indices 0 and 1, so allocating 2 experts is sufficient!).
         let num_e = 2usize;
         let mut gate_u8 = vec![0u8; num_e * 512 * 1024];
         let mut up_u8 = vec![0u8; num_e * 512 * 1024];
@@ -699,7 +674,6 @@ mod cuda_numerical {
         let d_out_v26 = backend.alloc_device_bytes_raw(rows8 * 2048 * 2).unwrap();
         let d_out_v31 = backend.alloc_device_bytes_raw(rows8 * 2048 * 2).unwrap();
 
-        // Quantize activations once.
         let mut p_f32 = d_act_f32.device_ptr();
         let mut p_zero = 0u64;
         let mut p_xpk = d_xpk.device_ptr();
@@ -763,7 +737,6 @@ mod cuda_numerical {
             unsafe {
                 gu_fn.launch((8, tiles_y, 1), (block_x, 1, 1), 0, backend.raw_stream(), &mut gargs).unwrap();
             }
-            // Quantize mid -> NVFP4.
             let mut z = 0u64;
             let mut p_mpk = d_mpk.device_ptr();
             let mut p_msc = d_msc.device_ptr();
@@ -849,9 +822,8 @@ mod cuda_numerical {
         let c_slots = 2usize;
         let block_size = 8usize;
         let num_splits = 2usize;
-        let ring_stride_elems = 2048 * 2 * 128; // [2048, 2, 128] bf16
+        let ring_stride_elems = 2048 * 2 * 128;
         let prefix_lens = [512i32, 300i32];
-        // Slot 0 has only positions [384..512) valid; slot 1 has [200..300) valid.
         let ctx_from = [384i32, 200i32];
         let slot_ids = [0i32, 1i32];
 
@@ -859,7 +831,6 @@ mod cuda_numerical {
         let qkv_bf16: Vec<u16> = (0..qkv_elems)
             .map(|i| half::bf16::from_f32((((i * 7) % 19) as f32 - 9.0) * 0.05).to_bits())
             .collect();
-        // Poison the ENTIRE ring with NaN first, then fill only valid `[ctx_from[s]..prefix[s])`!
         let nan_bits = half::bf16::NAN.to_bits();
         let mut k_rings = vec![nan_bits; c_slots * ring_stride_elems];
         let mut v_rings = vec![nan_bits; c_slots * ring_stride_elems];
@@ -992,11 +963,6 @@ mod cuda_numerical {
             .get_function("moe_nvfp4_down_w4a16_v31_sm120")
             .expect("moe_nvfp4_down_w4a16_v31_sm120");
 
-        // 4 active experts exercising every path:
-        //   e=0: 0 rows (early exit), e=1: 7 rows (has_m1=false, streaming __ldcs),
-        //   e=2: 25 rows (single BM=32 tile, has_m1=true, __ldcs),
-        //   e=3: 73 rows (multi-chunk m0=0,32,64 inside one CTA with L2-cached __ldg).
-        // Total routed slots = 7 + 25 + 73 = 105 (padded to B=14 tokens => 112 slots, remaining 7 to e=4).
         let b = 14usize;
         let total_slots = b * 8;
         let mut counts = vec![0i32; 256];
@@ -1013,12 +979,11 @@ mod cuda_numerical {
         let sorted_tok_slot: Vec<i32> = (0..total_slots as i32)
             .map(|i| (i * 13 + 5) % (total_slots as i32))
             .collect();
-        // Ensure uniqueness of tok_slot indices (bijection since gcd(13, 112) == 1).
         let topk_weights: Vec<f32> = (0..total_slots)
             .map(|i| 0.08 + ((i % 9) as f32) * 0.02)
             .collect();
 
-        let num_e = 5usize; // only allocate weights for experts 0..5 (e>=5 have count==0 and never touch memory)
+        let num_e = 5usize;
         let mut gate_u8 = vec![0u8; num_e * 512 * 1024];
         let mut gate_sc = vec![0u8; num_e * 512 * 128];
         let mut up_u8 = vec![0u8; num_e * 512 * 1024];
@@ -1114,7 +1079,6 @@ mod cuda_numerical {
         let mut p_out28 = d_out_v28.device_ptr();
         let mut p_out31 = d_out_v31.device_ptr();
 
-        // Run V28 reference
         let mut plan_args: [*mut c_void; 6] = [
             (&mut p_cnt as *mut u64).cast(),
             (&mut p_off as *mut u64).cast(),
@@ -1161,7 +1125,6 @@ mod cuda_numerical {
             v28_dn.launch((32, max_tiles as u32, 1), (128, 1, 1), 0, backend.raw_stream(), &mut dn28_args).unwrap();
         }
 
-        // Run V31 register-direct single-DRAM-load-per-expert kernels
         let mut gu31_args: [*mut c_void; 11] = [
             (&mut p_gu8 as *mut u64).cast(),
             (&mut p_gsc as *mut u64).cast(),

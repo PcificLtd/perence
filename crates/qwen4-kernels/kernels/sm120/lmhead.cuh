@@ -1,8 +1,5 @@
-// LM-head NVFP4 top-k, shortlist, grammar-masked top-k, GPU argmax, stochastic/greedy verify, and MTP kernels.
 #pragma once
 
-// Broadcast-add fc_embed_out [B, 2048] + fc_hidden_out [B, 4, 2048] -> mtp_hc_streams [B, 4, 2048].
-// Grid: (B, 8, 1), Block: (256, 1, 1).
 extern "C" __global__ void mtp_broadcast_add_4x2048(
     const float* __restrict__ fc_embed_out,
     const float* __restrict__ fc_hidden_out,
@@ -22,24 +19,19 @@ extern "C" __global__ void mtp_broadcast_add_4x2048(
     }
 }
 
-// Stage 1: 170-SM parallel vocab argmax with vectorized float4 loads.
-//   - Grid: (num_blocks_per_row, B, 1) (e.g. (128, B, 1) saturates all 170 SMs in ~8 us!)
-//   - Block: (256, 1, 1)
-//   - Writes per-block partial (val, idx) into partial_vals[b, blockIdx.x] / partial_ids[b, blockIdx.x].
-//   - Also works standalone when gridDim.x == 1 (writes final out_max_vals / out_ids directly).
 extern "C" __global__ __launch_bounds__(256, 4) void gpu_argmax_batch_vocab(
-    const float* __restrict__ logits,       // [B, vocab_size]
-    float* __restrict__ partial_vals,       // [B, gridDim.x]
-    int32_t* __restrict__ partial_ids,      // [B, gridDim.x]
+    const float* __restrict__ logits,
+    float* __restrict__ partial_vals,
+    int32_t* __restrict__ partial_ids,
     int vocab_size,
     int B
 ) {
     const int b = blockIdx.y;
     if (b >= B || vocab_size <= 0) return;
 
-    const int tid = threadIdx.x;  // 0..255
-    const int warp_id = tid >> 5; // 0..7
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int global_tid = blockIdx.x * blockDim.x + tid;
     const int grid_stride = gridDim.x * blockDim.x;
     const float neg_inf = -__int_as_float(0x7f800000);
@@ -100,22 +92,20 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_argmax_batch_vocab(
     pdl_launch_dependents();
 }
 
-// Stage 2: Reduces per-block partial (val, idx) pairs -> exact out_ids[b] and out_max_vals[b].
-//   - Grid: (B, 1, 1), Block: (128, 1, 1)
 extern "C" __global__ __launch_bounds__(128, 8) void gpu_argmax_batch_vocab_reduce(
-    const float* __restrict__ partial_vals, // [B, num_partials]
-    const int32_t* __restrict__ partial_ids,// [B, num_partials]
-    int32_t* __restrict__ out_ids,          // [B]
-    float* __restrict__ out_max_vals,       // [B] (nullable)
+    const float* __restrict__ partial_vals,
+    const int32_t* __restrict__ partial_ids,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_max_vals,
     int num_partials,
     int B
 ) {
     const int b = blockIdx.x;
     if (b >= B || num_partials <= 0) return;
 
-    const int tid = threadIdx.x;  // 0..127
-    const int warp_id = tid >> 5; // 0..3
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const float neg_inf = -__int_as_float(0x7f800000);
 
     pdl_wait_primary();
@@ -163,16 +153,11 @@ extern "C" __global__ __launch_bounds__(128, 8) void gpu_argmax_batch_vocab_redu
     pdl_launch_dependents();
 }
 
-// Lossless MTP greedy verification on GPU right after gpu_argmax_batch_vocab_reduce:
-//   - Grid: (1, 1, 1), Block: (32, 1, 1)
-//   - Checks draft_ids[0..k_drafts] == target_argmax_ids[0..k_drafts], writes accepted prefix +
-//     correction/bonus token into out_accepted_ids[0..num_accepted], and writes out_num_accepted[0]
-//     in 1..=k_drafts+1 -> host D2H copies back ONLY 20 bytes total for k_drafts=3!
 extern "C" __global__ void gpu_mtp_greedy_verify(
-    const int32_t* __restrict__ target_argmax_ids, // [k_drafts + 1]
-    const int32_t* __restrict__ draft_ids,         // [k_drafts]
-    int32_t* __restrict__ out_accepted_ids,        // [k_drafts + 1]
-    int32_t* __restrict__ out_num_accepted,        // [1]
+    const int32_t* __restrict__ target_argmax_ids,
+    const int32_t* __restrict__ draft_ids,
+    int32_t* __restrict__ out_accepted_ids,
+    int32_t* __restrict__ out_num_accepted,
     int k_drafts
 ) {
     pdl_wait_primary();
@@ -196,11 +181,6 @@ extern "C" __global__ void gpu_mtp_greedy_verify(
     pdl_launch_dependents();
 }
 
-// Dedicated pre-converted X_fp16 NVFP4 lm_head B=1 GEMV tuned for N = 248,320, K = 2048:
-//   - 4 warps = 4 rows/block (62,080 blocks), streaming ld_cs_u4 + ld_cs_u16_sm120
-//   - K == 2048 fast path issues both uint4 weight loads upfront to double GDDR7 MLP per warp!
-//   - 0 bytes SMEM, 0 __syncthreads(), ZERO F32->FP16 conversion in inner loop.
-// Grid: ((N + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_lmhead_fp16x_b1_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
@@ -210,7 +190,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_lmhead_fp16x_b1_
     int N,
     int K
 ) {
-    const int warp_id = threadIdx.x >> 5; // 0..3
+    const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp_id;
     if (row >= N) return;
@@ -223,10 +203,10 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_lmhead_fp16x_b1_
 
     float acc = 0.0f;
     if (K == 2048) {
-        const uint4 raw0 = ld_cs_u4(w_row + lane);
-        const uint4 raw1 = ld_cs_u4(w_row + lane + 32);
-        const uint16_t sc_raw0 = ld_cs_u16_sm120(s_row + lane);
-        const uint16_t sc_raw1 = ld_cs_u16_sm120(s_row + lane + 32);
+        const uint4 raw0 = ld_l2_256b_u4_sm120(w_row + lane);
+        const uint4 raw1 = ld_l2_256b_u4_sm120(w_row + lane + 32);
+        const uint16_t sc_raw0 = __ldg(s_row + lane);
+        const uint16_t sc_raw1 = __ldg(s_row + lane + 32);
 
         const uint8_t* b0 = reinterpret_cast<const uint8_t*>(&raw0);
         const float2 sc0 = fp8x2_to_f2(sc_raw0);
@@ -244,9 +224,9 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemv_nvfp4_lmhead_fp16x_b1_
     } else {
         const int k_vec = K >> 5;
         for (int i = lane; i < k_vec; i += 32) {
-            const uint4 raw = ld_cs_u4(w_row + i);
+            const uint4 raw = ld_l2_256b_u4_sm120(w_row + i);
             const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&raw);
-            const float2 sc = fp8x2_to_f2(ld_cs_u16_sm120(s_row + i));
+            const float2 sc = fp8x2_to_f2(__ldg(s_row + i));
             const __half* xh = X_fp16 + (i << 5);
 
             const float g0 = dot16_fp4_fp16x_h2_sm120(bytes, xh);
@@ -264,40 +244,35 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_batc
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,     // [B, K]
-    int N,                                 // vocab_size (e.g. 248320)
-    int K,                                 // hidden_size (e.g. 2048)
-    int B,                                 // 1..=8
-    int top_k,                             // 1..=32
-    float* __restrict__ partial_vals,      // [B, gridDim.x, top_k]
-    int32_t* __restrict__ partial_ids      // [B, gridDim.x, top_k]
+    const __half* __restrict__ X_fp16,
+    int N,
+    int K,
+    int B,
+    int top_k,
+    float* __restrict__ partial_vals,
+    int32_t* __restrict__ partial_ids
 ) {
     if (B <= 0 || B > 8 || N <= 0 || top_k <= 0) return;
 
-    const int tid = threadIdx.x;           // 0..255 (or 0..127)
-    const int num_warps = blockDim.x >> 5; // 8 for Block=256, 4 for Block=128
-    const int warp_id = tid >> 5;          // 0..num_warps-1
-    const int lane = tid & 31;             // 0..31
+    const int tid = threadIdx.x;
+    const int num_warps = blockDim.x >> 5;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int eff_k = (top_k > 32) ? 32 : top_k;
     const float neg_inf = -__int_as_float(0x7f800000);
 
     __shared__ union {
-        __align__(16) uint4 s_x[8][256];   // 32 KiB SMEM: 8 tokens x 2048 FP16
+        __align__(16) uint4 s_x[8][256];
         struct {
-            float s_sorted_v[8][32];       // 1 KiB SMEM: per-warp sorted Top-K values
-            int32_t s_sorted_i[8][32];     // 1 KiB SMEM: per-warp sorted Top-K ids
+            float s_sorted_v[8][32];
+            int32_t s_sorted_i[8][32];
         } m;
     } smem;
-    // Wave 4.9C: Store per-token warp Top-K threshold across lanes 0..7 in 1 register instead of
-    // SMEM -> drops SMEM 34,048 B -> 32,768 B (2-3 CTAs/SM instead of 1!).
     float cur_min_lane = neg_inf;
 
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
 
-    // Stage X_fp16 ONCE per persistent block when K <= 2048 (covers Qwen4 HIDDEN_SIZE=2048!).
     if (K <= 2048) {
         const int tile_u4 = K >> 3;
         for (int bi = 0; bi < B; ++bi) {
@@ -539,7 +514,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_batc
         }
     }
 
-    // Ensure all warps finish reading smem.s_x before block_merge_warps_topk_sm120 reuses unioned smem.m!
     __syncthreads();
 
     {
@@ -609,39 +583,32 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_batc
 ;
 }
 
-// V10-P3: Low-SMEM, high-occupancy 170-SM persistent NVFP4 `lm_head` + Stage-1 Top-K (`1 <= top_k <= 32`)
-// specialized for `B = 1..=2`:
-//   - Uses ONLY 8 KiB SMEM (`s_x[2][256]`) + 2 KiB merge buffer -> 4 blocks/SM (2x occupancy vs batched!),
-//     <= 72 regs, 0 spills, 32-byte `ld_cs_u8_v8_sm120`, zero-shuffle direct-fill Top-K, and greedy fast path!
-// Grid: (170, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void gemv_nvfp4_lmhead_topk_b2_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,     // [B, K]
-    int N,                                 // vocab_size (e.g. 248320)
-    int K,                                 // hidden_size (e.g. 2048)
-    int B,                                 // 1..=2
-    int top_k,                             // 1..=32
-    float* __restrict__ partial_vals,      // [B, gridDim.x, top_k]
-    int32_t* __restrict__ partial_ids      // [B, gridDim.x, top_k]
+    const __half* __restrict__ X_fp16,
+    int N,
+    int K,
+    int B,
+    int top_k,
+    float* __restrict__ partial_vals,
+    int32_t* __restrict__ partial_ids
 ) {
     if (B <= 0 || B > 2 || N <= 0 || top_k <= 0) return;
 
-    const int tid = threadIdx.x;           // 0..255
-    const int num_warps = blockDim.x >> 5; // 8 for Block=256
-    const int warp_id = tid >> 5;          // 0..num_warps-1
-    const int lane = tid & 31;             // 0..31
+    const int tid = threadIdx.x;
+    const int num_warps = blockDim.x >> 5;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int eff_k = (top_k > 32) ? 32 : top_k;
     const float neg_inf = -__int_as_float(0x7f800000);
 
-    __shared__ __align__(16) uint4 s_x[2][256]; // 8 KiB SMEM: 2 tokens x 2048 FP16
-    __shared__ float s_sorted_v[8][32];         // 1 KiB SMEM
-    __shared__ int32_t s_sorted_i[8][32];       // 1 KiB SMEM
+    __shared__ __align__(16) uint4 s_x[2][256];
+    __shared__ float s_sorted_v[8][32];
+    __shared__ int32_t s_sorted_i[8][32];
 
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
 
     if (K <= 2048) {
@@ -915,40 +882,32 @@ extern "C" __global__ __launch_bounds__(256, 4) void gemv_nvfp4_lmhead_topk_b2_s
 ;
 }
 
-// V11-P3: Dedicated 170-SM persistent NVFP4 `lm_head` + Stage-1 Top-K (`1 <= top_k <= 32`)
-// specialized for `B = 1..=4`:
-//   - Uses 16 KiB SMEM (`s_x[4][256]`) + 2 KiB merge buffer = 18 KiB total -> high occupancy!
-//   - Explicit scalar registers (`tk_v0..3`, `tk_i0..3`, `cur_min0..3`) guarantee 0 stack frame, 0 spills!
-//   - 32-byte `ld_cs_u8_v8_sm120`, zero-shuffle direct-fill Top-K, and greedy `eff_k == 1` fast path!
-// Grid: (170, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_b4_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,     // [B, K]
-    int N,                                 // vocab_size (e.g. 248320)
-    int K,                                 // hidden_size (e.g. 2048)
-    int B,                                 // 1..=4
-    int top_k,                             // 1..=32
-    float* __restrict__ partial_vals,      // [B, gridDim.x, top_k]
-    int32_t* __restrict__ partial_ids      // [B, gridDim.x, top_k]
+    const __half* __restrict__ X_fp16,
+    int N,
+    int K,
+    int B,
+    int top_k,
+    float* __restrict__ partial_vals,
+    int32_t* __restrict__ partial_ids
 ) {
     if (B <= 0 || B > 4 || N <= 0 || top_k <= 0) return;
 
-    const int tid = threadIdx.x;           // 0..255
-    const int num_warps = blockDim.x >> 5; // 8 for Block=256
-    const int warp_id = tid >> 5;          // 0..num_warps-1
-    const int lane = tid & 31;             // 0..31
+    const int tid = threadIdx.x;
+    const int num_warps = blockDim.x >> 5;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int eff_k = (top_k > 32) ? 32 : top_k;
     const float neg_inf = -__int_as_float(0x7f800000);
 
-    __shared__ __align__(16) uint4 s_x[4][256]; // 16 KiB SMEM: 4 tokens x 2048 FP16
-    __shared__ float s_sorted_v[8][32];         // 1 KiB SMEM
-    __shared__ int32_t s_sorted_i[8][32];       // 1 KiB SMEM
+    __shared__ __align__(16) uint4 s_x[4][256];
+    __shared__ float s_sorted_v[8][32];
+    __shared__ int32_t s_sorted_i[8][32];
 
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
 
     if (K <= 2048) {
@@ -1346,31 +1305,26 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_b4_s
 ;
 }
 
-// V8-P4: Stage-2 exact merge of `num_partials` partial Top-K lists + `inv_temp` softmax +
-// `min_p` + `top_p` nucleus filter + renormalization + optional Philox-4x32-10 sample!
-//   - Reads `inv_temp, top_p, min_p` from `d_sample_f32[0..2]` and `seed_lo, seed_hi, step,
-//     top_k_eff` from `d_rng_u32[0..3]` so ONE CUDA Graph works for ANY sampling params & seed!
-// Grid: (B, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_reduce(
-    const float* __restrict__ partial_vals,    // [B, num_partials, partial_top_k]
-    const int32_t* __restrict__ partial_ids,   // [B, num_partials, partial_top_k]
+    const float* __restrict__ partial_vals,
+    const int32_t* __restrict__ partial_ids,
     int num_partials,
     int partial_top_k,
-    const float* __restrict__ d_sample_f32,    // [3]: [inv_temp, top_p, min_p]
-    const uint32_t* __restrict__ d_rng_u32,    // [4]: [seed_lo, seed_hi, step, top_k_eff]
+    const float* __restrict__ d_sample_f32,
+    const uint32_t* __restrict__ d_rng_u32,
     uint32_t rng_substream,
-    int32_t* __restrict__ out_ids,             // [B, 32]
-    float* __restrict__ out_probs,             // [B, 32]
-    int32_t* __restrict__ out_lens,            // [B]
-    int32_t* __restrict__ out_sampled_ids,     // [B] (nullable)
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_probs,
+    int32_t* __restrict__ out_lens,
+    int32_t* __restrict__ out_sampled_ids,
     int B
 ) {
     const int b = blockIdx.x;
     if (b >= B || num_partials <= 0 || partial_top_k <= 0) return;
 
-    const int tid = threadIdx.x;  // 0..255
-    const int warp_id = tid >> 5; // 0..7
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const float neg_inf = -__int_as_float(0x7f800000);
 
     __shared__ float s_wv[8];
@@ -1393,7 +1347,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
     const int max_k = (partial_top_k > 32) ? 32 : partial_top_k;
     int k_eff = (k_req_raw <= 0) ? max_k : ((k_req_raw > max_k) ? max_k : k_req_raw);
     if (inv_temp <= 0.0f) {
-        k_eff = 1; // Greedy fast path: only 1 global argmax pass!
+        k_eff = 1;
     }
 
     const size_t batch_stride = (size_t)num_partials * (size_t)partial_top_k;
@@ -1404,7 +1358,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
     __syncthreads();
 
     if (num_partials <= 256) {
-        // O(1)-per-iter sorted-cursor merge across <= 256 descending partial lists.
         int cur = 0;
         const size_t my_base = (size_t)tid * (size_t)partial_top_k;
         float my_v = neg_inf;
@@ -1483,8 +1436,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
             }
         }
     } else if (num_partials <= 1024) {
-        // V12-B: O(1)-per-iter 4-slot sorted-cursor merge across 257..=1024 descending partial lists
-        // (covers 3x-occupancy num_partials = 510 across 170 SMs with ZERO extra SMEM and ZERO spills!).
         int cur0 = 0, cur1 = 0, cur2 = 0, cur3 = 0;
         float v0 = neg_inf, v1 = neg_inf, v2 = neg_inf, v3 = neg_inf;
         int32_t i0 = 0x7fffffff, i1 = 0x7fffffff, i2 = 0x7fffffff, i3 = 0x7fffffff;
@@ -1589,7 +1540,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
             }
         }
     } else {
-        // General fallback for num_partials > 1024: scan all candidates excluding already-picked IDs.
         const int total_cands = num_partials * partial_top_k;
         for (int r = 0; r < k_eff; ++r) {
             float bv = neg_inf;
@@ -1641,7 +1591,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
         }
     }
 
-    // Warp 0 performs exact softmax + min_p + top_p nucleus filter + renorm + optional Philox sample!
     if (tid < 32) {
         const int valid_k = s_valid_k;
         const int32_t id_i = (tid < valid_k) ? s_top_i[tid] : -1;
@@ -1668,7 +1617,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
                 p = 0.0f;
             }
 
-            // Inclusive prefix sum for nucleus top_p cutoff (keeps first token crossing top_p).
             float cdf = p;
             #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
@@ -1711,29 +1659,24 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
     pdl_launch_dependents();
 }
 
-// V8-P4: 1-warp exact lossless speculative rejection sampling for `k_drafts = 1..=7` (`B = k + 1 <= 8`):
-//   - Works for T = 0.0 greedy, T > 0 stochastic MTP drafts, AND point-mass JSON/N-gram drafts
-//     (either `draft_lens[j] == 1, draft_probs[j, 0] == 1.0` OR `draft_ids == nullptr`)!
-//   - 100% CUDA Graph safe, writes ONLY `out_accepted_ids[0..k_drafts]` + `out_num_accepted[0]`!
-// Grid: (1, 1, 1), Block: (32, 1, 1).
 extern "C" __global__ __launch_bounds__(32, 1) void gpu_mtp_stochastic_verify(
-    const int32_t* __restrict__ target_ids,    // [k_drafts + 1, 32]
-    const float* __restrict__ target_probs,    // [k_drafts + 1, 32]
-    const int32_t* __restrict__ target_lens,   // [k_drafts + 1]
-    const int32_t* __restrict__ draft_tokens,  // [k_drafts]
-    const int32_t* __restrict__ draft_ids,     // [k_drafts, 32] (nullable -> point-mass q=1.0)
-    const float* __restrict__ draft_probs,     // [k_drafts, 32] (nullable -> point-mass q=1.0)
-    const int32_t* __restrict__ draft_lens,    // [k_drafts]     (nullable -> point-mass q=1.0)
-    const float* __restrict__ d_sample_f32,    // [3]: [inv_temp, top_p, min_p]
-    const uint32_t* __restrict__ d_rng_u32,    // [4]: [seed_lo, seed_hi, step, top_k_eff]
-    int32_t* __restrict__ out_accepted_ids,    // [k_drafts + 1]
-    int32_t* __restrict__ out_num_accepted,    // [1]
-    int k_drafts                               // 0..=7
+    const int32_t* __restrict__ target_ids,
+    const float* __restrict__ target_probs,
+    const int32_t* __restrict__ target_lens,
+    const int32_t* __restrict__ draft_tokens,
+    const int32_t* __restrict__ draft_ids,
+    const float* __restrict__ draft_probs,
+    const int32_t* __restrict__ draft_lens,
+    const float* __restrict__ d_sample_f32,
+    const uint32_t* __restrict__ d_rng_u32,
+    int32_t* __restrict__ out_accepted_ids,
+    int32_t* __restrict__ out_num_accepted,
+    int k_drafts
 ) {
     pdl_wait_primary();
 
     if (blockIdx.x == 0) {
-        const int lane = threadIdx.x; // 0..31
+        const int lane = threadIdx.x;
         const float inv_temp = d_sample_f32[0];
         const uint32_t seed_lo = d_rng_u32[0];
         const uint32_t seed_hi = d_rng_u32[1];
@@ -1741,7 +1684,6 @@ extern "C" __global__ __launch_bounds__(32, 1) void gpu_mtp_stochastic_verify(
         const bool has_draft_dist =
             (draft_ids != nullptr) && (draft_probs != nullptr) && (draft_lens != nullptr);
 
-        // Qwen4 EOS (`<|im_end|>`) fallback when a grammar bitmask masks out every token (never emit -1).
         constexpr int32_t kQwen4EosFallback = 248044;
         if (inv_temp <= 0.0f) {
             if (lane == 0) {
@@ -1852,19 +1794,16 @@ extern "C" __global__ __launch_bounds__(32, 1) void gpu_mtp_stochastic_verify(
     pdl_launch_dependents();
 }
 
-// V9-4A: 1-warp GPU-side MTP control & Top-K draft state advance so `sync + k=3 MTP draft steps`
-// run in ONE single `cuGraphLaunch` with ZERO intermediate host H2D/D2D copies!
-// Grid: (1, 1, 1), Block: (32, 1, 1).
 extern "C" __global__ __launch_bounds__(32, 1) void mtp_advance_ctrl_sm120(
-    int32_t* __restrict__ d_mtp_ctrl,          // [3]: [tok_id, rope_pos, kv_pos]
-    const int32_t* __restrict__ d_sampled_tok, // [1]: sampled token from this MTP step
-    int32_t* __restrict__ d_draft_tokens,      // [k_drafts] (nullable)
-    const int32_t* __restrict__ step_ids,      // [32] (nullable)
-    const float* __restrict__ step_probs,      // [32] (nullable)
-    const int32_t* __restrict__ step_lens,     // [1]  (nullable)
-    int32_t* __restrict__ draft_ids,           // [k_drafts, 32] (nullable)
-    float* __restrict__ draft_probs,           // [k_drafts, 32] (nullable)
-    int32_t* __restrict__ draft_lens,          // [k_drafts]     (nullable)
+    int32_t* __restrict__ d_mtp_ctrl,
+    const int32_t* __restrict__ d_sampled_tok,
+    int32_t* __restrict__ d_draft_tokens,
+    const int32_t* __restrict__ step_ids,
+    const float* __restrict__ step_probs,
+    const int32_t* __restrict__ step_lens,
+    int32_t* __restrict__ draft_ids,
+    float* __restrict__ draft_probs,
+    int32_t* __restrict__ draft_lens,
     int step_idx,
     int adv_kv_delta
 ) {
@@ -1872,7 +1811,7 @@ extern "C" __global__ __launch_bounds__(32, 1) void mtp_advance_ctrl_sm120(
     trace_stamp_slot_v13_sm120((step_idx < 0) ? PERENCE_TRACE_DRAFT_BEGIN : PERENCE_TRACE_DRAFT_END);
 
     if (blockIdx.x == 0) {
-        const int lane = threadIdx.x; // 0..31
+        const int lane = threadIdx.x;
         if (lane == 0) {
             const int32_t tok = d_sampled_tok[0];
             d_mtp_ctrl[0] = tok;
@@ -1899,35 +1838,30 @@ extern "C" __global__ __launch_bounds__(32, 1) void mtp_advance_ctrl_sm120(
     pdl_launch_dependents();
 }
 
-// V9-4B: Fused MTP direct embedding lookup + Gemma RMSNorm (`pre_fc_norm_embedding`) -> FP16 AND
-// 4-stream grouped Gemma RMSNorm (`pre_fc_norm_hidden`) on `hc_streams` -> FP16 in ONE launch!
-// Eliminates 4x embed replication, `sync_b` D2D memcpys, and standalone F32->FP16 conversions.
-// Grid: (sync_b * 4, 1, 1) [or (max(4, sync_b * 4), 1, 1)], Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void fused_mtp_embed_and_norm_fp16_sm120(
-    const __nv_bfloat16* __restrict__ embed_w,    // [vocab, 2048] bf16
-    const int32_t* __restrict__ d_tok_ids,        // [sync_b] i32 (or d_mtp_ctrl when use_dev_tok_from_ctrl != 0)
-    const float* __restrict__ hc_streams,         // [sync_b, 4, 2048] f32
-    const __nv_bfloat16* __restrict__ norm_emb_w, // [2048] bf16
-    const __nv_bfloat16* __restrict__ norm_hid_w, // [4, 2048] bf16
-    __half* __restrict__ emb_norm_fp16,           // [sync_b, 2048] f16
-    __half* __restrict__ hid_norm_fp16,           // [sync_b, 4, 2048] f16
+    const __nv_bfloat16* __restrict__ embed_w,
+    const int32_t* __restrict__ d_tok_ids,
+    const float* __restrict__ hc_streams,
+    const __nv_bfloat16* __restrict__ norm_emb_w,
+    const __nv_bfloat16* __restrict__ norm_hid_w,
+    __half* __restrict__ emb_norm_fp16,
+    __half* __restrict__ hid_norm_fp16,
     float eps,
     int sync_b,
     int use_dev_tok_from_ctrl
 ) {
-    const int b = static_cast<int>(blockIdx.x) >> 2; // 0..sync_b-1
-    const int s = static_cast<int>(blockIdx.x) & 3;  // 0..3
+    const int b = static_cast<int>(blockIdx.x) >> 2;
+    const int s = static_cast<int>(blockIdx.x) & 3;
     if (sync_b <= 0 || b >= sync_b) return;
 
-    const int tid = threadIdx.x;  // 0..255
-    const int warp_id = tid >> 5; // 0..7
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
 
     __shared__ float s_sum[8];
 
     pdl_wait_primary();
 
-    // 1. Stream `s` of `hc_streams[b, s, 0..2048]` -> Gemma RMSNorm (`norm_hid_w[s]`) -> `hid_norm_fp16`.
     {
         const size_t h_off = ((size_t)b * 4 + (size_t)s) * 2048 + (size_t)(tid << 3);
         const float4 x0 = *reinterpret_cast<const float4*>(hc_streams + h_off);
@@ -1961,7 +1895,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_mtp_embed_and_norm_fp
         *reinterpret_cast<uint4*>(hid_norm_fp16 + h_off) = out_u4;
     }
 
-    // 2. Leader stream block (`s == 0`) directly embeds `d_tok_ids[b]` -> Gemma RMSNorm -> `emb_norm_fp16`.
     if (s == 0) {
         const int32_t tok = (use_dev_tok_from_ctrl != 0 && sync_b == 1) ? d_tok_ids[0] : d_tok_ids[b];
         const uint4 eraw = *reinterpret_cast<const uint4*>(
@@ -2005,31 +1938,27 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_mtp_embed_and_norm_fp
     pdl_launch_dependents();
 }
 
-// V9-4C: Fused MTP `fc_embedding [2048, 2048]` + `fc_hidden [2048, 2048]` + broadcast add into
-// `hc_out [sync_b, 4, 2048]` in FP16x2, reading BOTH weight matrices strictly ONCE for ANY
-// `sync_b = 1..=8` using L2-persistent `ld_evict_last_u4_sm120` (0 spills!).
-// Grid: (512, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 3) void fused_mtp_fc_add_hc_sm120(
-    const uint8_t* __restrict__ W_emb_u8,      // [2048, 1024] packed NVFP4
-    const uint8_t* __restrict__ W_emb_sc,      // [2048, 128] FP8 E4M3 scales
+    const uint8_t* __restrict__ W_emb_u8,
+    const uint8_t* __restrict__ W_emb_sc,
     float emb_ts,
-    const uint8_t* __restrict__ W_hid_u8,      // [2048, 1024] packed NVFP4
-    const uint8_t* __restrict__ W_hid_sc,      // [2048, 128] FP8 E4M3 scales
+    const uint8_t* __restrict__ W_hid_u8,
+    const uint8_t* __restrict__ W_hid_sc,
     float hid_ts,
-    const __half* __restrict__ emb_norm_fp16,  // [sync_b, 2048] f16
-    const __half* __restrict__ hid_norm_fp16,  // [sync_b, 4, 2048] f16
-    float* __restrict__ hc_out,                // [sync_b, 4, 2048] f32
+    const __half* __restrict__ emb_norm_fp16,
+    const __half* __restrict__ hid_norm_fp16,
+    float* __restrict__ hc_out,
     int sync_b
 ) {
     if (sync_b <= 0 || blockIdx.x >= 512) return;
 
-    const int tid = threadIdx.x;  // 0..127
-    const int warp_id = tid >> 5; // 0..3
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
 
-    __shared__ __align__(16) uint4 s_x[8][256]; // 32 KiB XOR-swizzled FP16 activations
-    __shared__ float s_emb_val[4][8];           // 128 B: fc_embedding output per (warp_row, b)
+    __shared__ __align__(16) uint4 s_x[8][256];
+    __shared__ float s_emb_val[4][8];
 
     const int u0 = tid;
     const int u1 = tid + 128;
@@ -2038,8 +1967,6 @@ extern "C" __global__ __launch_bounds__(128, 3) void fused_mtp_fc_add_hc_sm120(
 
     pdl_wait_primary();
 
-    // Load `W_emb[row]` and `W_hid[row]` ONCE into registers using L2::evict_last and tile `sync_b`
-    // in chunks of 8 (no >8 clamp; unrolled acc[8] eliminates STACK 32 local-memory spill).
     const uint4* w_emb_row = reinterpret_cast<const uint4*>(W_emb_u8 + (size_t)row * 1024);
     const uint16_t* s_emb_row = reinterpret_cast<const uint16_t*>(W_emb_sc + (size_t)row * 128);
     const uint4 emb_r0 = ld_evict_last_u4_sm120(w_emb_row + lane);
@@ -2142,7 +2069,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void fused_mtp_fc_add_hc_sm120(
 
         for (int b0 = 0; b0 < chunk_b; b0 += 2) {
             const int tile_b = min(2, chunk_b - b0);
-            const int tile_streams = tile_b * 4; // 4 or 8 streams
+            const int tile_streams = tile_b * 4;
 
             for (int si = 0; si < tile_streams; ++si) {
                 const uint4* x_u4 = reinterpret_cast<const uint4*>(
@@ -2239,35 +2166,27 @@ extern "C" __global__ __launch_bounds__(128, 3) void fused_mtp_fc_add_hc_sm120(
     pdl_launch_dependents();
 }
 
-// V10-P4: Low-SMEM, high-occupancy B=1 fused MTP `fc_embedding [2048, 2048]` + `fc_hidden [2048, 2048]`
-// + broadcast add into `hc_out [1, 4, 2048]`:
-//   - Hoists L2-persistent `W_emb` load ABOVE `pdl_wait_primary()`!
-//   - Computes `fc_embedding` directly from L1-hot 4 KiB `emb_norm_fp16` (0 barriers!).
-//   - Stages 4 hidden streams in ONLY 16 KiB SMEM (`s_x[4][256]`) instead of 32 KiB -> 6 blocks/SM,
-//     <= 64 regs, 1 barrier total, 0 spills!
-// Grid: (512, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void fused_mtp_fc_add_hc_b1_sm120(
-    const uint8_t* __restrict__ W_emb_u8,      // [2048, 1024] packed NVFP4
-    const uint8_t* __restrict__ W_emb_sc,      // [2048, 128] FP8 E4M3 scales
+    const uint8_t* __restrict__ W_emb_u8,
+    const uint8_t* __restrict__ W_emb_sc,
     float emb_ts,
-    const uint8_t* __restrict__ W_hid_u8,      // [2048, 1024] packed NVFP4
-    const uint8_t* __restrict__ W_hid_sc,      // [2048, 128] FP8 E4M3 scales
+    const uint8_t* __restrict__ W_hid_u8,
+    const uint8_t* __restrict__ W_hid_sc,
     float hid_ts,
-    const __half* __restrict__ emb_norm_fp16,  // [1, 2048] f16
-    const __half* __restrict__ hid_norm_fp16,  // [1, 4, 2048] f16
-    float* __restrict__ hc_out,                // [1, 4, 2048] f32
+    const __half* __restrict__ emb_norm_fp16,
+    const __half* __restrict__ hid_norm_fp16,
+    float* __restrict__ hc_out,
     int sync_b
 ) {
     if (sync_b <= 0 || blockIdx.x >= 512) return;
 
-    const int tid = threadIdx.x;  // 0..127
-    const int warp_id = tid >> 5; // 0..3
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
 
-    __shared__ __align__(16) uint4 s_x[4][256]; // 16 KiB XOR-swizzled FP16 for 4 hidden streams
+    __shared__ __align__(16) uint4 s_x[4][256];
 
-    // Hoist read-only L2-persistent W_emb[row] first half ABOVE pdl_wait_primary()!
     const uint4* w_emb_row = reinterpret_cast<const uint4*>(W_emb_u8 + (size_t)row * 1024);
     const uint16_t* s_emb_row = reinterpret_cast<const uint16_t*>(W_emb_sc + (size_t)row * 128);
     const uint4 emb_r0 = ld_evict_last_u4_sm120(w_emb_row + lane);
@@ -2275,7 +2194,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_mtp_fc_add_hc_b1_sm12
 
     pdl_wait_primary();
 
-    // Phase 1: Compute fc_embedding directly from L1-resident 4 KiB emb_norm_fp16 (0 barriers!).
     float emb_val;
     {
         const uint8_t* b0 = reinterpret_cast<const uint8_t*>(&emb_r0);
@@ -2294,7 +2212,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_mtp_fc_add_hc_b1_sm12
         emb_val = warp_reduce_sum(emb_acc) * emb_ts;
     }
 
-    // Phase 2: Stage 4 hidden streams into 16 KiB SMEM & compute fc_hidden in ONE W_hid read!
     const int u0 = tid;
     const int u1 = tid + 128;
     const int sw0 = smem_x_swiz_u4_sm120(u0 >> 2, u0 & 3);
@@ -2329,39 +2246,37 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_mtp_fc_add_hc_b1_sm12
     pdl_launch_dependents();
 }
 
-// Grid: (510, 1, 1), Block: (256, 1, 1). LB(256, 3) keeps 3 CTAs/SM for full GDDR7 latency hiding.
-extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_fast_v19_sm120(
+extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_lmhead_topk_fast_v19_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,     // [B, K]
-    int N,                                 // vocab_size (e.g. 248320)
-    int K,                                 // hidden_size (e.g. 2048)
-    int B,                                 // 1..=8
-    int top_k,                             // 1..=32
-    float* __restrict__ partial_vals,      // [B, gridDim.x, top_k]
-    int32_t* __restrict__ partial_ids      // [B, gridDim.x, top_k]
+    const __half* __restrict__ X_fp16,
+    int N,
+    int K,
+    int B,
+    int top_k,
+    float* __restrict__ partial_vals,
+    int32_t* __restrict__ partial_ids
 ) {
     if (B <= 0 || B > 8 || N <= 0 || top_k <= 0 || blockDim.x != 256) return;
 
-    const int tid = threadIdx.x;           // 0..255
-    constexpr int num_warps = 8;           // Block = (256, 1, 1) only (a runtime count spills on sm_120a)
-    const int warp_id = tid >> 5;          // 0..num_warps-1
-    const int lane = tid & 31;             // 0..31
+    const int tid = threadIdx.x;
+    constexpr int num_warps = 8;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int eff_k = (top_k > 32) ? 32 : top_k;
     const float neg_inf = -__int_as_float(0x7f800000);
 
     __shared__ union {
-        __align__(16) uint4 s_x[8][256];   // 32 KiB SMEM: 8 tokens x 2048 FP16
+        __align__(16) uint4 s_x[8][256];
         struct {
-            float v[8][8][32];             // 8 KiB SMEM: [token][warp] sorted Top-K values
-            int32_t i[8][8][32];           // 8 KiB SMEM: [token][warp] sorted Top-K ids
+            float v[8][8][32];
+            int32_t i[8][8][32];
         } m;
     } smem;
-    __shared__ float s_cur_min[8][8];      // 256 B SMEM: warp-uniform Top-K threshold per token
+    __shared__ float s_cur_min[8][8];
 
     pdl_wait_primary();
-    // Early PDL trigger (as in gemv_nvfp4_lmhead_topk_batched_sm120).
     pdl_launch_dependents();
 
     if (lane < 8) {
@@ -2369,7 +2284,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_fast
     }
     __syncwarp();
 
-    // Stage X_fp16 ONCE per persistent block when K <= 2048 (covers Qwen4 HIDDEN_SIZE=2048!).
     if (K <= 2048) {
         const int tile_u4 = K >> 3;
         for (int bi = 0; bi < B; ++bi) {
@@ -2388,7 +2302,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_fast
     int fill_cnt = 0;
 
     const int k_vec = K >> 5;
-    const bool aligned_32 = ((reinterpret_cast<uintptr_t>(W_u8) & 31u) == 0u) && (((K >> 1) & 31) == 0);
+#ifdef QWEN4_L2_96MB_STREAM_EXPERTS
+    const uint64_t evict_pol = createpolicy_l2_evict_first_sm120();
+#endif
 
     for (int row = blockIdx.x * num_warps + warp_id; row < N; row += gridDim.x * num_warps) {
         const uint4* w_row = reinterpret_cast<const uint4*>(W_u8 + (size_t)row * (K >> 1));
@@ -2398,161 +2314,143 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_fast
         float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
 
         if (K <= 2048) {
-            if (aligned_32) {
+#ifdef QWEN4_L2_96MB_STREAM_EXPERTS
+            if (((reinterpret_cast<uintptr_t>(W_u8) & 31u) == 0u) && (((K >> 1) & 31) == 0)) {
                 const int k_vec2 = K >> 6;
                 const uint32_t* s_row_u32 = reinterpret_cast<const uint32_t*>(s_row);
                 for (int c2 = lane; c2 < k_vec2; c2 += 32) {
-#ifdef QWEN4_WIDE_L2_SM120A
-                    const uint4x2_sm120 raw2 = {
-                        ld_l2_256b_u4_sm120(w_row + (c2 << 1)),
-                        ld_l2_256b_u4_sm120(w_row + (c2 << 1) + 1)
-                    };
-                    const uint32_t sc_u32 = __ldg(s_row_u32 + c2);
-#else
-                    const uint4x2_sm120 raw2 = ld_cs_u8_v8_sm120(w_row + (c2 << 1));
+                    const uint4 r0 = ld_cs_u4_pol_5090(w_row + (c2 << 1), evict_pol);
+                    const uint4 r1 = ld_cs_u4_pol_5090(w_row + (c2 << 1) + 1, evict_pol);
                     const uint32_t sc_u32 = ld_cs_u32_sm120(s_row_u32 + c2);
-#endif
-                    #pragma unroll 1
+                    #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        const uint4 raw = (h == 0) ? raw2.lo : raw2.hi;
-                        const float2 sc = fp8x2_to_f2(
-                            static_cast<uint16_t>((h == 0) ? (sc_u32 & 0xFFFFu) : (sc_u32 >> 16))
-                        );
+                        const uint4 cur = (h == 0) ? r0 : r1;
+                        const float2 sc = fp8x2_to_f2(static_cast<uint16_t>((h == 0) ? (sc_u32 & 0xffffu) : (sc_u32 >> 16)));
                         const int c = (c2 << 1) + h;
                         {
                             const int s0 = smem_x_swiz_u4_sm120(c, 0);
                             const int s1 = smem_x_swiz_u4_sm120(c, 1);
-                            const __half2 w0 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.x));
-                            const __half2 w1 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.x >> 8));
-                            const __half2 w2 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.x >> 16));
-                            const __half2 w3 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.x >> 24));
-                            const __half2 w4 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.y));
-                            const __half2 w5 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.y >> 8));
-                            const __half2 w6 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.y >> 16));
-                            const __half2 w7 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.y >> 24));
-                            acc0 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[0], s0, s1, sc.x, acc0);
-                            if (B > 1) acc1 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[1], s0, s1, sc.x, acc1);
-                            if (B > 2) acc2 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[2], s0, s1, sc.x, acc2);
-                            if (B > 3) acc3 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[3], s0, s1, sc.x, acc3);
-                            if (B > 4) acc4 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[4], s0, s1, sc.x, acc4);
-                            if (B > 5) acc5 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[5], s0, s1, sc.x, acc5);
-                            if (B > 6) acc6 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[6], s0, s1, sc.x, acc6);
-                            if (B > 7) acc7 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[7], s0, s1, sc.x, acc7);
+                            acc0 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[0], s0, s1, sc.x, acc0);
+                            if (B > 1) acc1 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[1], s0, s1, sc.x, acc1);
+                            if (B > 2) acc2 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[2], s0, s1, sc.x, acc2);
+                            if (B > 3) acc3 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[3], s0, s1, sc.x, acc3);
+                            if (B > 4) acc4 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[4], s0, s1, sc.x, acc4);
+                            if (B > 5) acc5 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[5], s0, s1, sc.x, acc5);
+                            if (B > 6) acc6 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[6], s0, s1, sc.x, acc6);
+                            if (B > 7) acc7 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[7], s0, s1, sc.x, acc7);
                         }
                         {
                             const int s2 = smem_x_swiz_u4_sm120(c, 2);
                             const int s3 = smem_x_swiz_u4_sm120(c, 3);
-                            const __half2 w0 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.z));
-                            const __half2 w1 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.z >> 8));
-                            const __half2 w2 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.z >> 16));
-                            const __half2 w3 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.z >> 24));
-                            const __half2 w4 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.w));
-                            const __half2 w5 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.w >> 8));
-                            const __half2 w6 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.w >> 16));
-                            const __half2 w7 = decode_fp4x2_to_h2_sm120(static_cast<uint8_t>(raw.w >> 24));
-                            acc0 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[0], s2, s3, sc.y, acc0);
-                            if (B > 1) acc1 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[1], s2, s3, sc.y, acc1);
-                            if (B > 2) acc2 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[2], s2, s3, sc.y, acc2);
-                            if (B > 3) acc3 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[3], s2, s3, sc.y, acc3);
-                            if (B > 4) acc4 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[4], s2, s3, sc.y, acc4);
-                            if (B > 5) acc5 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[5], s2, s3, sc.y, acc5);
-                            if (B > 6) acc6 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[6], s2, s3, sc.y, acc6);
-                            if (B > 7) acc7 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[7], s2, s3, sc.y, acc7);
+                            acc0 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[0], s2, s3, sc.y, acc0);
+                            if (B > 1) acc1 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[1], s2, s3, sc.y, acc1);
+                            if (B > 2) acc2 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[2], s2, s3, sc.y, acc2);
+                            if (B > 3) acc3 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[3], s2, s3, sc.y, acc3);
+                            if (B > 4) acc4 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[4], s2, s3, sc.y, acc4);
+                            if (B > 5) acc5 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[5], s2, s3, sc.y, acc5);
+                            if (B > 6) acc6 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[6], s2, s3, sc.y, acc6);
+                            if (B > 7) acc7 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[7], s2, s3, sc.y, acc7);
                         }
                     }
                 }
             } else {
                 for (int c = lane; c < k_vec; c += 32) {
-                    const uint4 raw = ld_cs_u4_sm120(w_row + c);
-                    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&raw);
-                    const float2 sc = fp8x2_to_f2(ld_cs_u16_sm120(s_row + c));
-                    const int s0 = smem_x_swiz_u4_sm120(c, 0);
-                    const int s1 = smem_x_swiz_u4_sm120(c, 1);
-                    const int s2 = smem_x_swiz_u4_sm120(c, 2);
-                    const int s3 = smem_x_swiz_u4_sm120(c, 3);
+                    const uint4 cur = ld_cs_u4_pol_5090(w_row + c, evict_pol);
+                    const uint16_t cur_sc = ld_cs_u16_sm120(s_row + c);
                     {
-                        const __half2 w0 = decode_fp4x2_to_h2_sm120(bytes[0]);
-                        const __half2 w1 = decode_fp4x2_to_h2_sm120(bytes[1]);
-                        const __half2 w2 = decode_fp4x2_to_h2_sm120(bytes[2]);
-                        const __half2 w3 = decode_fp4x2_to_h2_sm120(bytes[3]);
-                        const __half2 w4 = decode_fp4x2_to_h2_sm120(bytes[4]);
-                        const __half2 w5 = decode_fp4x2_to_h2_sm120(bytes[5]);
-                        const __half2 w6 = decode_fp4x2_to_h2_sm120(bytes[6]);
-                        const __half2 w7 = decode_fp4x2_to_h2_sm120(bytes[7]);
-                        acc0 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[0], s0, s1, sc.x, acc0);
-                        if (B > 1) acc1 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[1], s0, s1, sc.x, acc1);
-                        if (B > 2) acc2 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[2], s0, s1, sc.x, acc2);
-                        if (B > 3) acc3 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[3], s0, s1, sc.x, acc3);
-                        if (B > 4) acc4 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[4], s0, s1, sc.x, acc4);
-                        if (B > 5) acc5 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[5], s0, s1, sc.x, acc5);
-                        if (B > 6) acc6 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[6], s0, s1, sc.x, acc6);
-                        if (B > 7) acc7 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[7], s0, s1, sc.x, acc7);
+                        const float sc_x = fp8x2_to_f2(cur_sc).x;
+                        const int s0 = smem_x_swiz_u4_sm120(c, 0);
+                        const int s1 = smem_x_swiz_u4_sm120(c, 1);
+                        acc0 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[0], s0, s1, sc_x, acc0);
+                        if (B > 1) acc1 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[1], s0, s1, sc_x, acc1);
+                        if (B > 2) acc2 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[2], s0, s1, sc_x, acc2);
+                        if (B > 3) acc3 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[3], s0, s1, sc_x, acc3);
+                        if (B > 4) acc4 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[4], s0, s1, sc_x, acc4);
+                        if (B > 5) acc5 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[5], s0, s1, sc_x, acc5);
+                        if (B > 6) acc6 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[6], s0, s1, sc_x, acc6);
+                        if (B > 7) acc7 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[7], s0, s1, sc_x, acc7);
                     }
                     {
-                        const __half2 w0 = decode_fp4x2_to_h2_sm120(bytes[8]);
-                        const __half2 w1 = decode_fp4x2_to_h2_sm120(bytes[9]);
-                        const __half2 w2 = decode_fp4x2_to_h2_sm120(bytes[10]);
-                        const __half2 w3 = decode_fp4x2_to_h2_sm120(bytes[11]);
-                        const __half2 w4 = decode_fp4x2_to_h2_sm120(bytes[12]);
-                        const __half2 w5 = decode_fp4x2_to_h2_sm120(bytes[13]);
-                        const __half2 w6 = decode_fp4x2_to_h2_sm120(bytes[14]);
-                        const __half2 w7 = decode_fp4x2_to_h2_sm120(bytes[15]);
-                        acc0 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[0], s2, s3, sc.y, acc0);
-                        if (B > 1) acc1 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[1], s2, s3, sc.y, acc1);
-                        if (B > 2) acc2 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[2], s2, s3, sc.y, acc2);
-                        if (B > 3) acc3 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[3], s2, s3, sc.y, acc3);
-                        if (B > 4) acc4 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[4], s2, s3, sc.y, acc4);
-                        if (B > 5) acc5 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[5], s2, s3, sc.y, acc5);
-                        if (B > 6) acc6 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[6], s2, s3, sc.y, acc6);
-                        if (B > 7) acc7 = dot16_h2_smem_sm120(w0, w1, w2, w3, w4, w5, w6, w7, smem.s_x[7], s2, s3, sc.y, acc7);
+                        const float sc_y = fp8x2_to_f2(cur_sc).y;
+                        const int s2 = smem_x_swiz_u4_sm120(c, 2);
+                        const int s3 = smem_x_swiz_u4_sm120(c, 3);
+                        acc0 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[0], s2, s3, sc_y, acc0);
+                        if (B > 1) acc1 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[1], s2, s3, sc_y, acc1);
+                        if (B > 2) acc2 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[2], s2, s3, sc_y, acc2);
+                        if (B > 3) acc3 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[3], s2, s3, sc_y, acc3);
+                        if (B > 4) acc4 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[4], s2, s3, sc_y, acc4);
+                        if (B > 5) acc5 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[5], s2, s3, sc_y, acc5);
+                        if (B > 6) acc6 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[6], s2, s3, sc_y, acc6);
+                        if (B > 7) acc7 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[7], s2, s3, sc_y, acc7);
                     }
                 }
             }
+#else
+            uint4 raw = (lane < k_vec) ? ld_l2_256b_u4_sm120(w_row + lane) : make_uint4(0u, 0u, 0u, 0u);
+            uint16_t sc_raw = (lane < k_vec) ? __ldg(s_row + lane) : 0u;
+            for (int c = lane; c < k_vec; c += 32) {
+                const uint4 cur = raw;
+                const uint16_t cur_sc = sc_raw;
+                const int cn = c + 32;
+                if (cn < k_vec) {
+                    raw = ld_l2_256b_u4_sm120(w_row + cn);
+                    sc_raw = __ldg(s_row + cn);
+                }
+                {
+                    const float sc_x = fp8x2_to_f2(cur_sc).x;
+                    const int s0 = smem_x_swiz_u4_sm120(c, 0);
+                    const int s1 = smem_x_swiz_u4_sm120(c, 1);
+                    acc0 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[0], s0, s1, sc_x, acc0);
+                    if (B > 1) acc1 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[1], s0, s1, sc_x, acc1);
+                    if (B > 2) acc2 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[2], s0, s1, sc_x, acc2);
+                    if (B > 3) acc3 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[3], s0, s1, sc_x, acc3);
+                    if (B > 4) acc4 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[4], s0, s1, sc_x, acc4);
+                    if (B > 5) acc5 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[5], s0, s1, sc_x, acc5);
+                    if (B > 6) acc6 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[6], s0, s1, sc_x, acc6);
+                    if (B > 7) acc7 = dot16_fp4_smem_v19_sm120(cur.x, cur.y, smem.s_x[7], s0, s1, sc_x, acc7);
+                }
+                {
+                    const float sc_y = fp8x2_to_f2(cur_sc).y;
+                    const int s2 = smem_x_swiz_u4_sm120(c, 2);
+                    const int s3 = smem_x_swiz_u4_sm120(c, 3);
+                    acc0 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[0], s2, s3, sc_y, acc0);
+                    if (B > 1) acc1 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[1], s2, s3, sc_y, acc1);
+                    if (B > 2) acc2 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[2], s2, s3, sc_y, acc2);
+                    if (B > 3) acc3 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[3], s2, s3, sc_y, acc3);
+                    if (B > 4) acc4 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[4], s2, s3, sc_y, acc4);
+                    if (B > 5) acc5 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[5], s2, s3, sc_y, acc5);
+                    if (B > 6) acc6 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[6], s2, s3, sc_y, acc6);
+                    if (B > 7) acc7 = dot16_fp4_smem_v19_sm120(cur.z, cur.w, smem.s_x[7], s2, s3, sc_y, acc7);
+                }
+            }
+#endif
         } else {
             for (int i = lane; i < k_vec; i += 32) {
-                const uint4 raw = ld_cs_u4_sm120(w_row + i);
-                const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&raw);
-                const float2 sc = fp8x2_to_f2(ld_cs_u16_sm120(s_row + i));
+                const uint4 raw = ld_l2_256b_u4_sm120(w_row + i);
+                const uint16_t sc_raw = __ldg(s_row + i);
                 const int k_base = i << 5;
                 {
-                    const __half* xh = X_fp16 + k_base;
-                    acc0 = fmaf(dot16_fp4_fp16x_h2_sm120(bytes, xh), sc.x,
-                           fmaf(dot16_fp4_fp16x_h2_sm120(bytes + 8, xh + 16), sc.y, acc0));
+                    const float sc_x = fp8x2_to_f2(sc_raw).x;
+                    acc0 = dot16_fp4_gmem_v19_sm120(raw.x, raw.y, X_fp16 + k_base, sc_x, acc0);
+                    if (B > 1) acc1 = dot16_fp4_gmem_v19_sm120(raw.x, raw.y, X_fp16 + (size_t)K + k_base, sc_x, acc1);
+                    if (B > 2) acc2 = dot16_fp4_gmem_v19_sm120(raw.x, raw.y, X_fp16 + (size_t)2 * K + k_base, sc_x, acc2);
+                    if (B > 3) acc3 = dot16_fp4_gmem_v19_sm120(raw.x, raw.y, X_fp16 + (size_t)3 * K + k_base, sc_x, acc3);
+                    if (B > 4) acc4 = dot16_fp4_gmem_v19_sm120(raw.x, raw.y, X_fp16 + (size_t)4 * K + k_base, sc_x, acc4);
+                    if (B > 5) acc5 = dot16_fp4_gmem_v19_sm120(raw.x, raw.y, X_fp16 + (size_t)5 * K + k_base, sc_x, acc5);
+                    if (B > 6) acc6 = dot16_fp4_gmem_v19_sm120(raw.x, raw.y, X_fp16 + (size_t)6 * K + k_base, sc_x, acc6);
+                    if (B > 7) acc7 = dot16_fp4_gmem_v19_sm120(raw.x, raw.y, X_fp16 + (size_t)7 * K + k_base, sc_x, acc7);
                 }
-                if (B > 1) {
-                    const __half* xh = X_fp16 + (size_t)K + k_base;
-                    acc1 = fmaf(dot16_fp4_fp16x_h2_sm120(bytes, xh), sc.x,
-                           fmaf(dot16_fp4_fp16x_h2_sm120(bytes + 8, xh + 16), sc.y, acc1));
-                }
-                if (B > 2) {
-                    const __half* xh = X_fp16 + (size_t)2 * K + k_base;
-                    acc2 = fmaf(dot16_fp4_fp16x_h2_sm120(bytes, xh), sc.x,
-                           fmaf(dot16_fp4_fp16x_h2_sm120(bytes + 8, xh + 16), sc.y, acc2));
-                }
-                if (B > 3) {
-                    const __half* xh = X_fp16 + (size_t)3 * K + k_base;
-                    acc3 = fmaf(dot16_fp4_fp16x_h2_sm120(bytes, xh), sc.x,
-                           fmaf(dot16_fp4_fp16x_h2_sm120(bytes + 8, xh + 16), sc.y, acc3));
-                }
-                if (B > 4) {
-                    const __half* xh = X_fp16 + (size_t)4 * K + k_base;
-                    acc4 = fmaf(dot16_fp4_fp16x_h2_sm120(bytes, xh), sc.x,
-                           fmaf(dot16_fp4_fp16x_h2_sm120(bytes + 8, xh + 16), sc.y, acc4));
-                }
-                if (B > 5) {
-                    const __half* xh = X_fp16 + (size_t)5 * K + k_base;
-                    acc5 = fmaf(dot16_fp4_fp16x_h2_sm120(bytes, xh), sc.x,
-                           fmaf(dot16_fp4_fp16x_h2_sm120(bytes + 8, xh + 16), sc.y, acc5));
-                }
-                if (B > 6) {
-                    const __half* xh = X_fp16 + (size_t)6 * K + k_base;
-                    acc6 = fmaf(dot16_fp4_fp16x_h2_sm120(bytes, xh), sc.x,
-                           fmaf(dot16_fp4_fp16x_h2_sm120(bytes + 8, xh + 16), sc.y, acc6));
-                }
-                if (B > 7) {
-                    const __half* xh = X_fp16 + (size_t)7 * K + k_base;
-                    acc7 = fmaf(dot16_fp4_fp16x_h2_sm120(bytes, xh), sc.x,
-                           fmaf(dot16_fp4_fp16x_h2_sm120(bytes + 8, xh + 16), sc.y, acc7));
+                {
+                    const float sc_y = fp8x2_to_f2(sc_raw).y;
+                    const int k_hi = k_base + 16;
+                    acc0 = dot16_fp4_gmem_v19_sm120(raw.z, raw.w, X_fp16 + k_hi, sc_y, acc0);
+                    if (B > 1) acc1 = dot16_fp4_gmem_v19_sm120(raw.z, raw.w, X_fp16 + (size_t)K + k_hi, sc_y, acc1);
+                    if (B > 2) acc2 = dot16_fp4_gmem_v19_sm120(raw.z, raw.w, X_fp16 + (size_t)2 * K + k_hi, sc_y, acc2);
+                    if (B > 3) acc3 = dot16_fp4_gmem_v19_sm120(raw.z, raw.w, X_fp16 + (size_t)3 * K + k_hi, sc_y, acc3);
+                    if (B > 4) acc4 = dot16_fp4_gmem_v19_sm120(raw.z, raw.w, X_fp16 + (size_t)4 * K + k_hi, sc_y, acc4);
+                    if (B > 5) acc5 = dot16_fp4_gmem_v19_sm120(raw.z, raw.w, X_fp16 + (size_t)5 * K + k_hi, sc_y, acc5);
+                    if (B > 6) acc6 = dot16_fp4_gmem_v19_sm120(raw.z, raw.w, X_fp16 + (size_t)6 * K + k_hi, sc_y, acc6);
+                    if (B > 7) acc7 = dot16_fp4_gmem_v19_sm120(raw.z, raw.w, X_fp16 + (size_t)7 * K + k_hi, sc_y, acc7);
                 }
             }
         }
@@ -2611,7 +2509,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_fast
         }
     }
 
-    // All warps are done with smem.s_x before the unioned smem.m stash overwrites it.
     __syncthreads();
 
     lmhead_stash_v19_sm120(tk_v0, tk_i0, eff_k, lane, smem.m.v[0][warp_id], smem.m.i[0][warp_id]);
@@ -2637,14 +2534,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_shortlist_lmhead
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,          // [B, K]
-    const int32_t* __restrict__ shortlist_ids,  // [shortlist_len] global vocab ids
+    const __half* __restrict__ X_fp16,
+    const int32_t* __restrict__ shortlist_ids,
     int shortlist_len,
     int K,
-    int B,                                      // 1..=8
-    int top_k,                                  // 1..=32
-    float* __restrict__ partial_vals,           // [B, gridDim.x, top_k]
-    int32_t* __restrict__ partial_ids           // [B, gridDim.x, top_k]
+    int B,
+    int top_k,
+    float* __restrict__ partial_vals,
+    int32_t* __restrict__ partial_ids
 ) {
     if (B < 1 || B > 8 || shortlist_len <= 0 || top_k <= 0 || K <= 0 || K > 2048 || (K & 31) != 0 || blockDim.x != 256) return;
 
@@ -2656,10 +2553,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_shortlist_lmhead
     const float neg_inf = -__int_as_float(0x7f800000);
 
     __shared__ union {
-        __align__(16) uint4 s_x[8][256];   // 8 tokens x 2048 FP16 (swizzled)
+        __align__(16) uint4 s_x[8][256];
         struct {
-            float v[8][8][32];             // [token][warp] Top-K values
-            int32_t i[8][8][32];           // [token][warp] Top-K ids
+            float v[8][8][32];
+            int32_t i[8][8][32];
         } m;
     } smem;
     __shared__ float s_cur_min[8][8];
@@ -2733,7 +2630,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_shortlist_lmhead
         }
     }
 
-    // All warps are done with smem.s_x before the unioned smem.m stash overwrites it.
     __syncthreads();
     #pragma unroll
     for (int b = 0; b < 8; ++b) {
@@ -2750,33 +2646,20 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_shortlist_lmhead
     }
 }
 
-// ============================================================================
-// V29-5: C-slot partial Top-32 reduce + T softmax / min_p / top_p filter + lossless stochastic
-//        speculative verify, K <= 16, per-slot draft counts.
-// ============================================================================
-// lmhead_stoch_verify_multi_slot_v25_sm120 with K = k_drafts_per_slot + 1 in 1..=16 and
-// n_c = clamp(slot_draft_lens[c], 0, K - 1) (K - 1 when slot_draft_lens is null): slot c filters
-// only its rows 0..n_c, verifies drafts 0..n_c-1 and draws the bonus from row n_c, so padded
-// rows n_c+1..K-1 are never read and can never emit a token. Philox substreams: accept u_j = j
-// (0..14), residual sample j + 16 (16..30), bonus 31, pairwise disjoint for every K <= 16.
-// Dirac drafts (draft_ids / draft_probs / draft_lens null, or len 1 with prob 1.0) take q(d) = 1.
-// Writes out_accepted_ids[c * accept_stride_k + 0..adv-1] and out_num_accepted[c] = adv (1..=n_c + 1).
-// Static SMEM: 4,520 B.
-// Grid: (C, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 2) void lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120(
-    const float* __restrict__ partial_vals,      // [C * K, num_partials, partial_top_k]
-    const int32_t* __restrict__ partial_ids,     // [C * K, num_partials, partial_top_k]
-    int num_partials,                            // <= 1024 (32 for the V29 lm_head)
+    const float* __restrict__ partial_vals,
+    const int32_t* __restrict__ partial_ids,
+    int num_partials,
     int partial_top_k,
-    const float* __restrict__ d_sample_f32,      // [C, 3]
-    const uint32_t* __restrict__ d_rng_u32,      // [C, 4]
-    const int32_t* __restrict__ draft_tokens,    // [C, draft_stride_k]
-    const int32_t* __restrict__ draft_ids,       // [C, draft_stride_k, 32] (nullable -> point mass)
-    const float* __restrict__ draft_probs,       // [C, draft_stride_k, 32] (nullable)
-    const int32_t* __restrict__ draft_lens,      // [C, draft_stride_k]     (nullable)
-    const int32_t* __restrict__ slot_draft_lens, // [C] (nullable -> K - 1)
-    int32_t* __restrict__ out_accepted_ids,      // [C, accept_stride_k]
-    int32_t* __restrict__ out_num_accepted,      // [C]
+    const float* __restrict__ d_sample_f32,
+    const uint32_t* __restrict__ d_rng_u32,
+    const int32_t* __restrict__ draft_tokens,
+    const int32_t* __restrict__ draft_ids,
+    const float* __restrict__ draft_probs,
+    const int32_t* __restrict__ draft_lens,
+    const int32_t* __restrict__ slot_draft_lens,
+    int32_t* __restrict__ out_accepted_ids,
+    int32_t* __restrict__ out_num_accepted,
     int C,
     int K,
     int k_drafts_per_slot,
@@ -3054,26 +2937,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void lmhead_topk_stoch_reduce_ve
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V30-8: full-vocab NVFP4 lm_head Stage-1 Top-K, B = 1..=16.
-// ============================================================================
-// gemv_nvfp4_lmhead_topk_tc_b8_v18_sm120 (same ABI and partial layout [B, gridDim.x, top_k]) with
-// two token slabs per decoded weight fragment: warp w keeps the register Top-K of rows w, w + 4
-// (slab 0, exactly V18's) and w + 8, w + 12 (slab 1). Tiles are double-buffered in SMEM (one
-// barrier per tile); each list is sorted (value desc, id asc) at the end.
-// Static SMEM: 8,192 B.
-// Grid: (510, 1, 1), Block: (128, 1, 1). N % 16 == 0, K % 64 == 0, top_k <= 32.
 extern "C" __global__ __launch_bounds__(128, 4) void lmhead_nvfp4_topk_b16_v30_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,     // [B, K]
-    int N,                                 // vocab_size (e.g. 248320)
-    int K,                                 // hidden_size (e.g. 2048)
-    int B,                                 // 1..=16
-    int top_k,                             // 1..=32
-    float* __restrict__ partial_vals,      // [B, gridDim.x, top_k]
-    int32_t* __restrict__ partial_ids      // [B, gridDim.x, top_k]
+    const __half* __restrict__ X_fp16,
+    int N,
+    int K,
+    int B,
+    int top_k,
+    float* __restrict__ partial_vals,
+    int32_t* __restrict__ partial_ids
 ) {
     if (B < 1 || B > V30_MAX_B || N <= 0 || top_k <= 0) return;
     __shared__ __align__(16) float s_red[2][2][4][32][4];
@@ -3128,18 +3002,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void lmhead_nvfp4_topk_b16_v30_s
     }
 }
 
-// Grid: (nvb, ceil(B / 64), 1), Block: (128, 1, 1). nvb = num_v_blocks > 0 ? num_v_blocks : 32.
-// Writes the V29 [B, nvb, 32] partials, sorted by value descending and ID ascending.
-// Empty positions are (-inf, -1).
 extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v30_sm120(
-    const uint8_t* __restrict__ act_packed, // [B, 1024]
-    const uint8_t* __restrict__ act_scales, // [B, 128]
-    const float* __restrict__ act_gs,      // [B]
-    const uint8_t* __restrict__ w_packed,  // [V, 1024]
-    const uint8_t* __restrict__ w_scales,  // [V, 128]
-    const float* __restrict__ w_ts,        // [1]
-    float* __restrict__ out_vals,         // [B, nvb, 32]
-    int32_t* __restrict__ out_ids,        // [B, nvb, 32]
+    const uint8_t* __restrict__ act_packed,
+    const uint8_t* __restrict__ act_scales,
+    const float* __restrict__ act_gs,
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ w_scales,
+    const float* __restrict__ w_ts,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids,
     int B,
     int V,
     int num_v_blocks
@@ -3153,8 +3024,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
     __shared__ __align__(16) uint8_t s_sw[V27_LM_BN][8];
     __shared__ __align__(16) float s_tile[16][V27_LM_TILE_LD];
     __shared__ float s_rs[V30_LM_BM];
-    // Wave 4.7F: Keep top-32 state in SMEM (16.5 KiB) instead of 64 live registers so nvcc drops
-    // REG 230 -> <= 128 (2 CTAs/SM -> 1 single concurrent wave on 188 SMs!).
     __shared__ __align__(16) float s_tk_v[V30_LM_BM][V27_TOPK];
     __shared__ __align__(16) int32_t s_tk_i[V30_LM_BM][V27_TOPK];
     __shared__ float s_cur_min[V30_LM_BM];
@@ -3182,8 +3051,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
         s_rs[tid] = (row < B) ? act_gs[row] * w_ts[0] : 0.0f;
     }
 
-    // V15 Batch 5D: Direct 128-bit ld_cs_u4_sm120 / ld_l2_normal_u4_sm120 streaming breaks
-    // GB10s 200 GB/s cp.async.cg ceiling on the 286 MiB vocab while halving SMEM (0 spills).
     const int ld_r0 = tid >> 2;
     const int ld_col = (tid & 3) << 4;
     const bool share_w_l2 = (gridDim.y > 1u);
@@ -3223,7 +3090,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
                 const uint4* wp = reinterpret_cast<const uint4*>(
                     w_packed + (size_t)(vt + r) * 1024 + kt * 64 + ld_col
                 );
-#ifdef QWEN4_WIDE_L2_SM120A
+#if defined(QWEN4_WIDE_L2_SM120A) && !defined(QWEN4_L2_96MB_STREAM_EXPERTS)
                 out_wv[pass] = ld_l2_256b_u4_sm120(wp);
 #else
                 out_wv[pass] = share_w_l2 ? ld_l2_normal_u4_sm120(wp) : ld_cs_u4_sm120(wp);
@@ -3233,7 +3100,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
             }
         }
         out_sw = (vt + tid < v_end)
-            ? *reinterpret_cast<const uint2*>(w_scales + (size_t)(vt + tid) * 128 + kt * 8)
+            ? __ldg(reinterpret_cast<const uint2*>(w_scales + (size_t)(vt + tid) * 128 + kt * 8))
             : make_uint2(0u, 0u);
     };
 
@@ -3287,7 +3154,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
                 }
             }
         }
-        // All warps must finish reading this stage before any prefetch can overwrite it.
         __syncthreads();
 
         if (it % K_STAGES == K_STAGES - 1) {
@@ -3332,7 +3198,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
                         }
                     }
                 }
-                // The next slab reuses the score buffer only after every warp consumes it.
                 __syncthreads();
             }
         }
@@ -3357,26 +3222,19 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V31-1: Pre-top-32 grammar-masked W4A4 NVFP4 lm_head (V30 64-row slab + 96/48 V-block splits)
-// ============================================================================
-// Ports V30's 64-row slab (`V30_LM_BM = 64`, `M_TILES = 4`, `WARP_ROWS = 4`, `V30_LM_MAX_SPLITS = 96`)
-// with pre-top-32 packed 32-bit vocabulary bitmasking `d_vocab_mask[B, mask_words]`, halving
-// 286 MiB vocab weight streaming traffic when `B > 32` and supporting 96/48 V-block splits on GB10.
-// Grid: (nvb, ceil(B / 64), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_masked_v31_sm120(
-    const uint8_t* __restrict__ act_packed,  // [B, 1024] e2m1
-    const uint8_t* __restrict__ act_scales,  // [B, 128] ue4m3
-    const float* __restrict__ act_gs,        // [B]
-    const uint8_t* __restrict__ w_packed,    // [V, 1024] e2m1
-    const uint8_t* __restrict__ w_scales,    // [V, 128] ue4m3
-    const float* __restrict__ w_ts,          // [1]
-    float* __restrict__ out_vals,            // [B, nvb, 32]
-    int32_t* __restrict__ out_ids,           // [B, nvb, 32]
+    const uint8_t* __restrict__ act_packed,
+    const uint8_t* __restrict__ act_scales,
+    const float* __restrict__ act_gs,
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ w_scales,
+    const float* __restrict__ w_ts,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids,
     int B,
     int V,
-    int num_v_blocks,                        // <= 0 -> 32
-    const uint32_t* __restrict__ d_vocab_mask, // [B, mask_words] u32, nullable
+    int num_v_blocks,
+    const uint32_t* __restrict__ d_vocab_mask,
     int mask_words
 ) {
     constexpr int M_TILES = V30_LM_BM / 16;
@@ -3387,7 +3245,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
     __shared__ __align__(16) uint8_t s_sw[V27_LM_BN][8];
     __shared__ __align__(16) float s_tile[16][V27_LM_TILE_LD];
     __shared__ float s_rs[V30_LM_BM];
-    // Wave 4.8A: Keep top-32 state in SMEM (16.5 KiB) to slash REG 250 -> ~180 (2 CTAs/SM!).
     __shared__ __align__(16) float s_tk_v[V30_LM_BM][V27_TOPK];
     __shared__ __align__(16) int32_t s_tk_i[V30_LM_BM][V27_TOPK];
     __shared__ float s_cur_min[V30_LM_BM];
@@ -3416,8 +3273,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
         s_rs[tid] = (r < B) ? act_gs[r] * w_ts[0] : 0.0f;
     }
 
-    // V15 Batch 5D: Direct 128-bit ld_cs_u4_sm120 / ld_l2_normal_u4_sm120 streaming breaks
-    // GB10s 200 GB/s cp.async.cg ceiling on the 286 MiB vocab while halving SMEM (0 spills).
     const int ld_r0 = tid >> 2;
     const int ld_col = (tid & 3) << 4;
     const bool share_w_l2 = (gridDim.y > 1u);
@@ -3443,7 +3298,20 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
         }
     }
 
-    const int total = n_tiles * 16;
+    int total = n_tiles * 16;
+#ifdef QWEN4_WIDE_L2_SM120A
+    if (d_vocab_mask && mask_words > 0 && total > 0) {
+        const int first = v_beg >> 5;
+        const int words = min(mask_words, (v_end + 31) >> 5) - first;
+        const int rows = min(B - row0, V30_LM_BM);
+        unsigned live = 0;
+        for (int i = tid; i < rows * words; i += blockDim.x) {
+            const int row = i / words;
+            live |= __ldg(d_vocab_mask + (size_t)(row0 + row) * mask_words + first + i % words);
+        }
+        if (!__syncthreads_or(live != 0)) total = 0;
+    }
+#endif
 
     auto load_tile = [&](int it_idx, uint4& out_a0, uint4& out_a1, uint2& out_sa, uint4 (&out_wv)[4], uint2& out_sw) __attribute__((always_inline)) {
         const int kt = it_idx & 15;
@@ -3466,7 +3334,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
                 const uint4* wp = reinterpret_cast<const uint4*>(
                     w_packed + (size_t)(vt + r) * 1024 + kt * 64 + ld_col
                 );
-#ifdef QWEN4_WIDE_L2_SM120A
+#if defined(QWEN4_WIDE_L2_SM120A) && !defined(QWEN4_L2_96MB_STREAM_EXPERTS)
                 out_wv[pass] = ld_l2_256b_u4_sm120(wp);
 #else
                 out_wv[pass] = share_w_l2 ? ld_l2_normal_u4_sm120(wp) : ld_cs_u4_sm120(wp);

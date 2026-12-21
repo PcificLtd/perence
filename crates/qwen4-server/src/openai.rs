@@ -30,7 +30,6 @@ enum ParserState {
     InContent,
 }
 
-/// Streaming parser for Qwen4 `<think>...</think>` blocks that safely handles tags split across chunk boundaries.
 #[derive(Debug)]
 pub struct ReasoningStreamParser {
     state: ParserState,
@@ -778,7 +777,6 @@ async fn read_chunked_body(
     let mut tmp = [0u8; 4096];
 
     loop {
-        // Read until we have the chunk-size line ending in \r\n
         let line_end = loop {
             if let Some(rel) = find_crlf(&raw[cursor..]) {
                 break cursor + rel;
@@ -807,7 +805,6 @@ async fn read_chunked_body(
         cursor = line_end + 2;
 
         if chunk_size == 0 {
-            // Drain trailing CRLF (or optional trailer headers ending in \r\n\r\n)
             loop {
                 if raw.len() >= cursor + 2 && &raw[cursor..cursor + 2] == b"\r\n" {
                     return Ok(decoded);
@@ -855,7 +852,6 @@ async fn read_chunked_body(
         decoded.extend_from_slice(&raw[cursor..cursor + chunk_size]);
         cursor += chunk_size + 2;
 
-        // Compact already-consumed prefix so large chunked streams stay bounded in memory
         if cursor >= 65536 {
             raw.drain(..cursor);
             cursor = 0;
@@ -925,7 +921,6 @@ mod tests {
 
     #[test]
     fn reasoning_parser_handles_plain_content_and_unclosed_think_gracefully() {
-        // Plain content with no <think> tag, including leading '<' false alarm.
         let mut plain = ReasoningStreamParser::new();
         let mut r = String::new();
         let mut c = String::new();
@@ -940,7 +935,6 @@ mod tests {
         assert!(r.is_empty());
         assert_eq!(c, "<div>hi</div>");
 
-        // Unclosed <think> truncated mid-tag at max_tokens still flushes buffered reasoning text.
         let mut unclosed = ReasoningStreamParser::new();
         let mut r2 = String::new();
         let mut c2 = String::new();
@@ -978,7 +972,6 @@ mod tests {
                 .await
         });
 
-        // 1. GET /health
         let health_raw = http_exchange(
             addr,
             "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -989,7 +982,6 @@ mod tests {
         let health_json: serde_json::Value = serde_json::from_str(health_body).unwrap();
         assert_eq!(health_json["status"], "ok");
 
-        // 2. GET /v1/models
         let models_raw = http_exchange(
             addr,
             "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1001,7 +993,6 @@ mod tests {
         assert_eq!(models_json["object"], "list");
         assert_eq!(models_json["data"][0]["id"], "RadixArk/Qwen4-35B-A3B-NVFP4");
 
-        // 3. POST /v1/chat/completions (non-streaming)
         let req_body = serde_json::json!({
             "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
             "messages": [{"role": "user", "content": "Say hello"}],
@@ -1028,7 +1019,6 @@ mod tests {
             "Hello from Spark Qwen4!"
         );
 
-        // 4. POST /v1/chat/completions (streaming SSE)
         let sse_body = serde_json::json!({
             "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
             "messages": [{"role": "user", "content": "Stream hello"}],
@@ -1071,7 +1061,6 @@ mod tests {
         assert_eq!(streamed_reasoning, "Planning 1P1D response.");
         assert_eq!(streamed_content, "Hello from Spark Qwen4!");
 
-        // 5. GET /metrics
         let metrics_raw = http_exchange(
             addr,
             "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1084,7 +1073,6 @@ mod tests {
         assert!(metrics_body.contains("qwen4_active_requests 0"));
         assert!(metrics_body.contains("qwen4_prefix_cache_hit_rate "));
 
-        // 6. Verify 400 on malformed JSON and 404 on unknown routes.
         let bad_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{bad";
         let bad_raw = http_exchange(addr, bad_req).await;
         assert!(bad_raw.starts_with("HTTP/1.1 400 Bad Request\r\n"));
@@ -1122,7 +1110,6 @@ mod tests {
                 .await
         });
 
-        // 1. Transfer-Encoding: chunked body split across two chunks and sent in tiny TCP fragments
         let json_body = serde_json::json!({
             "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
             "stream": false,
@@ -1160,7 +1147,6 @@ mod tests {
             assert_eq!(parsed.choices[0].message.content, "Hello from Spark Qwen4!");
         }
 
-        // 2. Case-insensitive Content-Length + conflicting duplicate Content-Length -> 400
         let dup_cl = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\ncontent-length: 2\r\nContent-Length: 5\r\n\r\n{}";
         let dup_resp = http_exchange(addr, dup_cl).await;
         assert!(
@@ -1168,7 +1154,6 @@ mod tests {
             "conflicting duplicate Content-Length must return 400, got: {dup_resp}"
         );
 
-        // 3. Oversized Content-Length -> 413 Payload Too Large
         let huge_cl = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
             MAX_BODY_BYTES + 1
@@ -1179,7 +1164,6 @@ mod tests {
             "oversized Content-Length must return 413, got: {huge_resp}"
         );
 
-        // 4. Concurrent isolated requests
         let mut tasks = Vec::new();
         for i in 0..4usize {
             let body = serde_json::json!({

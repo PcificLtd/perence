@@ -1,12 +1,9 @@
-// Gated DeltaNet (GDN) linear attention conv1d, 4-way in_proj, prefill WY/chunk16/chunk32, decode, and verify/replay kernels.
 #pragma once
 
-// Causal depthwise Conv1d (kernel_size=4, groups=8192) + SiLU in-place for GatedDeltaNet.
-// Grid: (32, 1, 1), Block: (256, 1, 1) — 1 thread per channel (ch = 0..8191).
 extern "C" __global__ void gdn_conv1d_silu_8192(
-    float* __restrict__ qkv,                  // [B, 8192] f32, updated IN-PLACE with silu(conv1d(qkv))
-    const __nv_bfloat16* __restrict__ conv_w, // [8192, 4] bf16 (weight[ch*4 + 0..3], causal: 0=oldest, 3=current)
-    float* __restrict__ conv_state,           // [8192, 3] f32 rolling last 3 raw qkv values per channel
+    float* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ conv_w,
+    float* __restrict__ conv_state,
     int B
 ) {
     const int ch = blockIdx.x * 256 + threadIdx.x;
@@ -38,9 +35,6 @@ extern "C" __global__ void gdn_conv1d_silu_8192(
     conv_state[st_off + 2] = s2;
 }
 
-// 170-SM multi-token state-resident prefill Gated DeltaNet (ZERO VRAM state traffic per token!).
-// Follow with `gdn_rmsnorm_silu_gate_d128` across all `B * 32` heads in parallel.
-// Grid: (32, 8, 1) = 256 blocks, Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void fused_linear_attn_prefill_sm120_d128(
     const float* __restrict__ qkv,
     const float* __restrict__ a_proj,
@@ -54,24 +48,18 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_linear_attn_prefill_s
     fused_linear_attn_sm120_d128_impl<0>(qkv, a_proj, b_proj, A_log, dt_bias, ssm_state, raw_out, B);
 }
 
-// Companion 1-warp-per-head GDN output RMSNorm (non-shifted norm_w) + gate finalize (~1.2 us for B=1!).
-// Matches fused_linear_attn_smem_d128 line 673 in qwen4_sm121.cu 100% bit-for-bit:
-//   out = raw * rsqrtf(mean(raw^2) + 1e-6f) * norm_w * sigmoid_f(z)
-// Note: despite historical `silu_gate` symbol name, computes `sigmoid_f(z)` (not SiLU(z)).
-// Supports in-place execution (`raw_out == out`).
-// Grid: (32, B, 1), Block: (32, 1, 1).
 extern "C" __global__ __launch_bounds__(32, 16) void gdn_rmsnorm_silu_gate_d128(
-    const float* raw_out,                     // [B, 32, 128] (may alias out)
-    const float* __restrict__ z,              // [B, 32, 128]
-    const __nv_bfloat16* __restrict__ norm_w, // [128] bf16 (non-shifted)
-    float* out,                               // [B, 32, 128] (may alias raw_out)
+    const float* raw_out,
+    const float* __restrict__ z,
+    const __nv_bfloat16* __restrict__ norm_w,
+    float* out,
     int B
 ) {
     const int vh = blockIdx.x;
     const int t = blockIdx.y;
     if (vh >= 32 || t >= B) return;
 
-    const int lane = threadIdx.x; // 0..31 (4 contiguous floats per lane via float4!)
+    const int lane = threadIdx.x;
     const size_t base = (size_t)t * 4096 + (size_t)vh * 128 + (lane << 2);
 
     pdl_wait_primary();
@@ -97,23 +85,19 @@ extern "C" __global__ __launch_bounds__(32, 16) void gdn_rmsnorm_silu_gate_d128(
     pdl_launch_dependents();
 }
 
-// Dual-output GDN RMSNorm (non-shifted norm_w) + sigmoid(z) finalize writing both F32 `out`
-// and optional FP16 `out_fp16` (eliminates 30 standalone `f32_to_fp16_vec` launches/token!).
-// Supports in-place F32 execution (`raw_out == out`).
-// Grid: (32, B, 1), Block: (32, 1, 1).
 extern "C" __global__ __launch_bounds__(32, 16) void gdn_rmsnorm_silu_gate_fp16_d128(
-    const float* raw_out,                     // [B, 32, 128] (may alias out)
-    const float* __restrict__ z,              // [B, 32, 128]
-    const __nv_bfloat16* __restrict__ norm_w, // [128] bf16 (non-shifted)
-    float* out,                               // [B, 32, 128] (may alias raw_out)
-    __half* __restrict__ out_fp16,            // [B, 32, 128] fp16 (nullable)
+    const float* raw_out,
+    const float* __restrict__ z,
+    const __nv_bfloat16* __restrict__ norm_w,
+    float* out,
+    __half* __restrict__ out_fp16,
     int B
 ) {
     const int vh = blockIdx.x;
     const int t = blockIdx.y;
     if (vh >= 32 || t >= B) return;
 
-    const int lane = threadIdx.x; // 0..31 (4 contiguous floats per lane via float4!)
+    const int lane = threadIdx.x;
     const size_t base = (size_t)t * 4096 + (size_t)vh * 128 + (lane << 2);
 
     pdl_wait_primary();
@@ -145,13 +129,6 @@ extern "C" __global__ __launch_bounds__(32, 16) void gdn_rmsnorm_silu_gate_fp16_
     pdl_launch_dependents();
 }
 
-// 4-way fused GDN input projection (qkv NVFP4 + z NVFP4 + a BF16 + b BF16) in ONE kernel launch!
-//   - Eliminates 3 launches/layer x 30 linear layers = 90 kernel launches/token!
-//   - Blocks [0 .. qkv_blocks): 4 rows/block of qkv via gemv_nvfp4_fp16x_constb_impl
-//   - Blocks [qkv_blocks .. qkv_blocks + z_blocks): 4 rows/block of z via gemv_nvfp4_fp16x_constb_impl
-//   - Blocks [a_start .. a_start + N_a): 1 row/block of a (exact F32 precision matching gemv_bf16!)
-//   - Blocks [b_start .. b_start + N_b): 1 row/block of b (exact F32 precision matching gemv_bf16!)
-// Grid: ((N_qkv + 3) / 4 + (N_z + 3) / 4 + N_a + N_b, 1, 1) [= (3136, 1, 1)], Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void fused_gdn_in_proj_4way_sm120(
     const uint8_t* __restrict__ W_qkv_u8,
     const uint8_t* __restrict__ W_qkv_scale,
@@ -212,9 +189,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_gdn_in_proj_4way_sm12
     pdl_launch_dependents();
 }
 
-// V11-P1: Exact B=1 4 KiB SMEM-staged fused 4-way GDN input projection + conv1d + SiLU with PDL weight prefetch!
-//   - All 4 warps share ONE coalesced X_fp16 load into swizzled `s_x[1][256]` (8 blocks/SM, 0 spills!).
-// Grid: ((N_qkv + 3) / 4 + (N_z + 3) / 4 + N_a + N_b, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_in_proj_4way_conv_b1_sm120(
     const uint8_t* __restrict__ W_qkv_u8,
     const uint8_t* __restrict__ W_qkv_scale,
@@ -254,8 +228,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_in_proj_4way_conv
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    // Hoist initial k0=0..2047 read-only weight prefetch ABOVE pdl_wait_primary()!
-    // qkv/z blocks fill `pre`; a/b blocks reuse `pre.w.lo` for their BF16 row (one live prefetch).
     Nvfp4K0PrefetchSm120 pre{};
     if (blk < a_start) {
         const uint8_t* W_u8 = (blk < qkv_blocks) ? W_qkv_u8 : W_z_u8;
@@ -270,8 +242,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_in_proj_4way_conv
     }
 
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
 
     if (blk < a_start) {
@@ -305,9 +275,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_in_proj_4way_conv
     }
 }
 
-// V11-P1: Exact B=2 8 KiB SMEM-staged fused 4-way GDN input projection + conv1d + SiLU with PDL weight prefetch!
-//   - Eliminates V10 B=2 uncoalesced X_fp16 L1/L2 replays across 4 warps (8 blocks/SM, 0 spills!).
-// Grid: ((N_qkv + 3) / 4 + (N_z + 3) / 4 + N_a + N_b, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_in_proj_4way_conv_b2_sm120(
     const uint8_t* __restrict__ W_qkv_u8,
     const uint8_t* __restrict__ W_qkv_scale,
@@ -347,8 +314,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_in_proj_4way_conv
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    // Hoist initial k0=0..2047 read-only weight prefetch ABOVE pdl_wait_primary()!
-    // qkv/z blocks fill `pre`; a/b blocks reuse `pre.w.lo` for their BF16 row (one live prefetch).
     Nvfp4K0PrefetchSm120 pre{};
     if (blk < a_start) {
         const uint8_t* W_u8 = (blk < qkv_blocks) ? W_qkv_u8 : W_z_u8;
@@ -363,8 +328,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_in_proj_4way_conv
     }
 
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
 
     if (blk < a_start) {
@@ -400,8 +363,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_in_proj_4way_conv
     }
 }
 
-// V10-P4: Specialized B=3..4 16 KiB SMEM fused 4-way GDN input projection + conv1d + SiLU with PDL weight prefetch!
-// Grid: ((N_qkv + 3) / 4 + (N_z + 3) / 4 + N_a + N_b, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 6) void fused_gdn_in_proj_4way_conv_b4_sm120(
     const uint8_t* __restrict__ W_qkv_u8,
     const uint8_t* __restrict__ W_qkv_scale,
@@ -441,7 +402,6 @@ extern "C" __global__ __launch_bounds__(128, 6) void fused_gdn_in_proj_4way_conv
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    // V10-P4: Hoist initial k0=0..2047 read-only weight prefetch ABOVE pdl_wait_primary()!
     Nvfp4K0PrefetchSm120 pre{};
     if (blk < qkv_blocks) {
         pre = prefetch_nvfp4_k0_sm120(W_qkv_u8, W_qkv_scale, N_qkv, K, blk * 4 + warp_id, lane);
@@ -455,8 +415,6 @@ extern "C" __global__ __launch_bounds__(128, 6) void fused_gdn_in_proj_4way_conv
     }
 
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
 
     if (blk < qkv_blocks) {
@@ -513,36 +471,32 @@ extern "C" __global__ __launch_bounds__(128, 6) void fused_gdn_in_proj_4way_conv
 ;
 }
 
-// SSM checkpoint writes!). Reads `ssm_in` (`S_live`, untouched!), writes ONLY the final post-(B-1)
-// state into `ssm_out` (`S_alt`), and logs compact normalized `(k_norm [16,128], v [32,128])` BF16
-// + `(g [32], beta [32])` F32 for `t = 0..B-2` (~1.47 MB total across 30 layers at B=4!).
-// Grid: (32, 16, 1) = 512 blocks (3.01 waves on 170 SMs!), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void fused_linear_attn_verify_pingpong_sm120_d128(
-    const float* __restrict__ qkv,             // [B, 8192] (2048 Q | 2048 K | 4096 V)
-    const float* __restrict__ a_proj,          // [B, 32]
-    const float* __restrict__ b_proj,          // [B, 32]
-    const __nv_bfloat16* __restrict__ A_log,   // [32] bf16
-    const __nv_bfloat16* __restrict__ dt_bias, // [32] bf16
-    const __nv_bfloat16* __restrict__ ssm_in,  // [32, 128, 128] bf16 (S_live, read-only!)
-    __nv_bfloat16* __restrict__ ssm_out,       // [32, 128, 128] bf16 (S_alt, final post-(B-1) state!)
-    float* __restrict__ raw_out,               // [B, 32, 128] f32
-    __nv_bfloat16* __restrict__ replay_kv_log, // [B-1, 48, 128] bf16 (nullable)
-    float* __restrict__ replay_gb_log,         // [B-1, 64] f32 (nullable)
+    const float* __restrict__ qkv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    const __nv_bfloat16* __restrict__ ssm_in,
+    __nv_bfloat16* __restrict__ ssm_out,
+    float* __restrict__ raw_out,
+    __nv_bfloat16* __restrict__ replay_kv_log,
+    float* __restrict__ replay_gb_log,
     int B
 ) {
-    const int vh = blockIdx.x;       // 0..31
-    const int col_tile = blockIdx.y; // 0..15
+    const int vh = blockIdx.x;
+    const int col_tile = blockIdx.y;
     if (vh >= 32 || col_tile >= 16 || B <= 0) return;
 
-    const int dv_base = col_tile << 3; // 8 contiguous dv columns
-    const int kh = vh >> 1;            // 16 key heads -> 32 value heads
-    const int tid = threadIdx.x;       // 0..127
-    const int warp_id = tid >> 5;      // 0..3
-    const int lane = tid & 31;         // 0..31
-    const int k_grp = tid >> 3;        // 0..15
-    const int col = tid & 7;           // 0..7
+    const int dv_base = col_tile << 3;
+    const int kh = vh >> 1;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int k_grp = tid >> 3;
+    const int col = tid & 7;
 
-    __shared__ __align__(16) __nv_bfloat16 s_state[128][8]; // 2 KiB BF16 state tile
+    __shared__ __align__(16) __nv_bfloat16 s_state[128][8];
     __shared__ float s_q[128];
     __shared__ float s_k[128];
     __shared__ float s_q_wsq[4];
@@ -557,11 +511,8 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_linear_attn_verify_pi
     const float q_scale = rsqrtf(128.0f);
 
     pdl_wait_primary();
-    // V13: early PDL trigger: weight loads are already issued; dependents only prefetch their own
-    // weights before their own pdl_wait_primary(), so firing here overlaps their prologue with our tail.
     pdl_launch_dependents();
 
-    // Load [128, 8] BF16 state tile ONCE from untouched S_live: 1 coalesced 128-bit load/thread!
     *reinterpret_cast<uint4*>(&s_state[tid][0]) =
         *reinterpret_cast<const uint4*>(in_head_ptr + (size_t)tid * 128 + dv_base);
     __syncthreads();
@@ -595,7 +546,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_linear_attn_verify_pi
         const float decay = __expf(a_exp * sp);
         const float beta = sigmoid_f(b_proj[(size_t)t * 32 + vh]);
 
-        // Log compact normalized (k_norm, v, g, beta) for early-reject ReplaySSM when t < B - 1.
         if (t < B - 1) {
             if (replay_kv_log != nullptr) {
                 const size_t kv_t_base = (size_t)t * (48 * 128);
@@ -656,7 +606,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_linear_attn_verify_pi
         }
     }
 
-    // Write ONLY the final post-(B-1) state into S_alt (`ssm_out`)!
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         s_state[k_grp + (r << 4)][col] = __float2bfloat16(s_reg[r]);
@@ -667,34 +616,30 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_linear_attn_verify_pi
 ;
 }
 
-// V9-5B: Single-launch ReplaySSM across ALL 30 GDN linear layers on early draft rejection!
-// Reads L2-pinned `ssm_in_pool` (`S_live`) + L2-resident 1.5 MB compact `(k_norm, v, g, beta)` log,
-// replays `t = 0..adv-1` in registers `s_reg[8]` (0 spills!), and writes `ssm_out_pool` in ~15 us!
-// Grid: (32, 16, 30) [supports arbitrary gridDim.z = num_layers], Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gdn_replay_all30_sm120(
-    const __nv_bfloat16* __restrict__ ssm_in_pool,   // [num_layers, 32, 128, 128] bf16
-    __nv_bfloat16* __restrict__ ssm_out_pool,        // [num_layers, 32, 128, 128] bf16 (may alias ssm_in_pool)
-    const __nv_bfloat16* __restrict__ replay_kv_pool,// [num_layers, max_log_steps, 48, 128] bf16
-    const float* __restrict__ replay_gb_pool,        // [num_layers, max_log_steps, 64] f32
+    const __nv_bfloat16* __restrict__ ssm_in_pool,
+    __nv_bfloat16* __restrict__ ssm_out_pool,
+    const __nv_bfloat16* __restrict__ replay_kv_pool,
+    const float* __restrict__ replay_gb_pool,
     int max_log_steps,
     int adv
 ) {
-    const int vh = blockIdx.x;       // 0..31
-    const int col_tile = blockIdx.y; // 0..7 (32B full-sector) or 0..15 (legacy 16B)
-    const int layer = blockIdx.z;    // 0..29 (num_layers-1)
+    const int vh = blockIdx.x;
+    const int col_tile = blockIdx.y;
+    const int layer = blockIdx.z;
     if (vh >= 32 || col_tile >= 16) return;
 
     const bool full_sector = (gridDim.y == 8u);
     const int n_passes = full_sector ? 2 : 1;
     const int dv_tile_base = full_sector ? (col_tile << 4) : (col_tile << 3);
     const int kh = vh >> 1;
-    const int tid = threadIdx.x;  // 0..127
-    const int warp_id = tid >> 5; // 0..3
-    const int lane = tid & 31;    // 0..31
-    const int k_grp = tid >> 3;   // 0..15
-    const int col = tid & 7;      // 0..7
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int k_grp = tid >> 3;
+    const int col = tid & 7;
 
-    __shared__ __align__(16) __nv_bfloat16 s_state[128][16]; // 4 KiB full-sector (32B/row) tile
+    __shared__ __align__(16) __nv_bfloat16 s_state[128][16];
     __shared__ float s_k[128];
     __shared__ float s_red_v[4][8];
 
@@ -711,7 +656,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_replay_all30_sm120(
 
     pdl_wait_primary();
 
-    // 32B full-sector coalesced load when gridDim.y == 8 (eliminates 50% partial-sector waste).
     if (full_sector) {
         const int r0 = tid >> 1;
         const int h0 = (tid & 1) << 3;
@@ -795,27 +739,17 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_replay_all30_sm120(
     pdl_launch_dependents();
 }
 
-// V13-8b: 16-slot continuous-batching Gated DeltaNet decode: C independent sequences each advance
-// their own `[8192, 3]` conv shift register + BF16 recurrent state (`conv_state_ptrs[c]`,
-// `ssm_state_ptrs[c]`) in ONE launch. Per slot the math equals one token of the single-stream
-// conv + `fused_linear_attn_sm120_d128`, and the conv layout is identical, so a prefilled slot's
-// state moves in with a plain copy.
-//   - v channels have exactly one reader (their owning block), which shifts them in place.
-//   - q/k channels of key head `kh` are read by 16 blocks (2 value heads x 8 column tiles). Each
-//     block takes a ticket (`conv_tickets[c * 16 + kh]`) after its reads are consumed; the 16th
-//     block shifts the register and resets the ticket to 0 for the next launch.
-// Grid: (32, 8, C), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_sm120(
-    const float* __restrict__ qkv_raw,                 // [C, 8192] raw (pre-conv)
-    const __nv_bfloat16* __restrict__ conv_w,          // [8192, 4] bf16 (0 = oldest, 3 = current)
-    const float* __restrict__ a_proj,                  // [C, 32]
-    const float* __restrict__ b_proj,                  // [C, 32]
-    const __nv_bfloat16* __restrict__ A_log,           // [32]
-    const __nv_bfloat16* __restrict__ dt_bias,         // [32]
-    __nv_bfloat16* const* __restrict__ ssm_state_ptrs, // [C] -> [32, 128, 128] bf16
-    float* const* __restrict__ conv_state_ptrs,        // [C] -> [8192, 3] f32 shift register
-    unsigned int* __restrict__ conv_tickets,           // [MAX_CONCURRENT_SLOTS, 16] zero-initialized, self-resetting
-    float* __restrict__ raw_out,                       // [C, 32, 128] f32
+    const float* __restrict__ qkv_raw,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    __nv_bfloat16* const* __restrict__ ssm_state_ptrs,
+    float* const* __restrict__ conv_state_ptrs,
+    unsigned int* __restrict__ conv_tickets,
+    float* __restrict__ raw_out,
     int C
 ) {
     const int vh = blockIdx.x;
@@ -872,12 +806,10 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
         const float xv = x_t[ch_v];
         float v_s1, v_s2;
         s_v[tid] = gdn_shift_conv_silu_v13_sm120(st, conv_w, ch_v, xv, v_s1, v_s2);
-        // Sole reader of this v channel: shift it in place.
         st[(size_t)ch_v * 3] = v_s1;
         st[(size_t)ch_v * 3 + 1] = v_s2;
         st[(size_t)ch_v * 3 + 2] = xv;
     }
-    // V13/V33: early PDL trigger + parallel 4-warp norm reduction merged into barrier #1.
     pdl_launch_dependents();
     const float q_wsq = warp_reduce_sum(q_raw * q_raw);
     const float k_wsq = warp_reduce_sum(k_raw * k_raw);
@@ -885,8 +817,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
         s_q_wsq[warp_id] = q_wsq;
         s_k_wsq[warp_id] = k_wsq;
     }
-    // Barrier before taking the conv-state ticket: guarantees all 4 warps have finished
-    // reading `st[ch_q*3..]` / `st[ch_k*3..]` before `tid == 0` signals another block to overwrite.
     __syncthreads();
     if (tid == 0) {
         uint32_t old_ticket = 0u;
@@ -966,14 +896,11 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
     }
 }
 
-// 2.1: 2D parallel causal 4-tap depthwise conv1d + SiLU across all (channel, token).
-// Reads from `conv_state [8192, 3]` (for t - tap < 0) and `qkv_in [B, 8192]` -> writes `qkv_out`.
-// Grid: (32, B, 1), Block: (256, 1, 1). Static SMEM: 0 B.
 extern "C" __global__ __launch_bounds__(256, 4) void gdn_conv1d_silu_prefill_2d_sm120(
-    const float* __restrict__ qkv_in,         // [B, 8192] f32 (raw before conv)
-    const __nv_bfloat16* __restrict__ conv_w, // [8192, 4] bf16 (0=oldest, 3=current)
-    const float* __restrict__ conv_state,     // [8192, 3] f32 (pre-prefill rolling state)
-    float* __restrict__ qkv_out,              // [B, 8192] f32 (non-aliasing output)
+    const float* __restrict__ qkv_in,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ conv_state,
+    float* __restrict__ qkv_out,
     int B
 ) {
     v9p_pdl_wait_primary();
@@ -999,11 +926,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void gdn_conv1d_silu_prefill_2d_
     v9p_pdl_launch_dependents();
 }
 
-// 2.2: Updates `conv_state [8192, 3]` with final 3 raw frames from `qkv_in [B, 8192]` (handles B < 3!).
-// Grid: (32, 1, 1), Block: (256, 1, 1). Static SMEM: 0 B.
 extern "C" __global__ __launch_bounds__(256, 4) void gdn_conv1d_update_state_sm120(
-    const float* __restrict__ qkv_in, // [B, 8192] f32 (raw before conv)
-    float* __restrict__ conv_state,   // [8192, 3] f32 (updated in-place)
+    const float* __restrict__ qkv_in,
+    float* __restrict__ conv_state,
     int B
 ) {
     v9p_pdl_wait_primary();
@@ -1028,22 +953,17 @@ extern "C" __global__ __launch_bounds__(256, 4) void gdn_conv1d_update_state_sm1
     v9p_pdl_launch_dependents();
 }
 
-// 2.3: Chunkwise Parallel WY Gated DeltaNet Stage 1 (`prep`, C = 64):
-//   - Parallel over ALL (chunk, vh) pairs!
-//   - L2-normalizes Q & K (eps = 1e-6), computes g_cum & beta, builds A = strictly-lower(beta*exp(g_i-g_j)*(K@K^T))
-//     via BF16 mma.m16n8k16, inverts T = (I + A)^{-1} in FP32, and computes W and U via BF16 mma.m16n8k16.
-// Grid: (num_chunks, 32, 1), Block: (128, 1, 1). Static SMEM: ~41.7 KiB (2 blocks/SM!).
 extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep_sm120(
-    const float* __restrict__ qkv,            // [B, 8192] (2048 Q | 2048 K | 4096 V)
-    const float* __restrict__ a_proj,         // [B, 32]
-    const float* __restrict__ b_proj,         // [B, 32]
-    const __nv_bfloat16* __restrict__ A_log,  // [32] bf16
-    const __nv_bfloat16* __restrict__ dt_bias,// [32] bf16
-    __nv_bfloat16* __restrict__ ws_w,         // [num_chunks, 32, 64, 128] bf16
-    __nv_bfloat16* __restrict__ ws_u,         // [num_chunks, 32, 64, 128] bf16
-    __nv_bfloat16* __restrict__ ws_k,         // [num_chunks, 16, 64, 128] bf16
-    __nv_bfloat16* __restrict__ ws_q,         // [num_chunks, 16, 64, 128] bf16
-    float* __restrict__ ws_g,                 // [num_chunks, 32, 64] f32
+    const float* __restrict__ qkv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    __nv_bfloat16* __restrict__ ws_w,
+    __nv_bfloat16* __restrict__ ws_u,
+    __nv_bfloat16* __restrict__ ws_k,
+    __nv_bfloat16* __restrict__ ws_q,
+    float* __restrict__ ws_g,
     int B,
     int num_chunks
 ) {
@@ -1058,13 +978,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     const int c_len = min(64, max(0, B - t_start));
     if (c_len <= 0) return;
 
-    const int tid = threadIdx.x;      // 0..127
-    const int warp_id = tid >> 5;     // 0..3
-    const int lane = tid & 31;        // 0..31
-    const int group_id = lane >> 2;   // 0..7
-    const int tid_in_grp = lane & 3;  // 0..3
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
 
-    // Total static SMEM: 16384 + 16384 + 8192 + 256*3 = 41,728 B (~40.75 KiB).
     __shared__ __align__(16) __nv_bfloat16 s_kv[64][128];
     __shared__ __align__(16) float s_M[64][64];
     __shared__ __align__(16) __nv_bfloat16 s_T_bf[64][64];
@@ -1079,7 +998,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     const size_t kq_base = ((size_t)chunk * 16 + kh) * (64 * 128);
     const size_t g_base = ((size_t)chunk * 32 + vh) * 64;
 
-    // 1. Compute g_log, prefix-sum -> g_cum, and beta in warp 0 (64 tokens = 2 per lane).
     if (warp_id == 0) {
         if (lane < 32) {
             const int i0 = lane;
@@ -1098,7 +1016,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
                 g1 = a_exp * sp;
                 b1 = v9p_sigmoid_f(b_proj[(size_t)(t_start + i1) * 32 + vh]);
             }
-            // Inclusive warp scan for 0..31 and 32..63.
             #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
                 const float p0 = __shfl_up_sync(0xffffffffu, g0, off);
@@ -1119,7 +1036,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
         }
     }
 
-    // 2. Normalize K (and Q when vh is even) across all 64 rows (4 warps x 16 rows/warp, 4 dims/lane).
     const bool write_kq = ((vh & 1) == 0);
     for (int i = warp_id; i < 64; i += 4) {
         if (i < c_len) {
@@ -1159,8 +1075,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     }
     __syncthreads();
 
-    // 3. Compute strictly lower-triangular A = beta[i] * exp(g_cum[i] - g_cum[j]) * (K @ K^T)
-    //    via BF16 mma.m16n8k16 (each warp owns 16 rows x 64 cols in 2 passes of 4 N-tiles).
     const int m_base = warp_id * 16;
     const int r_lo = m_base + group_id;
     const int r_hi = r_lo + 8;
@@ -1209,7 +1123,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     }
     __syncthreads();
 
-    // 4. In-place FP32 forward substitution: T = (I + A)^{-1} across 64 parallel threads/row.
     for (int i = 0; i < 64; ++i) {
         if (tid < 64) {
             s_row[tid] = s_M[i][v9p_swz_f32_m(i, tid)];
@@ -1229,17 +1142,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
         __syncthreads();
     }
 
-    // Convert T [64, 64] FP32 -> BF16 in s_T_bf[64][64] (each thread converts 32 elements).
     for (int idx = tid; idx < 4096; idx += 128) {
         const int r = idx >> 6;
         const int c = idx & 63;
         s_T_bf[r][v9p_swz_bf16(r, c)] = __float2bfloat16(s_M[r][v9p_swz_f32_m(r, c)]);
     }
 
-    // 5. Scale s_kv in-place by beta[i] * exp(g_cum[i]) -> compute W = T @ (diag(beta*exp(g_cum)) @ K).
     for (int idx = tid; idx < 4096; idx += 128) {
-        const int r = idx >> 6;          // 0..63
-        const int d2 = (idx & 63) << 1;  // 0, 2, ..., 126
+        const int r = idx >> 6;
+        const int d2 = (idx & 63) << 1;
         const int d2s = v9p_swz_bf16(r, d2);
         const float sc = (r < c_len) ? (s_beta[r] * __expf(s_g_cum[r])) : 0.0f;
         const float2 kv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_kv[r][d2s]));
@@ -1247,8 +1158,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     }
     __syncthreads();
 
-    // W [64, 128] = s_T_bf [64, 64] @ s_kv [64, 128] via BF16 mma.m16n8k16
-    // (each warp computes 16 rows x 128 cols in 4 passes of 4 N-tiles = 32 cols/pass).
     for (int d_tile = 0; d_tile < 4; ++d_tile) {
         const int d_base = d_tile * 32;
         float acc[4][4];
@@ -1292,7 +1201,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     }
     __syncthreads();
 
-    // 6. Load diag(beta) @ V into s_kv[64][128] -> compute U = T @ (diag(beta) @ V).
     for (int i = warp_id; i < 64; i += 4) {
         if (i < c_len) {
             const float bv = s_beta[i];
@@ -1354,28 +1262,21 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     v9p_pdl_launch_dependents();
 }
 
-// 2.4: Chunkwise Parallel WY Gated DeltaNet Stage 2 (`recur_out`, C = 64):
-//   - Iterates ONLY `num_chunks` times (4 for B=231, 15 for B=900 instead of 900!).
-//   - Keeps S_tile [128, 32] in FP32 SMEM across chunks (zero inter-chunk BF16 drift).
-//   - Keeps O_inter [16, 32] per warp in registers (zero SMEM roundtrip -> 44.25 KiB SMEM = 2 blocks/SM!).
-//   - Uses BF16 mma.m16n8k16 for U_corr, O_inter, Q@K^T, O_intra, and S_next update!
-// Grid: (32, 4, 1) = 128 blocks (32 heads x 4 dv-tiles of 32 cols), Block: (128, 1, 1).
-// Static SMEM: 45,312 B (~44.25 KiB <= 48 KiB!).
 extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recur_out_sm120(
-    const __nv_bfloat16* __restrict__ ws_w, // [num_chunks, 32, 64, 128] bf16
-    const __nv_bfloat16* __restrict__ ws_u, // [num_chunks, 32, 64, 128] bf16
-    const __nv_bfloat16* __restrict__ ws_k, // [num_chunks, 16, 64, 128] bf16
-    const __nv_bfloat16* __restrict__ ws_q, // [num_chunks, 16, 64, 128] bf16
-    const float* __restrict__ ws_g,         // [num_chunks, 32, 64] f32
-    __nv_bfloat16* __restrict__ ssm_state,  // [32, 128, 128] bf16 (in/out)
-    float* __restrict__ raw_out,            // [B, 32, 128] f32
+    const __nv_bfloat16* __restrict__ ws_w,
+    const __nv_bfloat16* __restrict__ ws_u,
+    const __nv_bfloat16* __restrict__ ws_k,
+    const __nv_bfloat16* __restrict__ ws_q,
+    const float* __restrict__ ws_g,
+    __nv_bfloat16* __restrict__ ssm_state,
+    float* __restrict__ raw_out,
     int B,
     int num_chunks
 ) {
     v9p_pdl_wait_primary();
 
     const int vh = blockIdx.x;
-    const int dv_tile = blockIdx.y; // 0..3 (32 contiguous dv cols per block)
+    const int dv_tile = blockIdx.y;
     if (vh >= 32 || dv_tile >= 4 || B <= 0 || num_chunks <= 0) return;
 
     const int kh = vh >> 1;
@@ -1387,7 +1288,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
     const int tid_in_grp = lane & 3;
     const float q_scale = rsqrtf(128.0f);
 
-    // Total static SMEM: 16384 + 16384 + 8192 + 4096 + 256 = 45,312 B (~44.25 KiB <= 48 KiB!).
     __shared__ __align__(16) float s_S_f32[128][32];
     __shared__ __align__(16) union {
         __nv_bfloat16 a64x128[64][128];
@@ -1403,10 +1303,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
 
     __nv_bfloat16* head_state = ssm_state + (size_t)vh * (128 * 128);
 
-    // Load initial S_tile [128, 32] BF16 -> FP32 ONCE via coalesced uint4 loads!
     for (int idx = tid; idx < 512; idx += 128) {
-        const int ki = idx >> 2;          // 0..127
-        const int c8 = (idx & 3) << 3;    // 0, 8, 16, 24
+        const int ki = idx >> 2;
+        const int c8 = (idx & 3) << 3;
         const uint4 raw = *reinterpret_cast<const uint4*>(
             head_state + (size_t)ki * 128 + dv_base + c8
         );
@@ -1438,14 +1337,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
             s_g[tid] = ws_g[g_base + tid];
         }
 
-        // Convert s_S_f32 [128, 32] -> transposed BF16 s_aux.s_bf [32, 128] for MMA B-fragments.
         for (int idx = tid; idx < 4096; idx += 128) {
-            const int ki = idx >> 5;  // 0..127
-            const int dv = idx & 31;  // 0..31
+            const int ki = idx >> 5;
+            const int dv = idx & 31;
             s_aux.s_bf[dv][v9p_swz_bf16(dv, ki)] = __float2bfloat16(s_S_f32[ki][v9p_swz_f32_s(ki, dv)]);
         }
 
-        // Load ws_w [64, 128] -> s_A.a64x128 [64, 128] via uint4.
         for (int idx = tid; idx < 1024; idx += 128) {
             const int r = idx >> 4;
             const int c8 = (idx & 15) << 3;
@@ -1454,7 +1351,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         }
         __syncthreads();
 
-        // Step 1: U_corr = U - W @ S_prev -> store transposed in s_Ucorr_T[32][64].
         {
             float acc[4][4];
             #pragma unroll
@@ -1496,7 +1392,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         }
         __syncthreads();
 
-        // Step 2: Load ws_q [64, 128] -> s_A.a64x128, compute O_inter = (Q * exp(g_cum)) @ S_prev in registers!
         for (int idx = tid; idx < 1024; idx += 128) {
             const int r = idx >> 4;
             const int c8 = (idx & 15) << 3;
@@ -1540,8 +1435,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         }
         __syncthreads();
 
-        // Step 3: M = causal(exp(g_i - g_j) * (Q @ K^T)) [64, 64] -> O_intra = M @ U_corr!
-        // Compute Q @ K^T in two 64-dim K halves using s_aux.k_half[64][64], keeping acc_m[8][4] in regs.
         {
             float acc_m[8][4];
             #pragma unroll
@@ -1580,7 +1473,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
                 __syncthreads();
             }
 
-            // Store causal decay-scaled M [64, 64] as BF16 in s_aux.m_bf[64][64].
             const float g_lo = s_g[r_lo];
             const float g_hi = s_g[r_hi];
             #pragma unroll
@@ -1598,7 +1490,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
             }
             __syncthreads();
 
-            // Accumulate O_intra = M [64, 64] @ U_corr [64, 32] directly ON TOP of o_inter in registers!
             #pragma unroll
             for (int k0 = 0; k0 < 64; k0 += 16) {
                 if (k0 < m_base + 16) {
@@ -1635,13 +1526,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         }
         __syncthreads();
 
-        // Step 4: S_next = exp(g_last) * S_prev + (K * exp(g_last - g))^T @ U_corr.
-        // Transpose decayed K into s_A.at128x64 [128, 64] BF16!
         const float g_last = s_g[c_len - 1];
         const float dec_last = __expf(g_last);
         for (int idx = tid; idx < 4096; idx += 128) {
-            const int t_l = idx >> 6;         // 0..63
-            const int d2  = (idx & 63) << 1;  // 0, 2, ..., 126
+            const int t_l = idx >> 6;
+            const int d2  = (idx & 63) << 1;
             if (t_l < c_len) {
                 const float fac = __expf(g_last - s_g[t_l]);
                 const float2 kv = __bfloat1622float2(
@@ -1656,7 +1545,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         }
         __syncthreads();
 
-        // Each warp updates 32 ki-rows (2 M-tiles of 16 x 4 N-tiles of 8 = 32 dv cols).
         #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             const int ki_lo = warp_id * 32 + mt * 16 + group_id;
@@ -1697,7 +1585,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         __syncthreads();
     }
 
-    // Store final updated S_tile [128, 32] FP32 -> BF16 ONCE via coalesced uint4 stores!
     for (int idx = tid; idx < 512; idx += 128) {
         const int ki = idx >> 2;
         const int c8 = (idx & 3) << 3;
@@ -1714,12 +1601,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
     v9p_pdl_launch_dependents();
 }
 
-// 2. Fused GDN 4-way input projection + 4-tap causal conv1d + SiLU for B = 1..8 (same ABI and
-//    semantics as `fused_gdn_in_proj_4way_conv_b8_sm120`): qkv / z rows through the m16n8k16
-//    NVFP4 helper (16 rows per block), a / b as BF16 F32 dot products (1 row per block).
-//    qkv tile: threads 0..15 each run one channel's conv over tokens 0..B-1 in order, rolling
-//    conv_state and writing the conv_ckpt slot after every token t < B - 1.
-// Grid: ((N_qkv + 15) / 16 + (N_z + 15) / 16 + N_a + N_b, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120(
     const uint8_t* __restrict__ W_qkv_u8,
     const uint8_t* __restrict__ W_qkv_scale,
@@ -1859,20 +1740,12 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_gdn_in_proj_4way_conv
     }
 }
 
-// ============================================================================
-// V25-1: multi-slot K-token GDN causal conv1d + SiLU with read-only pre-step state + history.
-// ============================================================================
-// st = conv_state_ptrs[c] ([8192, 3] f32, [x(t-3), x(t-2), x(t-1)]) is only read, so it stays the
-// clean pre-verify snapshot. History row i of slot c is conv_history_out[(c * (K + 3) + i) * 8192 + ch]
-// = [s0, s1, s2, x0, ..., x_{K-1}][i]; the committed state after adv rows is history rows
-// adv .. adv + 2 (see V25-2). Same FMA order as `gdn_shift_conv_silu_v13_sm120`.
-// Grid: (32, C, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void gdn_conv1d_silu_multi_slot_verify_v25_sm120(
-    const float* __restrict__ qkv_raw,           // [C * K, 8192] raw (pre-conv)
-    const __nv_bfloat16* __restrict__ conv_w,    // [8192, 4] bf16 (0 = oldest, 3 = current)
-    float* const* __restrict__ conv_state_ptrs,  // [C] -> [8192, 3] f32 (read-only here)
-    float* __restrict__ qkv_out,                 // [C * K, 8192] f32 post conv + SiLU
-    float* __restrict__ conv_history_out,        // [C, K + 3, 8192] f32 (nullable)
+    const float* __restrict__ qkv_raw,
+    const __nv_bfloat16* __restrict__ conv_w,
+    float* const* __restrict__ conv_state_ptrs,
+    float* __restrict__ qkv_out,
+    float* __restrict__ conv_history_out,
     int C,
     int K
 ) {
@@ -1913,16 +1786,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void gdn_conv1d_silu_multi_slot_
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V25-2: commit the post-num_accepted[c] GDN conv state for ALL layers and ALL slots in one launch.
-// ============================================================================
-// conv_history_pool: [num_layers, C, K + 3, 8192] f32 (layer l's slice is V25-1's conv_history_out).
-// state[ch * 3 + j] = hist[adv + j], adv = num_accepted[c] clamped to 0..K.
-// Grid: (32, C, num_layers), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void gdn_conv_rollback_all30_multi_slot_v25_sm120(
-    const float* __restrict__ conv_history_pool,     // [num_layers, C, K + 3, 8192] f32
-    float* const* __restrict__ conv_state_ptrs_all30,// [num_layers * max_slots_stride] -> [8192, 3] f32
-    const int32_t* __restrict__ num_accepted,        // [C] in 1..=K
+    const float* __restrict__ conv_history_pool,
+    float* const* __restrict__ conv_state_ptrs_all30,
+    const int32_t* __restrict__ num_accepted,
     int max_slots_stride,
     int num_layers,
     int C,
@@ -1950,27 +1817,17 @@ extern "C" __global__ __launch_bounds__(256, 4) void gdn_conv_rollback_all30_mul
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V27-2: chunk-16 GDN prefill prep (parallel over every (chunk, v_head)).
-// ============================================================================
-// Warp 0: g, beta and the inclusive cumsum G of the chunk (tail rows: g = beta = 0).
-// All warps: L2-normalized FP32 q / k rows (even v_heads also store them to ws_q / ws_k, which
-// are indexed by k_head). Each thread then forms 2 entries of K K^T and Q K^T in FP32, builds
-// L and mqk, and lane j of warp 0 solves column j of T = (I + L)^-1 by forward substitution in
-// a fully unrolled register column (T[i][j] = -sum_{m < i} L[i][m] T[m][j]).
-// Static SMEM: 17,600 B.
-// Grid: (num_chunks, 32, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep_v27_sm120(
-    const float* __restrict__ qkv,             // [B, 8192] post conv1d + SiLU (2048 Q | 2048 K | 4096 V)
-    const float* __restrict__ a_proj,          // [B, 32]
-    const float* __restrict__ b_proj,          // [B, 32]
-    const __nv_bfloat16* __restrict__ A_log,   // [32]
-    const __nv_bfloat16* __restrict__ dt_bias, // [32]
-    float* __restrict__ ws_q,                  // [num_chunks, 16, 16, 128] normalized q
-    float* __restrict__ ws_k,                  // [num_chunks, 16, 16, 128] normalized k
-    float* __restrict__ ws_g,                  // [num_chunks, 32, 16] cumulative G
-    float* __restrict__ ws_solve,              // [num_chunks, 32, 16, 16] (I + L)^-1 diag(beta)
-    float* __restrict__ ws_mqk,                // [num_chunks, 32, 16, 16] causal decayed Q K^T
+    const float* __restrict__ qkv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    float* __restrict__ ws_q,
+    float* __restrict__ ws_k,
+    float* __restrict__ ws_g,
+    float* __restrict__ ws_solve,
+    float* __restrict__ ws_mqk,
     int B,
     int num_chunks
 ) {
@@ -2092,36 +1949,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V28-1: chunk-16 GDN prefill recurrence, full-warp parallel-V (raw y out).
-// ============================================================================
-// Launch contract (the 12-argument ABI of gdn_prefill_tc_chunk16_recur_v27_sm120):
-//   Grid: (32, 4, 1) = 128 CTAs, Block: (128, 1, 1), norm_w = nullptr (z is not read).
-//   CTA (vh, by) owns value columns dv_off = by * 32 .. +31 of head vh; warp w owns the 8 columns
-//   dv_off + 8w .. +7, the N = 8 of one m16n8k16, so all 4 warps run every GEMM. It writes raw
-//   y = S^T q / sqrt(128) for its columns into out [B, 32, 128] and its columns of the final
-//   state into ssm_state; follow with `gdn_rmsnorm_silu_gate_d128` (grid (32, B, 1), block 32, in
-//   place on out). Any other launch shape, or norm_w != nullptr, returns without writing.
-// The state slice S[k = 0..127][8 columns] lives in FP32 registers for the whole prefill in the
-// m16n8 accumulator layout: s_acc[mt][0..3] = S[16mt + g (+8)][col 2tq (+1)], 32 registers.
-// Per chunk (all GEMMs split-BF16, 3 MMAs each, same chunk algebra as V27 untransposed):
-//   P = K S0, QS = Q S0          (8 k-steps; S0 tile mt = k-step mt as the B operand)
-//   R = V - diag(exp(G)) P, Delta = solve R, Y = diag(exp(G)) QS + mqk Delta,
-//   S = exp(G_15) S + K^T (diag(exp(G_15 - G)) Delta)   (8 m-tiles of key rows).
-// R, Delta and diag(suf) Delta are accumulator tiles turned into B operands by movmatrix.trans
-// (acc_to_bfrag_bf16x3_v28). Y leaves straight from the accumulators as float2 stores.
-// Static SMEM: 32,832 B.
 extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_tc_chunk16_recur_v28_sm120(
-    const float* __restrict__ ws_q,            // [num_chunks, 16, 16, 128]
-    const float* __restrict__ ws_k,            // [num_chunks, 16, 16, 128]
-    const float* __restrict__ ws_g,            // [num_chunks, 32, 16]
-    const float* __restrict__ ws_solve,        // [num_chunks, 32, 16, 16]
-    const float* __restrict__ ws_mqk,          // [num_chunks, 32, 16, 16]
-    const float* __restrict__ qkv,             // [B, 8192] (V at 4096 + vh * 128)
-    const float* __restrict__ z,               // [B, 32, 128] (not read: raw y out)
-    const __nv_bfloat16* __restrict__ norm_w,  // must be nullptr
-    __nv_bfloat16* __restrict__ ssm_state,     // [32, 128, 128] bf16 [k][v] (in / out)
-    float* __restrict__ out,                   // [B, 32, 128] raw y
+    const float* __restrict__ ws_q,
+    const float* __restrict__ ws_k,
+    const float* __restrict__ ws_g,
+    const float* __restrict__ ws_solve,
+    const float* __restrict__ ws_mqk,
+    const float* __restrict__ qkv,
+    const float* __restrict__ z,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ ssm_state,
+    float* __restrict__ out,
     int B,
     int num_chunks
 ) {
@@ -2156,8 +1994,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_tc_chunk16_recu
         : (tile_beg + V28_GDN_DV_TILE);
     const int v_col0 = tile_beg + warp * 8 + (tq << 1);
     const int v_col1 = tile_beg + 32 + warp * 8 + (tq << 1);
-    // Block-uniform pass count so every warp enters __syncthreads() together while keeping
-    // only a single s_acc[8][4] register tile (0 bytes stack / 0 spills on sm_121a!).
     const int max_sub = (gridDim.y == 3u && blockIdx.y < 2u) ? 2 : 1;
     const float q_scale = rsqrtf(128.0f);
     __nv_bfloat16* head_state = ssm_state + (size_t)vh * (128 * 128);
@@ -2241,7 +2077,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_tc_chunk16_recu
                 uint32_t al[4];
                 uint32_t bh0, bh1, bl0, bl1;
 
-                // P = K S0 and QS = Q S0.
                 float pacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 float qacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 #pragma unroll
@@ -2253,7 +2088,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_tc_chunk16_recu
                     mma_bf16x3_v27(ah, al, bh0, bh1, bl0, bl1, qacc);
                 }
 
-                // R = V - diag(exp(G)) P, Delta = solve R.
                 pacc[0] = v_lo.x - pre_lo * pacc[0];
                 pacc[1] = v_lo.y - pre_lo * pacc[1];
                 pacc[2] = v_hi.x - pre_hi * pacc[2];
@@ -2263,7 +2097,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_tc_chunk16_recu
                 float dacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 mma_bf16x3_v27(ah, al, bh0, bh1, bl0, bl1, dacc);
 
-                // Y = diag(exp(G)) QS + mqk Delta, scaled by 1 / sqrt(128).
                 acc_to_bfrag_bf16x3_v28(dacc, bh0, bh1, bl0, bl1);
                 lds_afrag_bf16x3_v28(&s_mqkh[0][0], &s_mqkl[0][0], V27_GDN_TLD, 0, 0, g, tq, ah, al);
                 qacc[0] *= pre_lo;
@@ -2280,7 +2113,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_tc_chunk16_recu
                         make_float2(qacc[2] * q_scale, qacc[3] * q_scale);
                 }
 
-                // S = exp(G_15) S + K^T (diag(exp(G_15 - G)) Delta).
                 dacc[0] *= suf_lo;
                 dacc[1] *= suf_lo;
                 dacc[2] *= suf_hi;
@@ -2294,7 +2126,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_tc_chunk16_recu
                     mma_bf16x3_v27(ah, al, bh0, bh1, bl0, bl1, s_acc[mt]);
                 }
             }
-            // The next chunk restages shared memory only after every warp finished reading it.
             __syncthreads();
         }
 
@@ -2313,36 +2144,30 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_tc_chunk16_recu
     pdl_launch_dependents();
 }
 
-// V34-14: Deferred-replay multi-slot GDN verify kernel (32B full-sector 16-BF16 column tiles).
-// At the entry of verify round `r`, if `prev_adv[c] > 0` (`< prev_k`), replays the `prev_adv[c]`
-// accepted steps from the previous round's `(prev_replay_kv, prev_replay_gb)` in registers BEFORE
-// advancing the new `K` verify tokens, completely eliminating the standalone `gdn_replay_all30`
-// launch and its extra 64 MiB DRAM state round-trip!
-// Grid: (32, 8, C), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_v34_sm120(
-    const float* __restrict__ qkv_post_conv,                        // [C * K, 8192]
-    const float* __restrict__ a_proj,                               // [C * K, 32]
-    const float* __restrict__ b_proj,                               // [C * K, 32]
-    const __nv_bfloat16* __restrict__ a_log,                        // [32] bf16
-    const __nv_bfloat16* __restrict__ dt_bias,                      // [32]
-    __nv_bfloat16* const* __restrict__ ssm_in_ptrs,                 // [C] (live bank; Phase A writes committed S_commit)
-    __nv_bfloat16* const* __restrict__ ssm_out_ptrs,                // [C] (alt bank; Phase B writes post-K state)
-    const __nv_bfloat16* const* __restrict__ prev_replay_kv_ptrs,   // [C] per-row ptr to [max_log_steps, 48, 128] (nullable)
-    const float* const* __restrict__ prev_replay_gb_ptrs,           // [C] per-row ptr to [max_log_steps, 64] (nullable)
-    const int32_t* __restrict__ prev_adv,                           // [C] (nullable; 0 = no deferred replay)
-    __nv_bfloat16* const* __restrict__ replay_kv_out_ptrs,          // [C] per-row ptr to [max_log_steps, 48, 128]
-    float* const* __restrict__ replay_gb_out_ptrs,                  // [C] per-row ptr to [max_log_steps, 64]
-    const float* __restrict__ z_buf,                                // [C * K, 4096]
-    const __nv_bfloat16* __restrict__ norm_w,                       // [128]
-    float* out,                                                     // [C * K, 4096] (written by 8 CTAs, read via __ldcg by last CTA)
-    __half* __restrict__ out_fp16,                                  // [C * K, 4096] (nullable)
-    uint32_t* __restrict__ head_done,                               // [C * 32]
+    const float* __restrict__ qkv_post_conv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ a_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    __nv_bfloat16* const* __restrict__ ssm_in_ptrs,
+    __nv_bfloat16* const* __restrict__ ssm_out_ptrs,
+    const __nv_bfloat16* const* __restrict__ prev_replay_kv_ptrs,
+    const float* const* __restrict__ prev_replay_gb_ptrs,
+    const int32_t* __restrict__ prev_adv,
+    __nv_bfloat16* const* __restrict__ replay_kv_out_ptrs,
+    float* const* __restrict__ replay_gb_out_ptrs,
+    const float* __restrict__ z_buf,
+    const __nv_bfloat16* __restrict__ norm_w,
+    float* out,
+    __half* __restrict__ out_fp16,
+    uint32_t* __restrict__ head_done,
     int C,
     int K,
     int max_log_steps
 ) {
     const int vh = blockIdx.x;
-    const int col_tile = blockIdx.y; // 0..7 -> 16 BF16 = 32B full sector
+    const int col_tile = blockIdx.y;
     const int c = blockIdx.z;
     if (vh >= 32 || col_tile >= 8 || c >= C || K < 1 || K > V25_MAX_K) return;
 
@@ -2365,7 +2190,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
     __nv_bfloat16* in_head = ssm_in_ptrs[c] + (size_t)vh * 128 * 128;
     __nv_bfloat16* out_head = ssm_out_ptrs[c] + (size_t)vh * 128 * 128;
 
-    // 32B full-sector coalesced load (2 threads per row x 16B = 32B sector).
     {
         const int r0 = tid >> 1;
         const int h0 = (tid & 1) << 3;
@@ -2382,9 +2206,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
     const __nv_bfloat16* p_kv = (n_prev > 0) ? prev_replay_kv_ptrs[c] : nullptr;
     const float* p_gb = (n_prev > 0) ? prev_replay_gb_ptrs[c] : nullptr;
 
-    // Phase A: If previous round had partial acceptance (n_prev > 0), replay those n_prev accepted
-    // steps in registers and write S_commit back to in_head so live bank always matches S_commit
-    // for arbitrary chains of partial acceptances while avoiding a second DRAM read!
     if (n_prev > 0 && p_kv != nullptr && p_gb != nullptr) {
         for (int sub = 0; sub < 2; ++sub) {
             const int dv_base = dv_tile_base + (sub << 3);
@@ -2428,7 +2249,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
             }
             __syncthreads();
         }
-        // Coalesced 32B store of committed S_commit back into in_head (s_state stays hot in SMEM for Phase B).
         {
             const int r0 = tid >> 1;
             const int h0 = (tid & 1) << 3;
@@ -2446,7 +2266,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
     const float dt_b = __bfloat162float(dt_bias[vh]);
     const float q_scale = rsqrtf(128.0f);
 
-    // Phase B: Step the K new verify tokens in registers and log (k_norm, v, decay, beta).
     for (int sub = 0; sub < 2; ++sub) {
         const int dv_base = dv_tile_base + (sub << 3);
         const int s_col = (sub << 3) + col;
@@ -2533,7 +2352,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
         __syncthreads();
     }
 
-    // 32B full-sector coalesced store of updated state into out_head.
     {
         const int r0 = tid >> 1;
         const int h0 = (tid & 1) << 3;
@@ -2545,7 +2363,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
     __threadfence();
     __syncthreads();
 
-    // Last of the 8 column tiles per (c, vh) runs fused per-head RMSNorm + sigmoid(z) gate.
     __shared__ int s_last;
     if (tid == 0) {
         const uint32_t prev = atomicAdd(&head_done[c * 32 + vh], 1u);
@@ -2573,19 +2390,11 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V34-35 (V15 Batch 3B): Tiled 8-Frame BF16-I/O GDN Conv1d + SiLU + Folded State Update
-// T_TILE = 8 frames per CTA -> 4x fewer `qkv_in` loads (shift-register in regs) AND
-// blockIdx.y == 0 reads `conv_state` for t=0..2 FIRST, then updates `conv_state` from
-// `qkv_in[B-3..B-1]` in the SAME thread -> 100% race-free, eliminates 30 launches/chunk,
-// and halves `s.hc_up` output from 64 MiB F32 to 32 MiB BF16!
-// Grid: (32, ceil(B / 8), 1), Block: (256, 1, 1).
-// ============================================================================
 extern "C" __global__ __launch_bounds__(256, 6) void gdn_conv1d_silu_bf16_io_v34_sm120(
-    const __nv_bfloat16* __restrict__ qkv_in, // [B, 8192] bf16
-    const __nv_bfloat16* __restrict__ conv_w, // [8192, 4] bf16
-    float* __restrict__ conv_state,           // [8192, 3] f32 (in / out on blockIdx.y == 0)
-    __nv_bfloat16* __restrict__ qkv_out,      // [B, 8192] bf16
+    const __nv_bfloat16* __restrict__ qkv_in,
+    const __nv_bfloat16* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    __nv_bfloat16* __restrict__ qkv_out,
     int B
 ) {
     pdl_wait_primary();
@@ -2627,7 +2436,6 @@ extern "C" __global__ __launch_bounds__(256, 6) void gdn_conv1d_silu_bf16_io_v34
         x_m1 = x_0;
     }
 
-    // Only blockIdx.y == 0 reads OR writes conv_state -> strictly race-free!
     if (blockIdx.y == 0) {
         const float new0 = (B >= 3) ? __bfloat162float(qkv_in[(size_t)(B - 3) * 8192 + ch])
                                     : ((B == 1) ? old1 : old2);
@@ -2642,17 +2450,12 @@ extern "C" __global__ __launch_bounds__(256, 6) void gdn_conv1d_silu_bf16_io_v34
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V34-36 (V15 Batch 3B): Fused GDN Head-RMSNorm + sigmoid(z_bf16) from BF16 raw_out
-// Halves `s.attn_out` read from 32 MiB F32 to 16 MiB BF16 -> direct NVFP4 quant (K=4096).
-// Grid: (32, pad128(M_padded), 1), Block: (32, 1, 1).
-// ============================================================================
 extern "C" __global__ __launch_bounds__(32, 16) void gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120(
-    const __nv_bfloat16* __restrict__ raw_out, // [B, 32, 128] bf16
-    const __nv_bfloat16* __restrict__ z_bf16,  // [B, 32, 128] bf16
-    const __nv_bfloat16* __restrict__ norm_w,  // [128] bf16 (non-shifted)
-    uint8_t* __restrict__ dst_packed,          // [M_padded, 2048] e2m1
-    uint8_t* __restrict__ dst_swz,             // [pad128(M_padded), 256] fp8
+    const __nv_bfloat16* __restrict__ raw_out,
+    const __nv_bfloat16* __restrict__ z_bf16,
+    const __nv_bfloat16* __restrict__ norm_w,
+    uint8_t* __restrict__ dst_packed,
+    uint8_t* __restrict__ dst_swz,
     float act_ts,
     int B,
     int M_padded
@@ -2728,25 +2531,17 @@ extern "C" __global__ __launch_bounds__(32, 16) void gdn_rmsnorm_silu_gate_bf16i
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V34-46 (V15 Batch 4B): Paired-KH BF16-Workspace GDN Chunk-16 Prep
-// Grid: (num_chunks, 16, 1), Block: (128, 1, 1).
-// - Handles BOTH vh0 = 2*kh and vh1 = 2*kh+1 in one CTA (2x fewer Q/K DRAM reads and 2x fewer
-//   16x16x128 KK^T/QK^T dot products!).
-// - Pads s_q[16][136] and s_k[16][136] (+8 floats -> zero SMEM bank conflicts).
-// - Writes BF16 ws_q/ws_k/ws_solve/ws_mqk (20.25 MiB total at B=2048 < 24 MiB GB10 L2!).
-// ============================================================================
 extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120(
-    const __nv_bfloat16* __restrict__ qkv,         // [B, 8192] bf16 post conv1d+SiLU
-    const float* __restrict__ a_proj,              // [B, 32] f32
-    const float* __restrict__ b_proj,              // [B, 32] f32
-    const __nv_bfloat16* __restrict__ A_log,       // [32] bf16
-    const __nv_bfloat16* __restrict__ dt_bias,     // [32] bf16
-    __nv_bfloat16* __restrict__ ws_q,              // [num_chunks, 16, 16, 128] bf16
-    __nv_bfloat16* __restrict__ ws_k,              // [num_chunks, 16, 16, 128] bf16
-    float* __restrict__ ws_g,                      // [num_chunks, 32, 16] f32
-    __nv_bfloat16* __restrict__ ws_solve,          // [num_chunks, 32, 16, 16] bf16
-    __nv_bfloat16* __restrict__ ws_mqk,            // [num_chunks, 32, 16, 16] bf16
+    const __nv_bfloat16* __restrict__ qkv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    __nv_bfloat16* __restrict__ ws_q,
+    __nv_bfloat16* __restrict__ ws_k,
+    float* __restrict__ ws_g,
+    __nv_bfloat16* __restrict__ ws_solve,
+    __nv_bfloat16* __restrict__ ws_mqk,
     int B,
     int num_chunks
 ) {
@@ -2773,7 +2568,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep
     const int vh0 = kh << 1;
     const size_t hb0 = (size_t)chunk * 32 + vh0;
 
-    // Warps 0 and 1 compute cumulative G and beta for vh0 and vh1 in parallel.
     if (warp < 2) {
         const int vh = vh0 + warp;
         float gv = 0.0f;
@@ -2797,7 +2591,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep
         }
     }
 
-    // Load & L2-normalize Q and K ONCE per kh, store BF16 ws_q/ws_k via 64-bit uint2 stores.
     #pragma unroll 1
     for (int i = warp; i < V27_CK; i += 4) {
         float4 qn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2839,7 +2632,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep
     }
     __syncthreads();
 
-    // Compute 16x16 KK^T and QK^T ONCE (zero bank conflicts on padded [16][136]), emit both vh0 & vh1!
     {
         const int i = tid >> 3;
         const int j0 = (tid & 7) << 1;
@@ -2872,7 +2664,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep
     }
     __syncthreads();
 
-    // Warps 0 and 1 solve (I + L)^-1 diag(beta) for vh0 and vh1 in parallel!
     if (warp < 2) {
         const int j = lane & 15;
         float t[16];
@@ -2895,29 +2686,20 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V34-47 (V15 Batch 4B / Batch 7C): L2-Resident BF16-WS 2-Warp GDN Recurrence, Grid (8, 32, 1)
-// - Grid: (8, 32, 1) (v_tile = blockIdx.x, vh = blockIdx.y) -> all 8 V-tiles of vh and sibling
-//   vh^1 (16 CTAs sharing the same ws_q/ws_k!) launch in the SAME wave -> 16x L2 broadcast!
-// - Static SMEM: 16,448 B (+ 1,024 B runtime = 17,472 B < 33,792 B) -> 5 CTAs/SM!
-// - 256 CTAs / 48 SMs at 5 CTAs/SM = 240 CTAs resident simultaneously!
-// - Preserves full FP32 register state S and 2-part split-BF16 (B_h, B_l) on every MMA!
-// ============================================================================
 extern "C" __global__ __launch_bounds__(64, 6) void gdn_recur_2warp_bf16ws_v34_sm120(
-    const __nv_bfloat16* __restrict__ ws_q,        // [num_chunks, 16, 16, 128] bf16
-    const __nv_bfloat16* __restrict__ ws_k,        // [num_chunks, 16, 16, 128] bf16
-    const float* __restrict__ ws_g,                // [num_chunks, 32, 16] f32
-    const __nv_bfloat16* __restrict__ ws_solve,    // [num_chunks, 32, 16, 16] bf16
-    const __nv_bfloat16* __restrict__ ws_mqk,      // [num_chunks, 32, 16, 16] bf16
-    const __nv_bfloat16* __restrict__ qkv,         // [B, 8192] bf16 (V at 4096 + vh * 128)
-    const float* __restrict__ z,                   // [B, 32, 128] (not read: raw y out)
-    const __nv_bfloat16* __restrict__ norm_w,      // must be nullptr
-    __nv_bfloat16* __restrict__ ssm_state,         // [32, 128, 128] bf16 [k][v] (in / out)
-    __nv_bfloat16* __restrict__ out,               // [B, 32, 128] bf16 raw y
+    const __nv_bfloat16* __restrict__ ws_q,
+    const __nv_bfloat16* __restrict__ ws_k,
+    const float* __restrict__ ws_g,
+    const __nv_bfloat16* __restrict__ ws_solve,
+    const __nv_bfloat16* __restrict__ ws_mqk,
+    const __nv_bfloat16* __restrict__ qkv,
+    const float* __restrict__ z,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ ssm_state,
+    __nv_bfloat16* __restrict__ out,
     int B,
     int num_chunks
 ) {
-    // 13,888 B static SMEM (+ 1,024 B runtime = 14,912 B < 16,896 B) -> 6 CTAs/SM = 288 >= 256 CTAs (1 WAVE!).
     __shared__ __align__(16) __nv_bfloat16 s_kh[V27_CK][V27_GDN_LD];
     __shared__ __align__(16) __nv_bfloat16 s_qh[V27_CK][V27_GDN_LD];
     __shared__ __align__(16) __nv_bfloat16 s_kth[128][16];
@@ -2972,7 +2754,6 @@ extern "C" __global__ __launch_bounds__(64, 6) void gdn_recur_2warp_bf16ws_v34_s
         if (g < c_len) v_lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v_head + (size_t)(t0 + g) * 8192));
         if (g + 8 < c_len) v_hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v_head + (size_t)(t0 + g + 8) * 8192));
 
-        // Direct 64-bit BF16 loads from L2-resident ws_k / ws_q into s_kh / s_qh / s_kth!
         #pragma unroll 2
         for (int pass = 0; pass < 8; ++pass) {
             const int idx = tid + pass * 64;
@@ -2988,12 +2769,11 @@ extern "C" __global__ __launch_bounds__(64, 6) void gdn_recur_2warp_bf16ws_v34_s
             s_kth[d + 2][kt_swz_v27(d + 2, t)] = kb[2];
             s_kth[d + 3][kt_swz_v27(d + 3, t)] = kb[3];
         }
-        // Load 16x16 BF16 ws_solve and ws_mqk (2 passes x 64 threads x 2 bf16 = 256 elems).
         #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
-            const int idx = tid + pass * 64; // 0..127
-            const int i = idx >> 3;          // 0..15
-            const int j2 = (idx & 7) << 1;   // 0, 2, ..., 14
+            const int idx = tid + pass * 64;
+            const int i = idx >> 3;
+            const int j2 = (idx & 7) << 1;
             *reinterpret_cast<uint32_t*>(&s_solh[i][j2]) =
                 *reinterpret_cast<const uint32_t*>(ws_solve + (hb * V27_CK + i) * V27_CK + j2);
             *reinterpret_cast<uint32_t*>(&s_mqkh[i][j2]) =
@@ -3005,7 +2785,6 @@ extern "C" __global__ __launch_bounds__(64, 6) void gdn_recur_2warp_bf16ws_v34_s
         uint32_t ah[4];
         uint32_t bh0, bh1;
 
-        // P = K S0 and QS = Q S0 (single BF16 MMA: A is BF16, S accumulates in full FP32).
         float pacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float qacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
@@ -3025,7 +2804,6 @@ extern "C" __global__ __launch_bounds__(64, 6) void gdn_recur_2warp_bf16ws_v34_s
         const float suf_lo = __expf(g_last - g_lo);
         const float suf_hi = __expf(g_last - g_hi);
 
-        // R = V - diag(exp(G)) P, Delta = solve R.
         pacc[0] = v_lo.x - pre_lo * pacc[0];
         pacc[1] = v_lo.y - pre_lo * pacc[1];
         pacc[2] = v_hi.x - pre_hi * pacc[2];
@@ -3035,7 +2813,6 @@ extern "C" __global__ __launch_bounds__(64, 6) void gdn_recur_2warp_bf16ws_v34_s
         float dacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_m16n8k16_bf16_f32_sm120(ah[0], ah[1], ah[2], ah[3], bh0, bh1, dacc);
 
-        // Y = diag(exp(G)) QS + mqk Delta, scaled by 1 / sqrt(128).
         acc_to_bfrag_bf16_v34(dacc, bh0, bh1);
         lds_afrag_bf16_v34(&s_mqkh[0][0], 16, 0, 0, g, tq, ah);
         qacc[0] *= pre_lo;
@@ -3052,7 +2829,6 @@ extern "C" __global__ __launch_bounds__(64, 6) void gdn_recur_2warp_bf16ws_v34_s
                 __floats2bfloat162_rn(qacc[2] * q_scale, qacc[3] * q_scale);
         }
 
-        // S = exp(G_15) S + K^T (diag(exp(G_15 - G)) Delta).
         dacc[0] *= suf_lo;
         dacc[1] *= suf_lo;
         dacc[2] *= suf_hi;
@@ -3081,21 +2857,19 @@ extern "C" __global__ __launch_bounds__(64, 6) void gdn_recur_2warp_bf16ws_v34_s
     pdl_launch_dependents();
 }
 
-// V34-46: Explicit flush of deferred GDN replay logs across all 30 linear layers in 1 launch.
-// Grid: (32, 8, num_layers * C), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gdn_flush_deferred_replay_v34_sm120(
-    const __nv_bfloat16* const* __restrict__ ssm_in_ptrs_all30,     // [num_layers * max_slots_stride]
-    __nv_bfloat16* const* __restrict__ ssm_out_ptrs_all30,          // [num_layers * max_slots_stride]
-    const __nv_bfloat16* const* __restrict__ replay_kv_ptrs_all30,  // [num_layers * max_slots_stride]
-    const float* const* __restrict__ replay_gb_ptrs_all30,          // [num_layers * max_slots_stride]
-    const int32_t* __restrict__ adv_counts,                         // [C] (> 0)
+    const __nv_bfloat16* const* __restrict__ ssm_in_ptrs_all30,
+    __nv_bfloat16* const* __restrict__ ssm_out_ptrs_all30,
+    const __nv_bfloat16* const* __restrict__ replay_kv_ptrs_all30,
+    const float* const* __restrict__ replay_gb_ptrs_all30,
+    const int32_t* __restrict__ adv_counts,
     int max_slots_stride,
     int max_log_steps,
     int num_layers,
     int C
 ) {
     const int vh = blockIdx.x;
-    const int col_tile = blockIdx.y; // 0..7 -> 16 BF16 = 32B full sector
+    const int col_tile = blockIdx.y;
     if (vh >= 32 || col_tile >= 8 || C < 1) return;
     const int layer = blockIdx.z / C;
     const int c = blockIdx.z - layer * C;
@@ -3191,10 +2965,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_flush_deferred_replay_v
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V15 Batch 7D: Lossless DFlash2 Top-2 Tree Speculation (6+1 fork-at-pos-0
-// inside the existing B=8 verify pass; 0 extra SMEM, 0 extra VRAM traffic, 0 spills)
-// ============================================================================
 extern "C" __global__ __launch_bounds__(128, 4) void fused_gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120(
     const uint8_t* __restrict__ W_qkv_u8,
     const uint8_t* __restrict__ W_qkv_scale,
@@ -3315,25 +3085,25 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_gdn_in_proj_4way_conv
 }
 
 extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120(
-    const float* __restrict__ qkv,             // [B, 8192] (2048 Q | 2048 K | 4096 V)
-    const float* __restrict__ a_proj,          // [B, 32]
-    const float* __restrict__ b_proj,          // [B, 32]
-    const __nv_bfloat16* __restrict__ A_log,   // [32] bf16
-    const __nv_bfloat16* __restrict__ dt_bias, // [32] bf16
-    const __nv_bfloat16* __restrict__ ssm_in,  // [32, 128, 128] bf16 (S_live, read-only)
-    __nv_bfloat16* __restrict__ ssm_out,       // [32, 128, 128] bf16 (S_alt, final post-(B-1) state)
-    float* raw_out,                            // [B, 32, 128] f32 (pre-norm scratch, may alias out)
-    __nv_bfloat16* __restrict__ replay_kv_log, // [B-1, 48, 128] bf16 (nullable)
-    float* __restrict__ replay_gb_log,         // [B-1, 64] f32 (nullable)
-    const float* __restrict__ z,               // [B, 32, 128] f32
-    const __nv_bfloat16* __restrict__ norm_w,  // [128] bf16 (non-shifted)
-    float* out,                                // [B, 32, 128] f32 (may alias raw_out)
-    __half* __restrict__ out_fp16,             // [B, 32, 128] fp16 (nullable)
-    unsigned int* __restrict__ head_done,      // [32] arrival counters (zero-initialized once)
+    const float* __restrict__ qkv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    const __nv_bfloat16* __restrict__ ssm_in,
+    __nv_bfloat16* __restrict__ ssm_out,
+    float* raw_out,
+    __nv_bfloat16* __restrict__ replay_kv_log,
+    float* __restrict__ replay_gb_log,
+    const float* __restrict__ z,
+    const __nv_bfloat16* __restrict__ norm_w,
+    float* out,
+    __half* __restrict__ out_fp16,
+    unsigned int* __restrict__ head_done,
     int B
 ) {
-    const int vh = blockIdx.x;       // 0..31
-    const int col_tile = blockIdx.y; // 0..15
+    const int vh = blockIdx.x;
+    const int col_tile = blockIdx.y;
     if (vh >= 32 || col_tile >= 16 || B <= 0 || B > 8) return;
 
     const int dv_base = col_tile << 3;
@@ -3477,7 +3247,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_verify_pingpong_r
             *reinterpret_cast<const uint4*>(&s_state[tid][0]);
     }
 
-    // Publish this block's raw_out columns; the last of the head's 16 column blocks gates the head.
     __threadfence();
     __syncthreads();
     if (tid == 0) {
@@ -3508,18 +3277,17 @@ extern "C" __global__ __launch_bounds__(128, 8) void fused_gdn_verify_pingpong_r
     }
 }
 
-// Grid: (32, 8, C), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_bf16io_v34_sm120(
-    const __nv_bfloat16* __restrict__ qkv_raw,         // [C, 8192] raw (pre-conv) bf16
-    const __nv_bfloat16* __restrict__ conv_w,          // [8192, 4] bf16 (0 = oldest, 3 = current)
-    const float* __restrict__ a_proj,                  // [C, 32] f32
-    const float* __restrict__ b_proj,                  // [C, 32] f32
-    const __nv_bfloat16* __restrict__ A_log,           // [32]
-    const __nv_bfloat16* __restrict__ dt_bias,         // [32]
-    __nv_bfloat16* const* __restrict__ ssm_state_ptrs, // [C] -> [32, 128, 128] bf16
-    float* const* __restrict__ conv_state_ptrs,        // [C] -> [8192, 3] f32 shift register
-    unsigned int* __restrict__ conv_tickets,           // [MAX_CONCURRENT_SLOTS, 16]
-    __nv_bfloat16* __restrict__ raw_out,               // [C, 32, 128] bf16
+    const __nv_bfloat16* __restrict__ qkv_raw,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    __nv_bfloat16* const* __restrict__ ssm_state_ptrs,
+    float* const* __restrict__ conv_state_ptrs,
+    unsigned int* __restrict__ conv_tickets,
+    __nv_bfloat16* __restrict__ raw_out,
     int C
 ) {
     const int vh = blockIdx.x;
@@ -3589,13 +3357,11 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_bf16i
     }
     __syncthreads();
     if (tid == 0) {
-        __threadfence();
         s_last_reader = (atomicAdd(conv_tickets + c * 16 + kh, 1u) == 15u) ? 1 : 0;
     }
     __syncthreads();
 
     if (s_last_reader) {
-        __threadfence();
         st[(size_t)ch_q * 3] = q_s1;
         st[(size_t)ch_q * 3 + 1] = q_s2;
         st[(size_t)ch_q * 3 + 2] = xq;
@@ -3663,23 +3429,20 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_bf16i
     }
 }
 
-// Grid: (num_chunks32, 16, 1), Block: (128, 1, 1). Exact 12-arg signature match with chunk16_prep!
 extern "C" __global__ __launch_bounds__(128, 3) void gdn_prefill_tc_chunk32_prep_bf16ws_v36_sm120(
-    const __nv_bfloat16* __restrict__ qkv,       // [B, 8192] bf16
-    const float* __restrict__ a_proj,            // [B, 32] f32
-    const float* __restrict__ b_proj,            // [B, 32] f32
-    const __nv_bfloat16* __restrict__ A_log,     // [32] bf16
-    const __nv_bfloat16* __restrict__ dt_bias,   // [32] bf16
-    __nv_bfloat16* __restrict__ ws_q,            // [num_chunks32, 16, 32, 128] bf16
-    __nv_bfloat16* __restrict__ ws_k,            // [num_chunks32, 16, 32, 128] bf16
-    float* __restrict__ ws_g,                    // [num_chunks32, 32, 32] f32
-    __nv_bfloat16* __restrict__ ws_solve,        // [num_chunks32, 32, 32, 32] bf16
-    __nv_bfloat16* __restrict__ ws_mqk,          // [num_chunks32, 32, 32, 32] bf16
+    const __nv_bfloat16* __restrict__ qkv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    __nv_bfloat16* __restrict__ ws_q,
+    __nv_bfloat16* __restrict__ ws_k,
+    float* __restrict__ ws_g,
+    __nv_bfloat16* __restrict__ ws_solve,
+    __nv_bfloat16* __restrict__ ws_mqk,
     int B,
     int num_chunks
 ) {
-    // s_qk_or_t: 17,408 B (s_q + s_k during TC KK^T/QK^T, then s_T[2][32][33] during solve = 0 spills!)
-    // + s_L[2][32][33] (8,448 B) + s_G/s_beta (512 B) = 26,368 B (< 33 KB -> 3 CTAs/SM!).
     __shared__ __align__(16) union {
         struct {
             __nv_bfloat16 q[V36_GDN_CK][V36_GDN_LD];
@@ -3710,7 +3473,6 @@ extern "C" __global__ __launch_bounds__(128, 3) void gdn_prefill_tc_chunk32_prep
     const int vh0 = kh << 1;
     const size_t hb0 = (size_t)chunk * 32 + vh0;
 
-    // Warps 0 and 1 compute 32-element cumulative G and beta for vh0 and vh1 in parallel.
     if (warp < 2) {
         const int vh = vh0 + warp;
         float gv = 0.0f;
@@ -3732,7 +3494,6 @@ extern "C" __global__ __launch_bounds__(128, 3) void gdn_prefill_tc_chunk32_prep
         ws_g[(hb0 + warp) * V36_GDN_CK + lane] = gv;
     }
 
-    // Load & L2-normalize Q and K (32 rows / 4 warps = 8 rows/warp), store BF16 to SMEM + ws_q/ws_k.
     #pragma unroll 1
     for (int i = warp; i < V36_GDN_CK; i += 4) {
         float4 qn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3770,10 +3531,9 @@ extern "C" __global__ __launch_bounds__(128, 3) void gdn_prefill_tc_chunk32_prep
     }
     __syncthreads();
 
-    // Compute 32x32 KK^T and QK^T using native BF16 Tensor Cores (4 warps = 2 row tiles x 2 col-pair tiles).
     {
-        const int wm = warp >> 1; // 0..1 (rows 0..15 or 16..31)
-        const int wn = warp & 1;  // 0..1 (cols 0..15 or 16..31)
+        const int wm = warp >> 1;
+        const int wn = warp & 1;
         const int r_base = wm << 4;
         const int c_base = wn << 4;
         float kk[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
@@ -3837,9 +3597,8 @@ extern "C" __global__ __launch_bounds__(128, 3) void gdn_prefill_tc_chunk32_prep
     }
     __syncthreads();
 
-    // Warps 0 and 1 solve (I + L) T = I for 32x32 lower-triangular L in SMEM (0 local-mem spills!).
     if (warp < 2) {
-        const int j = lane; // 0..31 (all 32 columns in parallel!)
+        const int j = lane;
         const float bj = (j < c_len) ? s_beta[warp][j] : 0.0f;
         #pragma unroll 1
         for (int i = 0; i < V36_GDN_CK; ++i) {
@@ -3862,30 +3621,25 @@ extern "C" __global__ __launch_bounds__(128, 3) void gdn_prefill_tc_chunk32_prep
     pdl_launch_dependents();
 }
 
-// Grid: (16, 32, 1) = 512 CTAs, Block: (64, 1, 1) = 2 warps Split-K across K=128
-// (512 * 2 / 188 = 5.45 warps/SM -> 100% saturates all 4 SM warp schedulers, halves registers
-// 150 -> ~76 regs, 2x faster cooperative L2 loads + 2x shorter P/QS/S MMA loops!).
-// Exact 12-arg signature match with gdn_recur_2warp_bf16ws_v34_sm120!
-extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120(
-    const __nv_bfloat16* __restrict__ ws_q,        // [num_chunks32, 16, 32, 128] bf16
-    const __nv_bfloat16* __restrict__ ws_k,        // [num_chunks32, 16, 32, 128] bf16
-    const float* __restrict__ ws_g,                // [num_chunks32, 32, 32] f32
-    const __nv_bfloat16* __restrict__ ws_solve,    // [num_chunks32, 32, 32, 32] bf16
-    const __nv_bfloat16* __restrict__ ws_mqk,      // [num_chunks32, 32, 32, 32] bf16
-    const __nv_bfloat16* __restrict__ qkv,         // [B, 8192] bf16 (V at 4096 + vh * 128)
-    const float* __restrict__ z,                   // [B, 32, 128] (unused: raw y out)
-    const __nv_bfloat16* __restrict__ norm_w,      // must be nullptr
-    __nv_bfloat16* __restrict__ ssm_state,         // [32, 128, 128] bf16 [k][v] (in/out)
-    __nv_bfloat16* __restrict__ out,               // [B, 32, 128] bf16 raw y
+extern "C" __global__ __launch_bounds__(64, 4) void gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120(
+    const __nv_bfloat16* __restrict__ ws_q,
+    const __nv_bfloat16* __restrict__ ws_k,
+    const float* __restrict__ ws_g,
+    const __nv_bfloat16* __restrict__ ws_solve,
+    const __nv_bfloat16* __restrict__ ws_mqk,
+    const __nv_bfloat16* __restrict__ qkv,
+    const float* __restrict__ z,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ ssm_state,
+    __nv_bfloat16* __restrict__ out,
     int B,
     int num_chunks
 ) {
-    // 25,728 B static SMEM -> 3 CTAs/SM = 6 warps/SM!
-    __shared__ __align__(16) __nv_bfloat16 s_kh[V36_GDN_CK][V36_GDN_LD];
-    __shared__ __align__(16) __nv_bfloat16 s_qh[V36_GDN_CK][V36_GDN_LD];
+    __shared__ __align__(16) __nv_bfloat16 s_kh[V36_GDN_CK][128];
+    __shared__ __align__(16) __nv_bfloat16 s_qh[V36_GDN_CK][128];
     __shared__ __align__(16) __nv_bfloat16 s_solh[V36_GDN_CK][V36_GDN_CK];
     __shared__ __align__(16) __nv_bfloat16 s_mqkh[V36_GDN_CK][V36_GDN_CK];
-    __shared__ __align__(16) float s_pq[2][32][16]; // 4,096 B Split-K reduction of (p0,p1,q0,q1)
+    __shared__ __align__(16) float4 s_pq[2][4][32];
     __shared__ float s_G[V36_GDN_CK];
 
     pdl_wait_primary();
@@ -3900,20 +3654,19 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk
 
     const int kh = vh >> 1;
     const int tid = threadIdx.x;
-    const int warp = tid >> 5;   // 0 -> K=0..63, 1 -> K=64..127
+    const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int tq = lane & 3;
     const int m_idx = lane >> 3;
     const int lr = lane & 7;
-    const int k_warp_off = warp << 6; // 0 or 64
+    const int k_warp_off = warp << 6;
     const int v_col = v_tile * 8 + (tq << 1);
     const float q_scale = rsqrtf(128.0f);
     __nv_bfloat16* head_state = ssm_state + (size_t)vh * (128 * 128);
     const __nv_bfloat16* v_head = qkv + 4096 + vh * 128 + v_col;
     __nv_bfloat16* out_head = out + (size_t)vh * 128 + v_col;
 
-    // Each warp holds HALF of S (4 K-tiles = ONLY 16 floats/thread!).
     float s_acc[4][4];
     #pragma unroll
     for (int mt = 0; mt < 4; ++mt) {
@@ -3929,6 +3682,7 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk
     const int trans_r = ((m_idx >> 1) << 3) + lr;
     const int trans_c = (m_idx & 1) << 3;
 
+    const int lane_xor = lr << 3;
     #pragma unroll 1
     for (int c = 0; c < num_chunks; ++c) {
         const int t0 = c * V36_GDN_CK;
@@ -3937,6 +3691,25 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk
         const size_t kq_base = ((size_t)c * 16 + kh) * (V36_GDN_CK * 128);
         const size_t hb = (size_t)c * 32 + vh;
 
+        #pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+            const int u = pass * 64 + tid;
+            const int t = u >> 4;
+            const int d = (u & 15) << 3;
+            cp_async_cg_16b_l2_256b_zero_sm120a(&s_kh[t][d ^ ((t & 7) << 3)], ws_k + kq_base + (size_t)t * 128 + d, true);
+            cp_async_cg_16b_l2_256b_zero_sm120a(&s_qh[t][d ^ ((t & 7) << 3)], ws_q + kq_base + (size_t)t * 128 + d, true);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int u = pass * 64 + tid;
+            const int i = u >> 2;
+            const int j8 = (u & 3) << 3;
+            cp_async_cg_16b_l2_256b_zero_sm120a(&s_solh[i][j8], ws_solve + (hb * V36_GDN_CK + i) * V36_GDN_CK + j8, true);
+            cp_async_cg_16b_l2_256b_zero_sm120a(&s_mqkh[i][j8], ws_mqk + (hb * V36_GDN_CK + i) * V36_GDN_CK + j8, true);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        if (tid < V36_GDN_CK) s_G[tid] = ws_g[hb * V36_GDN_CK + tid];
         float2 v0_lo = make_float2(0.0f, 0.0f), v0_hi = v0_lo;
         float2 v1_lo = make_float2(0.0f, 0.0f), v1_hi = v1_lo;
         if (g < c_len)      v0_lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v_head + (size_t)(t0 + g) * 8192));
@@ -3944,31 +3717,9 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk
         if (g + 16 < c_len) v1_lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v_head + (size_t)(t0 + g + 16) * 8192));
         if (g + 24 < c_len) v1_hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v_head + (size_t)(t0 + g + 24) * 8192));
 
-        // 2 warps cooperatively load ws_k & ws_q (8 uint4 passes/thread -> 2x faster!).
-        #pragma unroll 4
-        for (int pass = 0; pass < 8; ++pass) {
-            const int u = pass * 64 + tid; // 0..511
-            const int t = u >> 4;          // 0..31
-            const int d = (u & 15) << 3;   // 0, 8, ..., 120
-            *reinterpret_cast<uint4*>(&s_kh[t][d]) =
-                *reinterpret_cast<const uint4*>(ws_k + kq_base + (size_t)t * 128 + d);
-            *reinterpret_cast<uint4*>(&s_qh[t][d]) =
-                *reinterpret_cast<const uint4*>(ws_q + kq_base + (size_t)t * 128 + d);
-        }
-        #pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int u = pass * 64 + tid; // 0..127
-            const int i = u >> 2;          // 0..31
-            const int j8 = (u & 3) << 3;
-            *reinterpret_cast<uint4*>(&s_solh[i][j8]) =
-                *reinterpret_cast<const uint4*>(ws_solve + (hb * V36_GDN_CK + i) * V36_GDN_CK + j8);
-            *reinterpret_cast<uint4*>(&s_mqkh[i][j8]) =
-                *reinterpret_cast<const uint4*>(ws_mqk + (hb * V36_GDN_CK + i) * V36_GDN_CK + j8);
-        }
-        if (tid < V36_GDN_CK) s_G[tid] = ws_g[hb * V36_GDN_CK + tid];
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
 
-        // Each warp computes HALF of K=128 in parallel (4 K-steps -> 2x faster!).
         float p0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float p1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float q0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -3978,28 +3729,27 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk
             uint32_t bh0, bh1, a0, a1, a2, a3;
             const int d0 = k_warp_off + (ks << 4);
             acc_to_bfrag_bf16_v34(s_acc[ks], bh0, bh1);
-            ldmatrix_m8n8_x4_bf16_v36(&s_kh[norm_r][d0 + norm_c], a0, a1, a2, a3);
+            ldmatrix_m8n8_x4_bf16_v36(&s_kh[norm_r][(d0 + norm_c) ^ lane_xor], a0, a1, a2, a3);
             mma_m16n8k16_bf16_f32_sm120(a0, a1, a2, a3, bh0, bh1, p0);
-            ldmatrix_m8n8_x4_bf16_v36(&s_kh[16 + norm_r][d0 + norm_c], a0, a1, a2, a3);
+            ldmatrix_m8n8_x4_bf16_v36(&s_kh[16 + norm_r][(d0 + norm_c) ^ lane_xor], a0, a1, a2, a3);
             mma_m16n8k16_bf16_f32_sm120(a0, a1, a2, a3, bh0, bh1, p1);
-            ldmatrix_m8n8_x4_bf16_v36(&s_qh[norm_r][d0 + norm_c], a0, a1, a2, a3);
+            ldmatrix_m8n8_x4_bf16_v36(&s_qh[norm_r][(d0 + norm_c) ^ lane_xor], a0, a1, a2, a3);
             mma_m16n8k16_bf16_f32_sm120(a0, a1, a2, a3, bh0, bh1, q0);
-            ldmatrix_m8n8_x4_bf16_v36(&s_qh[16 + norm_r][d0 + norm_c], a0, a1, a2, a3);
+            ldmatrix_m8n8_x4_bf16_v36(&s_qh[16 + norm_r][(d0 + norm_c) ^ lane_xor], a0, a1, a2, a3);
             mma_m16n8k16_bf16_f32_sm120(a0, a1, a2, a3, bh0, bh1, q1);
         }
 
-        // Exchange & sum Split-K halves across warp 0 & warp 1 via 4 KB SMEM.
-        *reinterpret_cast<float4*>(&s_pq[warp][lane][0])  = make_float4(p0[0], p0[1], p0[2], p0[3]);
-        *reinterpret_cast<float4*>(&s_pq[warp][lane][4])  = make_float4(p1[0], p1[1], p1[2], p1[3]);
-        *reinterpret_cast<float4*>(&s_pq[warp][lane][8])  = make_float4(q0[0], q0[1], q0[2], q0[3]);
-        *reinterpret_cast<float4*>(&s_pq[warp][lane][12]) = make_float4(q1[0], q1[1], q1[2], q1[3]);
+        s_pq[warp][0][lane]  = make_float4(p0[0], p0[1], p0[2], p0[3]);
+        s_pq[warp][1][lane]  = make_float4(p1[0], p1[1], p1[2], p1[3]);
+        s_pq[warp][2][lane]  = make_float4(q0[0], q0[1], q0[2], q0[3]);
+        s_pq[warp][3][lane] = make_float4(q1[0], q1[1], q1[2], q1[3]);
         __syncthreads();
 
         const int peer = warp ^ 1;
-        const float4 op0 = *reinterpret_cast<const float4*>(&s_pq[peer][lane][0]);
-        const float4 op1 = *reinterpret_cast<const float4*>(&s_pq[peer][lane][4]);
-        const float4 oq0 = *reinterpret_cast<const float4*>(&s_pq[peer][lane][8]);
-        const float4 oq1 = *reinterpret_cast<const float4*>(&s_pq[peer][lane][12]);
+        const float4 op0 = s_pq[peer][0][lane];
+        const float4 op1 = s_pq[peer][1][lane];
+        const float4 oq0 = s_pq[peer][2][lane];
+        const float4 oq1 = s_pq[peer][3][lane];
         p0[0] += op0.x; p0[1] += op0.y; p0[2] += op0.z; p0[3] += op0.w;
         p1[0] += op1.x; p1[1] += op1.y; p1[2] += op1.z; p1[3] += op1.w;
         q0[0] += oq0.x; q0[1] += oq0.y; q0[2] += oq0.z; q0[3] += oq0.w;
@@ -4035,7 +3785,6 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk
         acc_to_bfrag_bf16_v34(d0, d0_b0, d0_b1);
         acc_to_bfrag_bf16_v34(d1, d1_b0, d1_b1);
 
-        // Warp 0 computes & stores Y0 (rows 0..15) while Warp 1 computes & stores Y1 (rows 16..31) in parallel!
         if (warp == 0) {
             q0[0] *= pre0_lo; q0[1] *= pre0_lo; q0[2] *= pre0_hi; q0[3] *= pre0_hi;
             ldmatrix_m8n8_x4_bf16_v36(&s_mqkh[norm_r][norm_c], a0, a1, a2, a3);
@@ -4060,7 +3809,6 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk
                     __floats2bfloat162_rn(q1[2] * q_scale, q1[3] * q_scale);
         }
 
-        // Each warp updates its OWN 4 K-tiles of S in parallel via hardware ldmatrix.x4.trans!
         d0[0] *= suf0_lo; d0[1] *= suf0_lo; d0[2] *= suf0_hi; d0[3] *= suf0_hi;
         d1[0] *= suf1_lo; d1[1] *= suf1_lo; d1[2] *= suf1_hi; d1[3] *= suf1_hi;
         acc_to_bfrag_bf16_v34(d0, d0_b0, d0_b1);
@@ -4071,9 +3819,9 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_splitk_chunk
             s_acc[mt][0] *= decay; s_acc[mt][1] *= decay;
             s_acc[mt][2] *= decay; s_acc[mt][3] *= decay;
             const int d_base = k_warp_off + (mt << 4);
-            ldmatrix_m8n8_x4_trans_bf16_v36(&s_kh[trans_r][d_base + trans_c], a0, a1, a2, a3);
+            ldmatrix_m8n8_x4_trans_bf16_v36(&s_kh[trans_r][(d_base + trans_c) ^ lane_xor], a0, a1, a2, a3);
             mma_m16n8k16_bf16_f32_sm120(a0, a1, a2, a3, d0_b0, d0_b1, s_acc[mt]);
-            ldmatrix_m8n8_x4_trans_bf16_v36(&s_kh[16 + trans_r][d_base + trans_c], a0, a1, a2, a3);
+            ldmatrix_m8n8_x4_trans_bf16_v36(&s_kh[16 + trans_r][(d_base + trans_c) ^ lane_xor], a0, a1, a2, a3);
             mma_m16n8k16_bf16_f32_sm120(a0, a1, a2, a3, d1_b0, d1_b1, s_acc[mt]);
         }
         __syncthreads();

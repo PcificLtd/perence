@@ -1,5 +1,3 @@
-//! Exact mathematical implementations of Qwen4-35B-A3B fused kernels and NVFP4/FP8 codecs.
-
 use half::{bf16, f16};
 use qwen4_core::{
     DEFAULT_PAGE_SIZE, FULL_HEAD_DIM, HC_COUNT, HIDDEN_SIZE, INDEXER_BUDGET,
@@ -10,16 +8,12 @@ use qwen4_core::{
 
 use crate::{KernelError, Result};
 
-/// Minimum magnitude clamp in Qwen4's PLE n-gram gating (`qwen4_gate`).
 pub const PLE_CLAMP_EPS: f32 = 1e-6;
 
-/// Maximum finite magnitude representable in OCP FP8 E4M3FN (`448.0`).
 pub const FP8_E4M3_MAX: f32 = 448.0;
 
-/// Tile size along the selected KV sequence in QSA online-softmax FlashAttention.
 const QSA_KV_TILE_SIZE: usize = 32;
 
-/// Exact 16-entry lookup table for NVIDIA Blackwell NVFP4 E2M1 (1 sign, 2 exp, 1 mantissa).
 const NVFP4_E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
@@ -140,8 +134,6 @@ pub struct Nvfp4Matrix {
 }
 
 impl Nvfp4Matrix {
-    /// Quantize a row-major FP32 matrix `[rows, cols]` into NVFP4 E2M1 with block-16 FP8 E4M3
-    /// local scales and a global FP32 tensor scale.
     pub fn quantize(rows: usize, cols: usize, data: &[f32]) -> Result<Self> {
         if rows == 0 || cols == 0 || !cols.is_multiple_of(NVFP4_GROUP_SIZE) {
             return Err(KernelError::InvalidArgument(format!(
@@ -157,7 +149,6 @@ impl Nvfp4Matrix {
         }
 
         let global_max = data.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
-        // Target max FP8 block scale around 64.0 (well inside E4M3FN max 448.0 and above subnormals).
         let tensor_scale = if global_max > 0.0 {
             global_max / (6.0 * 64.0)
         } else {
@@ -234,7 +225,6 @@ impl LinearAttnParams {
         }
     }
 
-    /// Bytes per head for the BF16 recurrent state (`128 x 128 x 2 = 32 KiB`).
     pub fn bf16_state_bytes_per_head(&self) -> usize {
         self.key_dim * self.val_dim * 2
     }
@@ -303,13 +293,11 @@ pub struct QsaSparseAttnIo<'a> {
     pub out: &'a mut [f32],
 }
 
-/// Decode a 4-bit NVFP4 E2M1 nibble into FP32.
 #[inline]
 pub fn decode_nvfp4_e2m1(nibble: u8) -> f32 {
     NVFP4_E2M1_LUT[(nibble & 0x0F) as usize]
 }
 
-/// Encode an FP32 value to the nearest 4-bit NVFP4 E2M1 nibble (round-to-nearest-even).
 #[inline]
 pub fn encode_nvfp4_e2m1(value: f32) -> u8 {
     let sign = if value.is_sign_negative() { 0x08u8 } else { 0x00u8 };
@@ -334,7 +322,6 @@ pub fn encode_nvfp4_e2m1(value: f32) -> u8 {
     sign | mag
 }
 
-/// Decode an OCP FP8 E4M3FN byte into FP32.
 #[inline]
 pub fn decode_fp8_e4m3(bits: u8) -> f32 {
     let sign = if (bits & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
@@ -344,7 +331,6 @@ pub fn decode_fp8_e4m3(bits: u8) -> f32 {
         return f32::NAN;
     }
     if exp == 0 {
-        // Subnormal or signed zero: (-1)^s * (mant / 8) * 2^-6 = (-1)^s * mant * 2^-9
         sign * (f32::from(mant) * (1.0 / 512.0))
     } else {
         let scale = f32::from_bits(((u32::from(exp) + 120) & 0xFF) << 23);
@@ -352,7 +338,6 @@ pub fn decode_fp8_e4m3(bits: u8) -> f32 {
     }
 }
 
-/// Encode an FP32 value into OCP FP8 E4M3FN (saturating at `+-448.0`, round-to-nearest-even).
 #[inline]
 pub fn encode_fp8_e4m3(value: f32) -> u8 {
     if value.is_nan() {
@@ -406,7 +391,6 @@ fn check_len(name: &'static str, expected: usize, actual: usize) -> Result<()> {
     Ok(())
 }
 
-/// Fused RMSNorm + 4-stream Hyper-Connections gather/mix (`HC_COUNT = 4`, `HIDDEN_SIZE = 2048`).
 pub fn fused_rmsnorm_hc_mix(
     params: &RmsNormHcMixParams,
     streams: &[f32],
@@ -426,7 +410,6 @@ pub fn fused_rmsnorm_hc_mix(
     check_len("norm_weight", h, norm_weight.len())?;
     check_len("out", params.num_tokens * h, out.len())?;
 
-    // Single reusable stack/scratch buffer mirroring CTA shared memory (`smem_mixed[2048]`).
     let mut mixed = vec![0.0f32; h];
     for t in 0..params.num_tokens {
         let w_base = t * hc;
@@ -451,8 +434,6 @@ pub fn fused_rmsnorm_hc_mix(
     Ok(())
 }
 
-/// Fused Qwen4 PLE n-gram gating (`abs -> clamp(1e-6) -> sqrt -> sign -> sigmoid * value`)
-/// supporting `HIDDEN_SIZE = 2048`.
 pub fn fused_ple_gate_value(
     params: &PleGateParams,
     gate: &[f32],
@@ -486,8 +467,6 @@ pub fn fused_ple_gate_value(
     Ok(())
 }
 
-/// Fused Partial RoPE (`rotary_dim = 64` of `head_dim = 256`) on `Q` and `K` + BF16 paged KV
-/// cache scatter-write.
 pub fn fused_partial_rope_kv_scatter(
     params: &PartialRopeKvParams,
     io: &mut PartialRopeKvIo<'_>,
@@ -523,7 +502,6 @@ pub fn fused_partial_rope_kv_scatter(
     let total_slots = io.k_cache.len().checked_div(kv_stride).unwrap_or(0);
     let half = params.rotary_dim / 2;
 
-    // Precompute inverse frequencies once for the rotary dimension.
     let inv_freqs: Vec<f64> = (0..half)
         .map(|i| 1.0 / params.rope_theta.powf((2 * i) as f64 / (params.rotary_dim as f64)))
         .collect();
@@ -539,7 +517,6 @@ pub fn fused_partial_rope_kv_scatter(
         }
         let pos = f64::from(io.positions[t]);
 
-        // Precompute cos/sin for this token's position.
         let mut cos_tab = vec![0.0f32; half];
         let mut sin_tab = vec![0.0f32; half];
         for i in 0..half {
@@ -548,7 +525,6 @@ pub fn fused_partial_rope_kv_scatter(
             sin_tab[i] = angle.sin() as f32;
         }
 
-        // Apply partial RoPE to Q heads (only dims 0..rotary_dim).
         for qh in 0..nqh {
             let base = (t * nqh + qh) * hd;
             for i in 0..half {
@@ -561,7 +537,6 @@ pub fn fused_partial_rope_kv_scatter(
             }
         }
 
-        // Apply partial RoPE to K heads and scatter BF16 K + V into the paged KV slot in one pass.
         for kvh in 0..nkvh {
             let src = (t * nkvh + kvh) * hd;
             let dst = (slot * nkvh + kvh) * hd;
@@ -581,7 +556,6 @@ pub fn fused_partial_rope_kv_scatter(
                 io.v_cache[dst + i + half] = bf16::from_f32(io.v[src + i + half]);
             }
 
-            // Copy unrotated trailing dimensions directly to BF16 KV cache.
             for d in params.rotary_dim..hd {
                 io.k_cache[dst + d] = bf16::from_f32(io.k[src + d]);
                 io.v_cache[dst + d] = bf16::from_f32(io.v[src + d]);
@@ -591,7 +565,6 @@ pub fn fused_partial_rope_kv_scatter(
     Ok(())
 }
 
-/// Fused NVFP4 E2M1 block-16 dequantized GEMV + SwiGLU (`silu(gate) * up`) for MoE experts.
 pub fn fused_swiglu_nvfp4_gemv(
     x: &[f32],
     gate_proj: &Nvfp4WeightView<'_>,
@@ -623,7 +596,6 @@ pub fn fused_swiglu_nvfp4_gemv(
         let mut gate_acc = 0.0f32;
         let mut up_acc = 0.0f32;
 
-        // Single pass over x keeping the activation vector hot across both gate and up dots.
         for g in 0..groups {
             let g_scale = decode_fp8_e4m3(g_scales[g]) * gate_proj.tensor_scale;
             let u_scale = decode_fp8_e4m3(u_scales[g]) * up_proj.tensor_scale;
@@ -692,7 +664,6 @@ fn validate_linear_attn_shapes(
     Ok(params.num_v_heads / params.num_k_heads)
 }
 
-/// Core state-resident Gated DeltaNet recurrence for one value head `h` across `num_tokens`.
 fn run_head_deltanet_tokens(
     params: &LinearAttnParams,
     head_pair: (usize, usize),
@@ -716,7 +687,6 @@ fn run_head_deltanet_tokens(
         let alpha = inputs.decay[t * params.num_v_heads + h];
         let b = inputs.beta[t * params.num_v_heads + h];
 
-        // Step 1 + 2: Decay state and predict current value along k_t: v_pred = (alpha * S)^T k_t.
         v_pred.fill(0.0);
         for (i, &ki) in k_vec.iter().enumerate() {
             let row = &mut head_state[i * vd..(i + 1) * vd];
@@ -727,12 +697,10 @@ fn run_head_deltanet_tokens(
             }
         }
 
-        // Step 3: Delta-rule correction delta_t = beta_t * (v_t - v_pred).
         for j in 0..vd {
             delta[j] = b * (v_vec[j] - v_pred[j]);
         }
 
-        // Step 4 + 5: Rank-1 state update S += k_t outer delta_t and query readout out_t = scale * S^T q_t.
         let out_vec =
             &mut out[(t * params.num_v_heads + h) * vd..(t * params.num_v_heads + h + 1) * vd];
         out_vec.fill(0.0);
@@ -752,8 +720,6 @@ fn run_head_deltanet_tokens(
     }
 }
 
-/// Fused Gated DeltaNet / linear-attention recurrent update (`128 x 128` head state) supporting
-/// both 1-token decode and multi-token DFlash2 8-token verify in a single state-resident pass.
 pub fn fused_linear_attn_step(params: &LinearAttnParams, io: &mut LinearAttnIo<'_>) -> Result<()> {
     let inputs = LinearAttnInputs {
         q: io.q,
@@ -774,9 +740,6 @@ pub fn fused_linear_attn_step(params: &LinearAttnParams, io: &mut LinearAttnIo<'
     Ok(())
 }
 
-/// Fused Gated DeltaNet update over persistent BF16 head state (`32 KiB/head` for `128 x 128`):
-/// loads each head's BF16 state into an FP32 working tile once, runs all `num_tokens` steps in
-/// place, and stores the final state back to BF16 once.
 pub fn fused_linear_attn_step_bf16_state(
     params: &LinearAttnParams,
     io: &mut LinearAttnBf16Io<'_>,
@@ -807,8 +770,6 @@ pub fn fused_linear_attn_step_bf16_state(
     Ok(())
 }
 
-/// FP8 sparse indexer top-k micro-block selector for Qwen Sparse Attention (QSA).
-/// Returns the selected block indices sorted ascending (at most `ceil(budget / compress_ratio)`).
 pub fn qsa_select_top_k_blocks(
     params: &QsaSparseAttnParams,
     indexer_q: &[f32],
@@ -860,14 +821,12 @@ pub fn qsa_select_top_k_blocks(
         .div_ceil(params.indexer_compress_ratio)
         .min(num_blocks);
 
-    // Deterministic top-k: highest score first, smaller block index breaks ties.
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut selected: Vec<usize> = scored.into_iter().take(budget_blocks).map(|(b, _)| b).collect();
     selected.sort_unstable();
     Ok(selected)
 }
 
-/// Tiled online-softmax FlashAttention over selected token positions stored in paged BF16 KV cache.
 pub fn qsa_flash_attention_selected(
     params: &QsaSparseAttnParams,
     q: &[f32],
@@ -907,7 +866,6 @@ pub fn qsa_flash_attention_selected(
     let gqa_group = params.num_q_heads / params.num_kv_heads;
     let hd = params.head_dim;
 
-    // Resolve logical token positions through `page_table` once so every query head reuses physical slots.
     let mut phys_slots = Vec::with_capacity(selected_tokens.len());
     for &pos in selected_tokens {
         if pos >= params.seq_len {
@@ -991,9 +949,6 @@ pub fn qsa_flash_attention_selected(
     Ok(())
 }
 
-/// Complete Qwen Sparse Attention (QSA): FP8 sparse indexer top-k selection (`indexer_budget = 2048`)
-/// followed by tiled online-softmax FlashAttention over selected BF16 KV pages.
-/// Returns the exact selected token indices.
 pub fn qsa_sparse_attention(
     params: &QsaSparseAttnParams,
     io: &mut QsaSparseAttnIo<'_>,
@@ -1030,12 +985,6 @@ pub fn qsa_sparse_attention(
     Ok(selected_tokens)
 }
 
-// ============================================================================
-// RTX 5090 (sm_120a) CPU Numerical Reference Kernels
-// ============================================================================
-
-/// Parameters for causal FP8 E4M3 KV-cache full attention (`full_attn_flash_fp8_d256` /
-/// `fused_full_attn_decode_fp8_d256`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fp8KvAttnParams {
     pub num_q_heads: usize,
@@ -1059,7 +1008,6 @@ impl Fp8KvAttnParams {
     }
 }
 
-/// Input/output slices for FP8 E4M3 KV-cache causal attention.
 pub struct Fp8KvAttnIo<'a> {
     pub q: &'a [f32],
     pub gate: Option<&'a [f32]>,
@@ -1070,13 +1018,8 @@ pub struct Fp8KvAttnIo<'a> {
     pub out: &'a mut [f32],
 }
 
-/// Minimum finite `max_abs` / `eff_scale` threshold before computing reciprocals, ensuring
-/// `448.0 / max_abs` and `1.0 / eff_scale` never overflow to `+inf` (which would turn `0.0`
-/// elements into `0.0 * inf = NaN`).
 const SUBNORMAL_SCALE_FLOOR: f32 = 1e-30;
 
-/// Quantize a single K or V head vector into OCP FP8 E4M3FN using dynamic per-token-head scaling
-/// (`scale = max_abs / 448.0`) for zero clipping and near-BF16 accuracy.
 pub fn quantize_kv_head_to_fp8(src: &[f32], dst_fp8: &mut [u8]) -> Result<f32> {
     if src.is_empty() {
         return Err(KernelError::InvalidArgument(
@@ -1099,7 +1042,6 @@ pub fn quantize_kv_head_to_fp8(src: &[f32], dst_fp8: &mut [u8]) -> Result<f32> {
     Ok(scale)
 }
 
-/// Dequantize a single FP8 E4M3FN K or V head vector back to FP32 using its per-token-head scale.
 pub fn dequantize_kv_head_from_fp8(src_fp8: &[u8], scale: f32, dst: &mut [f32]) -> Result<()> {
     check_len("dst", src_fp8.len(), dst.len())?;
     for (out, &byte) in dst.iter_mut().zip(src_fp8.iter()) {
@@ -1164,8 +1106,6 @@ fn validate_fp8_kv_attn(params: &Fp8KvAttnParams, io: &Fp8KvAttnIo<'_>) -> Resul
     Ok(params.num_q_heads / params.num_kv_heads)
 }
 
-/// Full-context causal FlashAttention over FP8 E4M3 KV cache (no 2048 cap), matching
-/// `full_attn_flash_fp8_d256` in `qwen4_sm120.cu`.
 pub fn fp8_kv_causal_attention(params: &Fp8KvAttnParams, io: &mut Fp8KvAttnIo<'_>) -> Result<()> {
     let gqa_group = validate_fp8_kv_attn(params, io)?;
     let hd = params.head_dim;
@@ -1229,8 +1169,6 @@ pub fn fp8_kv_causal_attention(params: &Fp8KvAttnParams, io: &mut Fp8KvAttnIo<'_
     Ok(())
 }
 
-/// Split-KV online-softmax decode attention over FP8 E4M3 KV cache, matching
-/// `fused_full_attn_decode_fp8_d256` + `full_attn_splitkv_reduce_d256` in `qwen4_sm120.cu`.
 pub fn fp8_kv_decode_splitk_attention(
     params: &Fp8KvAttnParams,
     num_splits: usize,
@@ -1296,7 +1234,6 @@ pub fn fp8_kv_decode_splitk_attention(
                 split_l[split_id] = l_sum;
             }
 
-            // Merge split online-softmax states across all `num_splits`.
             let g_max = split_m
                 .iter()
                 .copied()
@@ -1333,13 +1270,10 @@ pub fn fp8_kv_decode_splitk_attention(
     Ok(())
 }
 
-/// Exact single-pass NVFP4 E2M1 block-16 GEMV (`Y = W * X`), matching `gemv_nvfp4_b1_2row_sm120`
-/// and `gemv_nvfp4_lmhead_b1_sm120`.
 pub fn nvfp4_gemv(x: &[f32], w: &Nvfp4WeightView<'_>, out: &mut [f32]) -> Result<()> {
     nvfp4_gemv_splitk(x, w, 1, out)
 }
 
-/// Split-K NVFP4 E2M1 block-16 GEMV (`Y = sum_s partial_s`), matching `gemv_nvfp4_b1_sm120_splitk`.
 pub fn nvfp4_gemv_splitk(
     x: &[f32],
     w: &Nvfp4WeightView<'_>,
@@ -1386,7 +1320,6 @@ pub fn nvfp4_gemv_splitk(
     Ok(())
 }
 
-/// Parameters for Qwen3-VL ViT bidirectional 2D-RoPE FlashAttention (`vit_2d_rope_attn_bf16_sm120`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vit2dRopeAttnParams {
     pub num_tokens: usize,
@@ -1448,7 +1381,6 @@ fn validate_vit_2d_rope_attn(
     Ok(())
 }
 
-/// Exact FP32 reference for Qwen3-VL ViT 2D-RoPE bidirectional attention (`vit_2d_rope_attn_f32`).
 pub fn vit_2d_rope_attn_f32_ref(
     params: &Vit2dRopeAttnParams,
     qkv: &[f32],
@@ -1530,9 +1462,6 @@ pub fn vit_2d_rope_attn_f32_ref(
     Ok(())
 }
 
-/// BF16 tiled ViT 2D-RoPE FlashAttention CPU reference (`BLOCK_K = 32` shared-memory tiles,
-/// BF16 Q/K/V quantization with FP32 online-softmax accumulation), matching
-/// `vit_2d_rope_attn_bf16_sm120` in `qwen4_sm120.cu`.
 pub fn vit_2d_rope_attn_bf16_tiled(
     params: &Vit2dRopeAttnParams,
     qkv: &[f32],
@@ -1600,7 +1529,6 @@ pub fn vit_2d_rope_attn_bf16_tiled(
                     for kl in 0..tile_len {
                         let k_row = &k_tile[kl * d..(kl + 1) * d];
                         let v_row = &v_tile[kl * d..(kl + 1) * d];
-                        // Mirrors Blackwell BF16x2 pair multiply + FP32 warp reduction.
                         let mut dot = 0.0f32;
                         for p in 0..half {
                             let p_lo = bf16::from_f32(q_bf[p].to_f32() * k_row[p].to_f32());
@@ -1636,8 +1564,6 @@ pub fn vit_2d_rope_attn_bf16_tiled(
     Ok(())
 }
 
-/// Dequantize raw FP8 E4M3 n-gram Engram rows into FP32 using `weight_scale`, matching
-/// `dequant_fp8_engram_to_f32` in `qwen4_sm120.cu`.
 pub fn dequant_fp8_engram_to_f32(
     src_fp8: &[u8],
     weight_scale: f32,
@@ -1650,8 +1576,6 @@ pub fn dequant_fp8_engram_to_f32(
     Ok(())
 }
 
-/// Exact NVIDIA Blackwell cuBLASLt `VEC16_UE4M3` (`128 x 4` swizzled `32 x 4 x 4`) byte offset
-/// for a block-16 scale factor at `(row, k_block)`.
 #[inline]
 pub fn cublaslt_nvfp4_scale_swizzle_offset(
     row: usize,
@@ -1667,8 +1591,6 @@ pub fn cublaslt_nvfp4_scale_swizzle_offset(
     (tile_m * num_k_tiles + tile_k) * 512 + m_inner * 16 + m_sub * 4 + k_inner
 }
 
-/// Result of quantizing FP32 prefill activations `[rows, cols]` into cuBLASLt block-16 NVFP4
-/// packed nibbles + `128 x 4` swizzled FP8 E4M3 block scales.
 #[derive(Debug, Clone)]
 pub struct QuantizedNvfp4Activations {
     pub rows: usize,
@@ -1680,9 +1602,6 @@ pub struct QuantizedNvfp4Activations {
     pub tensor_scale: f32,
 }
 
-/// Quantize FP32 prefill activations `[rows, cols]` to packed NVFP4 E2M1 `[rows, cols / 2]` and
-/// `128 x 4` swizzled FP8 E4M3 block-16 scales `[pad128(rows), pad4(cols / 16)]`, matching
-/// `quantize_f32_to_nvfp4_block16_swizzled` in `qwen4_sm120.cu`.
 pub fn quantize_f32_to_nvfp4_block16_swizzled(
     rows: usize,
     cols: usize,
@@ -1744,11 +1663,6 @@ pub fn quantize_f32_to_nvfp4_block16_swizzled(
     })
 }
 
-/// Two-stage batched vocabulary argmax CPU reference matching `gpu_argmax_batch_vocab`
-/// (`grid = (num_blocks_per_row, B, 1)` with vectorized 4-wide loads) followed by
-/// `gpu_argmax_batch_vocab_reduce` (`grid = (B, 1, 1)`).
-///
-/// Ties deterministically select the lowest token index.
 pub fn gpu_argmax_batch_vocab_ref(
     logits: &[f32],
     vocab_size: usize,
@@ -1776,7 +1690,6 @@ pub fn gpu_argmax_batch_vocab_ref(
     for b in 0..batch_size {
         let row = &logits[b * vocab_size..(b + 1) * vocab_size];
 
-        // Stage 1: `num_blocks_per_row` blocks scanning 4-wide chunks in parallel.
         for blk in 0..num_blocks_per_row {
             let mut best_v = f32::NEG_INFINITY;
             let mut best_i = 0i32;
@@ -1806,7 +1719,6 @@ pub fn gpu_argmax_batch_vocab_ref(
             partial_ids[blk] = best_i;
         }
 
-        // Stage 2: single-block reduction across `num_blocks_per_row` partials.
         let mut best_v = f32::NEG_INFINITY;
         let mut best_i = i32::MAX;
         for blk in 0..num_blocks_per_row {
@@ -1824,11 +1736,6 @@ pub fn gpu_argmax_batch_vocab_ref(
     Ok((out_ids, out_vals))
 }
 
-/// Lossless MTP greedy speculative verification CPU reference matching `gpu_mtp_greedy_verify`.
-///
-/// Compares `draft_ids[0..k_drafts]` against `target_argmax_ids[0..k_drafts]`, returning all
-/// accepted draft tokens plus either the first mismatch's correction token or the bonus token
-/// `target_argmax_ids[k_drafts]` (`1 <= num_accepted <= k_drafts + 1`).
 pub fn gpu_mtp_greedy_verify_ref(
     target_argmax_ids: &[i32],
     draft_ids: &[i32],
@@ -1850,8 +1757,6 @@ pub fn gpu_mtp_greedy_verify_ref(
     Ok((accepted, count))
 }
 
-/// Input/output slices for the `sm_120a` 256-block state-resident Gated DeltaNet prefill kernel
-/// (`fused_linear_attn_prefill_sm120_d128`).
 pub struct GdnSm120PrefillIo<'a> {
     pub qkv: &'a [f32],
     pub a_proj: &'a [f32],
@@ -1862,19 +1767,15 @@ pub struct GdnSm120PrefillIo<'a> {
     pub raw_out: &'a mut [f32],
 }
 
-/// State-resident tiled Gated DeltaNet prefill CPU reference matching
-/// `fused_linear_attn_prefill_sm120_d128` (`grid = (32, 8, 1)` = 256 blocks, each owning 16
-/// contiguous `dv` columns loaded once via 128-bit `uint4`, updated across all `num_tokens` on
-/// chip, and stored back to BF16 once at the end).
 pub fn fused_linear_attn_prefill_sm120_d128_ref(
     num_tokens: usize,
     io: &mut GdnSm120PrefillIo<'_>,
 ) -> Result<()> {
-    let nk = LINEAR_NUM_KEY_HEADS; // 16
-    let nv = LINEAR_NUM_VALUE_HEADS; // 32
-    let dk = LINEAR_KEY_HEAD_DIM; // 128
-    let dv = LINEAR_VALUE_HEAD_DIM; // 128
-    let qkv_stride = nk * dk + nk * dk + nv * dv; // 8192
+    let nk = LINEAR_NUM_KEY_HEADS;
+    let nv = LINEAR_NUM_VALUE_HEADS;
+    let dk = LINEAR_KEY_HEAD_DIM;
+    let dv = LINEAR_VALUE_HEAD_DIM;
+    let qkv_stride = nk * dk + nk * dk + nv * dv;
 
     check_len("qkv", num_tokens * qkv_stride, io.qkv.len())?;
     check_len("a_proj", num_tokens * nv, io.a_proj.len())?;
@@ -1885,7 +1786,7 @@ pub fn fused_linear_attn_prefill_sm120_d128_ref(
     check_len("raw_out", num_tokens * nv * dv, io.raw_out.len())?;
 
     let q_scale = 1.0f32 / (dk as f32).sqrt();
-    let tiles_per_head = dv / 16; // 8 column tiles of 16 contiguous dv columns each
+    let tiles_per_head = dv / 16;
 
     let mut tile_state = vec![0.0f32; dk * 16];
     let mut q_norm = [0.0f32; 128];
@@ -1903,7 +1804,6 @@ pub fn fused_linear_attn_prefill_sm120_d128_ref(
         for tile in 0..tiles_per_head {
             let dv_base = tile * 16;
 
-            // Load [128, 16] BF16 state tile ONCE (mirrors 256-block uint4 coalesced load).
             for ki in 0..dk {
                 let src_row = head_state_base + ki * dv + dv_base;
                 for c in 0..16 {
@@ -1911,7 +1811,6 @@ pub fn fused_linear_attn_prefill_sm120_d128_ref(
                 }
             }
 
-            // Process all `num_tokens` entirely on-chip with zero state writebacks per token.
             for t in 0..num_tokens {
                 let qkv_t = &io.qkv[t * qkv_stride..(t + 1) * qkv_stride];
                 let q_src = &qkv_t[kh * dk..(kh + 1) * dk];
@@ -1966,7 +1865,6 @@ pub fn fused_linear_attn_prefill_sm120_d128_ref(
                 io.raw_out[out_base..out_base + 16].copy_from_slice(&y_tile);
             }
 
-            // Store final updated [128, 16] tile back to BF16 ONCE.
             for ki in 0..dk {
                 let dst_row = head_state_base + ki * dv + dv_base;
                 for c in 0..16 {
@@ -1979,9 +1877,6 @@ pub fn fused_linear_attn_prefill_sm120_d128_ref(
     Ok(())
 }
 
-/// Companion per-head RMSNorm (non-shifted `norm_w`) + `sigmoid(z)` finalize CPU reference
-/// matching `gdn_rmsnorm_silu_gate_d128` in `qwen4_sm120.cu` and `fused_linear_attn_smem_d128`
-/// line 673 in `qwen4_sm121.cu`.
 pub fn gdn_rmsnorm_silu_gate_d128_ref(
     raw_out: &[f32],
     z: &[f32],
@@ -1989,8 +1884,8 @@ pub fn gdn_rmsnorm_silu_gate_d128_ref(
     out: &mut [f32],
     num_tokens: usize,
 ) -> Result<()> {
-    let nv = LINEAR_NUM_VALUE_HEADS; // 32
-    let dv = LINEAR_VALUE_HEAD_DIM; // 128
+    let nv = LINEAR_NUM_VALUE_HEADS;
+    let dv = LINEAR_VALUE_HEAD_DIM;
     let total = num_tokens * nv * dv;
 
     check_len("raw_out", total, raw_out.len())?;
@@ -2016,10 +1911,6 @@ pub fn gdn_rmsnorm_silu_gate_d128_ref(
     Ok(())
 }
 
-/// Parallel warp+block Top-8 MoE router CPU reference matching `moe_router_top8_256_fast`
-/// in `qwen4_sm120.cu` and `moe_router_top8_256` in `qwen4_sm121.cu`:
-/// softmax over all 256 experts -> 8 iterations of parallel argmax (lowest index wins ties)
-/// -> renormalize top-8 weights to sum to 1.0.
 pub fn moe_router_top8_256_fast_ref(
     logits: &[f32],
     num_tokens: usize,
@@ -2051,7 +1942,6 @@ pub fn moe_router_top8_256_fast_ref(
         let mut sel_v = [0.0f32; TOP_K];
         let mut norm_sum = 0.0f32;
 
-        // Mirrors 8 iterations of 8-warp parallel argmax with lowest-index tie-breaking.
         for k in 0..TOP_K {
             let mut warp_v = [-2.0f32; 8];
             let mut warp_i = [i32::MAX; 8];
@@ -2097,12 +1987,6 @@ pub fn moe_router_top8_256_fast_ref(
     Ok((top_idx, top_weights))
 }
 
-/// Fused Hyper-Connections Grouped Gemma RMSNorm (`[4, 2048]`, per-stream `hc_norm_w[s*2048 + i]`
-/// with `1.0 + w`) + `hc.down` (`[256, 8192]` NVFP4) CPU reference matching
-/// `fused_hc_norm_down_nvfp4_b1` in `qwen4_sm120.cu`.
-///
-/// Writes exact FP32 normalized activations to `hc_normed_out[8192]` and raw NVFP4 dot products
-/// (evaluated via FP16 SMEM-staged activations) to `hc_low_out[256]`.
 pub fn fused_hc_norm_down_nvfp4_b1_ref(
     hc_streams: &[f32],
     hc_norm_w: &[bf16],
@@ -2111,7 +1995,7 @@ pub fn fused_hc_norm_down_nvfp4_b1_ref(
     hc_normed_out: &mut [f32],
     hc_low_out: &mut [f32],
 ) -> Result<()> {
-    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE; // 8192
+    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE;
     const LOW_RANK: usize = 256;
 
     down_proj.validate("hc_down_proj")?;
@@ -2126,7 +2010,6 @@ pub fn fused_hc_norm_down_nvfp4_b1_ref(
     check_len("hc_normed_out", TOTAL_DIM, hc_normed_out.len())?;
     check_len("hc_low_out", LOW_RANK, hc_low_out.len())?;
 
-    // Phase 1: Per-stream Gemma RMSNorm + FP16 staging (mirrors 16 KiB `s_normed_h[8192]` SMEM).
     let mut normed_f16 = vec![f16::ZERO; TOTAL_DIM];
     for s in 0..HC_COUNT {
         let base = s * HIDDEN_SIZE;
@@ -2143,7 +2026,6 @@ pub fn fused_hc_norm_down_nvfp4_b1_ref(
         }
     }
 
-    // Phase 2: NVFP4 block-16 dot product against FP16-staged activations.
     let groups = TOTAL_DIM / NVFP4_GROUP_SIZE;
     let bytes_per_row = TOTAL_DIM / 2;
     for (row, out_slot) in hc_low_out.iter_mut().enumerate() {
@@ -2171,17 +2053,13 @@ pub fn fused_hc_norm_down_nvfp4_b1_ref(
     Ok(())
 }
 
-/// Fused Hyper-Connections `hc.inject` (`[4, 8192]` BF16) + `hc_combine` (`[4, 2048]`) CPU
-/// reference matching `fused_hc_inject_combine_bf16_b1` in `qwen4_sm120.cu`:
-///   `scale[s] = 2.0 * sigmoid(dot(inject_w[s], hc_normed) * 0.25)`
-///   `hc_streams[s, col] += scale[s] * block_out[col]`
 pub fn fused_hc_inject_combine_bf16_b1_ref(
     inject_w: &[bf16],
     hc_normed: &[f32],
     block_out: &[f32],
     hc_streams: &mut [f32],
 ) -> Result<()> {
-    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE; // 8192
+    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE;
     check_len("inject_w", HC_COUNT * TOTAL_DIM, inject_w.len())?;
     check_len("hc_normed", TOTAL_DIM, hc_normed.len())?;
     check_len("block_out", HIDDEN_SIZE, block_out.len())?;
@@ -2203,8 +2081,6 @@ pub fn fused_hc_inject_combine_bf16_b1_ref(
     Ok(())
 }
 
-/// Batched pre-converted FP16-activation NVFP4 GEMV (`B = 1..=4`, e.g. MTP verify & `lm_head`)
-/// CPU reference matching `f32_to_fp16_vec` + `gemv_nvfp4_fp16x_b4_sm120` in `qwen4_sm120.cu`.
 pub fn gemv_nvfp4_fp16x_b4_ref(
     w: &Nvfp4WeightView<'_>,
     x_f32: &[f32],
@@ -2268,8 +2144,6 @@ pub fn gemv_nvfp4_fp16x_b4_ref(
     Ok(())
 }
 
-/// Fused shared expert `down_proj` (`[2048, 512]` NVFP4) scaled by `sigmoid(dot(gate_w, x_in))`
-/// CPU reference matching `fused_shared_down_gated_nvfp4_b1` in `qwen4_sm120.cu`.
 pub fn fused_shared_down_gated_nvfp4_b1_ref(
     down_proj: &Nvfp4WeightView<'_>,
     gate_w: &[bf16],
@@ -2320,8 +2194,6 @@ pub fn fused_shared_down_gated_nvfp4_b1_ref(
     Ok(())
 }
 
-/// Batched Hyper-Connections Grouped Gemma RMSNorm + `hc.down` (`[256, 8192]` NVFP4) CPU reference
-/// matching `fused_hc_norm_down_nvfp4_b1` launched with `grid = (256, batch_size, 1)`.
 pub fn fused_hc_norm_down_nvfp4_batched_ref(
     hc_streams: &[f32],
     hc_norm_w: &[bf16],
@@ -2331,7 +2203,7 @@ pub fn fused_hc_norm_down_nvfp4_batched_ref(
     hc_normed_out: &mut [f32],
     hc_low_out: &mut [f32],
 ) -> Result<()> {
-    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE; // 8192
+    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE;
     const LOW_RANK: usize = 256;
     if batch_size == 0 {
         return Err(KernelError::InvalidArgument(
@@ -2356,8 +2228,6 @@ pub fn fused_hc_norm_down_nvfp4_batched_ref(
     Ok(())
 }
 
-/// Batched Hyper-Connections `hc.up` (`[8192, 256]` NVFP4) + `mix_reduce` (`[B, 4, 2048] -> [B, 2048]`)
-/// CPU reference matching `fused_hc_up_mix_nvfp4_batched_sm120` launched with `grid = (256, batch_size, 1)`.
 pub fn fused_hc_up_mix_nvfp4_batched_ref(
     up_proj: &Nvfp4WeightView<'_>,
     hc_low: &[f32],
@@ -2365,7 +2235,7 @@ pub fn fused_hc_up_mix_nvfp4_batched_ref(
     batch_size: usize,
     x_out: &mut [f32],
 ) -> Result<()> {
-    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE; // 8192
+    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE;
     const LOW_RANK: usize = 256;
     if batch_size == 0 {
         return Err(KernelError::InvalidArgument(
@@ -2383,8 +2253,8 @@ pub fn fused_hc_up_mix_nvfp4_batched_ref(
     check_len("hc_normed", batch_size * TOTAL_DIM, hc_normed.len())?;
     check_len("x_out", batch_size * HIDDEN_SIZE, x_out.len())?;
 
-    let groups = LOW_RANK / NVFP4_GROUP_SIZE; // 16
-    let bytes_per_row = LOW_RANK / 2; // 128
+    let groups = LOW_RANK / NVFP4_GROUP_SIZE;
+    let bytes_per_row = LOW_RANK / 2;
     let mut s_low = [0.0f32; LOW_RANK];
 
     for tok in 0..batch_size {
@@ -2427,8 +2297,6 @@ pub fn fused_hc_up_mix_nvfp4_batched_ref(
     Ok(())
 }
 
-/// Batched Hyper-Connections `hc.inject` (`[4, 8192]` BF16) + `hc_combine` (`[B, 4, 2048]`) CPU
-/// reference matching `fused_hc_inject_combine_bf16_b1` launched with `grid = (4, batch_size, 1)`.
 pub fn fused_hc_inject_combine_bf16_batched_ref(
     inject_w: &[bf16],
     hc_normed: &[f32],
@@ -2436,7 +2304,7 @@ pub fn fused_hc_inject_combine_bf16_batched_ref(
     batch_size: usize,
     hc_streams: &mut [f32],
 ) -> Result<()> {
-    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE; // 8192
+    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE;
     if batch_size == 0 {
         return Err(KernelError::InvalidArgument(
             "batch_size must be non-zero".to_string(),
@@ -2458,8 +2326,6 @@ pub fn fused_hc_inject_combine_bf16_batched_ref(
     Ok(())
 }
 
-/// Batched Hyper-Connections `hc.inject` (`[4, 8192]` FP8 E4M3) + `hc_combine` (`[B, 4, 2048]`)
-/// CPU reference matching `fused_hc_inject_combine_fp8_b1` launched with `grid = (4, batch_size, 1)`.
 pub fn fused_hc_inject_combine_fp8_batched_ref(
     inject_w_fp8: &[u8],
     row_scale: &[f32],
@@ -2468,7 +2334,7 @@ pub fn fused_hc_inject_combine_fp8_batched_ref(
     batch_size: usize,
     hc_streams: &mut [f32],
 ) -> Result<()> {
-    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE; // 8192
+    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE;
     if batch_size == 0 {
         return Err(KernelError::InvalidArgument(
             "batch_size must be non-zero".to_string(),
@@ -2500,7 +2366,6 @@ pub fn fused_hc_inject_combine_fp8_batched_ref(
     Ok(())
 }
 
-/// Weights for the 4-way fused GDN input projection (`fused_gdn_in_proj_4way_sm120`).
 pub struct GdnInProj4WayWeights<'a> {
     pub qkv: Nvfp4WeightView<'a>,
     pub z: Nvfp4WeightView<'a>,
@@ -2510,7 +2375,6 @@ pub struct GdnInProj4WayWeights<'a> {
     pub n_b: usize,
 }
 
-/// Output slices for the 4-way fused GDN input projection (`fused_gdn_in_proj_4way_sm120`).
 pub struct GdnInProj4WayOut<'a> {
     pub y_qkv: &'a mut [f32],
     pub y_z: &'a mut [f32],
@@ -2518,11 +2382,6 @@ pub struct GdnInProj4WayOut<'a> {
     pub y_b: &'a mut [f32],
 }
 
-/// 4-way fused GDN input projection CPU reference matching `fused_gdn_in_proj_4way_sm120`:
-///   - `qkv` (NVFP4, FP16 activation)
-///   - `z` (NVFP4, FP16 activation)
-///   - `a` (BF16, exact F32 activation)
-///   - `b` (BF16, exact F32 activation)
 pub fn fused_gdn_in_proj_4way_ref(
     weights: &GdnInProj4WayWeights<'_>,
     x_f32: &[f32],
@@ -2574,22 +2433,18 @@ pub fn fused_gdn_in_proj_4way_ref(
     Ok(())
 }
 
-/// Weights for the 3-way fused Full Attention QKV projection (`fused_qkv_proj_3way_sm120`).
 pub struct QkvProj3WayWeights<'a> {
     pub q: Nvfp4WeightView<'a>,
     pub k: Nvfp4WeightView<'a>,
     pub v: Nvfp4WeightView<'a>,
 }
 
-/// Output slices for the 3-way fused Full Attention QKV projection (`fused_qkv_proj_3way_sm120`).
 pub struct QkvProj3WayOut<'a> {
     pub y_q: &'a mut [f32],
     pub y_k: &'a mut [f32],
     pub y_v: &'a mut [f32],
 }
 
-/// 3-way fused Full Attention QKV NVFP4 projection CPU reference matching
-/// `fused_qkv_proj_3way_sm120` across `B = 1..=4`.
 pub fn fused_qkv_proj_3way_ref(
     weights: &QkvProj3WayWeights<'_>,
     x_f32: &[f32],
@@ -2617,8 +2472,6 @@ pub fn fused_qkv_proj_3way_ref(
     Ok(())
 }
 
-/// Dual-output batched Hyper-Connections `hc.up` + `mix_reduce` CPU reference matching
-/// `fused_hc_up_mix_nvfp4_batched_fp16_sm120` (writes both F32 `x_out` and optional FP16 `x_out_fp16`).
 pub fn fused_hc_up_mix_nvfp4_batched_fp16_ref(
     up_proj: &Nvfp4WeightView<'_>,
     hc_low: &[f32],
@@ -2637,8 +2490,6 @@ pub fn fused_hc_up_mix_nvfp4_batched_fp16_ref(
     Ok(())
 }
 
-/// Dual-output GDN RMSNorm + `sigmoid(z)` finalize CPU reference matching
-/// `gdn_rmsnorm_silu_gate_fp16_d128` (writes both F32 `out` and optional FP16 `out_fp16`).
 pub fn gdn_rmsnorm_silu_gate_fp16_d128_ref(
     raw_out: &[f32],
     z: &[f32],
@@ -2657,8 +2508,6 @@ pub fn gdn_rmsnorm_silu_gate_fp16_d128_ref(
     Ok(())
 }
 
-/// Batched shared expert `down_proj` (`[2048, 512]` NVFP4) * `sigmoid(dot(gate_w, x_in))`
-/// CPU reference matching `fused_shared_down_gated_nvfp4_b1` launched with `grid = (256, B, 1)`.
 pub fn fused_shared_down_gated_nvfp4_batched_ref(
     down_proj: &Nvfp4WeightView<'_>,
     gate_w: &[bf16],
@@ -2689,8 +2538,6 @@ pub fn fused_shared_down_gated_nvfp4_batched_ref(
     Ok(())
 }
 
-/// Batched FP16-activation fused shared expert `gate + up + SwiGLU` CPU reference matching
-/// `fused_shared_gate_up_swiglu_nvfp4_fp16x_sm120` launched with `grid = ((N + 3) / 4, B, 1)`.
 pub fn fused_shared_gate_up_swiglu_nvfp4_fp16x_ref(
     gate_proj: &Nvfp4WeightView<'_>,
     up_proj: &Nvfp4WeightView<'_>,
@@ -2726,8 +2573,6 @@ pub fn fused_shared_gate_up_swiglu_nvfp4_fp16x_ref(
     Ok(())
 }
 
-/// Expert weight tensors for direct zero-grouping batched NVFP4 MoE
-/// (`moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120` + `moe_nvfp4_down_reduce_b1_sm120`).
 pub struct MoeNvfp4DirectWeights<'a> {
     pub num_experts: usize,
     pub gate_u8: &'a [u8],
@@ -2741,7 +2586,6 @@ pub struct MoeNvfp4DirectWeights<'a> {
     pub down_ts: &'a [f32],
 }
 
-/// Input/output buffers for direct zero-grouping batched NVFP4 MoE (`B = 1..=4`).
 pub struct MoeNvfp4DirectIo<'a> {
     pub topk_ids: &'a [i32],
     pub topk_weights: &'a [f32],
@@ -2751,9 +2595,6 @@ pub struct MoeNvfp4DirectIo<'a> {
     pub block_out: &'a mut [f32],
 }
 
-/// Direct zero-grouping / zero-atomic batched NVFP4 MoE CPU reference matching
-/// `moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120` (`grid = (128, 8, B)`) followed by
-/// `moe_nvfp4_down_reduce_b1_sm120` (`grid = (512, B, 1)`).
 pub fn moe_nvfp4_direct_batched_ref(
     weights: &MoeNvfp4DirectWeights<'_>,
     batch_size: usize,
@@ -2794,7 +2635,6 @@ pub fn moe_nvfp4_direct_batched_ref(
     let mut g_tmp = vec![0.0f32; MID_DIM];
     let mut u_tmp = vec![0.0f32; MID_DIM];
 
-    // Stage 1: Direct gate+up+SwiGLU (FP16 activation -> BF16 mid_bf16 [B, 8, 512]).
     for tok in 0..batch_size {
         let x_tok = &io.x_f32[tok * HIDDEN_SIZE..(tok + 1) * HIDDEN_SIZE];
         for slot in 0..TOP_K {
@@ -2833,9 +2673,8 @@ pub fn moe_nvfp4_direct_batched_ref(
         }
     }
 
-    // Stage 2: Direct zero-atomic down_reduce with BF16x2 arithmetic + fused shared_out.
-    let down_groups = MID_DIM / NVFP4_GROUP_SIZE; // 32
-    let down_row_bytes = MID_DIM / 2; // 256
+    let down_groups = MID_DIM / NVFP4_GROUP_SIZE;
+    let down_row_bytes = MID_DIM / 2;
     for tok in 0..batch_size {
         let sg = match io.shared_gate {
             Some(gates) => 1.0f32 / (1.0f32 + (-gates[tok]).exp()),
@@ -2884,22 +2723,17 @@ pub fn moe_nvfp4_direct_batched_ref(
     Ok(())
 }
 
-/// Weights for V6 Mega-Fusion 1A (`fused_router_and_shared_gate_up_sm120`).
 pub struct RouterSharedGateUpWeights<'a> {
     pub router_w_bf16: &'a [bf16],
     pub sh_gate: Nvfp4WeightView<'a>,
     pub sh_up: Nvfp4WeightView<'a>,
 }
 
-/// Output buffers for V6 Mega-Fusion 1A (`fused_router_and_shared_gate_up_sm120`).
 pub struct RouterSharedGateUpOut<'a> {
     pub router_logits: &'a mut [f32],
     pub sh_mid: &'a mut [f32],
 }
 
-/// CPU reference matching `fused_router_and_shared_gate_up_sm120` across `B = 1..=4`:
-///   - `router_logits [B, 256]` from BF16 `[256, K]` dot F32 `x_f32 [B, K]`
-///   - `sh_mid [B, N_sh]` from NVFP4 `[N_sh, K]` gate+up+SwiGLU on FP16-rounded `x_f32`
 pub fn fused_router_and_shared_gate_up_sm120_ref(
     weights: &RouterSharedGateUpWeights<'_>,
     x_f32: &[f32],
@@ -2950,16 +2784,12 @@ pub fn fused_router_and_shared_gate_up_sm120_ref(
     Ok(())
 }
 
-/// Output buffers for V6 Mega-Fusion 1B (`fused_top8_and_shared_down_sm120`).
 pub struct Top8SharedDownOut<'a> {
     pub topk_ids: &'a mut [i32],
     pub topk_weights: &'a mut [f32],
     pub shared_out: &'a mut [f32],
 }
 
-/// CPU reference matching `fused_top8_and_shared_down_sm120` across `B = 1..=4`:
-///   - Top-8 softmax+renorm router (`topk_ids [B, 8]`, `topk_weights [B, 8]`)
-///   - Gated NVFP4 shared expert `down_proj` (`shared_out [B, 2048]`) using F32 `sh_mid` SMEM
 pub fn fused_top8_and_shared_down_sm120_ref(
     router_logits: &[f32],
     down_proj: &Nvfp4WeightView<'_>,
@@ -2994,7 +2824,6 @@ pub fn fused_top8_and_shared_down_sm120_ref(
     Ok(())
 }
 
-/// Shared inputs for V6 Mega-Fusion 2 (`fused_hc_inject_and_norm_down_{bf16,fp8}_sm120`).
 pub struct HcInjectNormDownIn<'a> {
     pub prev_hc_normed: &'a [f32],
     pub block_out: &'a [f32],
@@ -3004,15 +2833,12 @@ pub struct HcInjectNormDownIn<'a> {
     pub eps: f32,
 }
 
-/// Out-of-place race-free output buffers for V6 Mega-Fusion 2
-/// (`fused_hc_inject_and_norm_down_{bf16,fp8}_sm120`).
 pub struct HcInjectNormDownOut<'a> {
     pub hc_streams_out: &'a mut [f32],
     pub next_hc_normed: &'a mut [f32],
     pub next_hc_low: &'a mut [f32],
 }
 
-/// CPU reference matching `fused_hc_inject_and_norm_down_bf16_sm120` across `B = 1..=4`.
 pub fn fused_hc_inject_and_norm_down_bf16_sm120_ref(
     prev_inject_w: &[bf16],
     input: &HcInjectNormDownIn<'_>,
@@ -3047,7 +2873,6 @@ pub fn fused_hc_inject_and_norm_down_bf16_sm120_ref(
     Ok(())
 }
 
-/// CPU reference matching `fused_hc_inject_and_norm_down_fp8_sm120` across `B = 1..=4`.
 pub fn fused_hc_inject_and_norm_down_fp8_sm120_ref(
     prev_inject_w_fp8: &[u8],
     prev_inject_row_scale: &[f32],
@@ -3084,7 +2909,6 @@ pub fn fused_hc_inject_and_norm_down_fp8_sm120_ref(
     Ok(())
 }
 
-/// Shared inputs for V7 4-block `fused_hc_inject_rmsnorm_fp16_{bf16,fp8}_sm120` across `B = 1..=8`.
 pub struct HcInjectRmsNormFp16In<'a> {
     pub prev_hc_normed: &'a [f32],
     pub block_out: &'a [f32],
@@ -3092,8 +2916,6 @@ pub struct HcInjectRmsNormFp16In<'a> {
     pub eps: f32,
 }
 
-/// In-place stream + dual F32/FP16 normalized outputs for V7 4-block
-/// `fused_hc_inject_rmsnorm_fp16_{bf16,fp8}_sm120`.
 pub struct HcInjectRmsNormFp16Out<'a> {
     pub hc_streams: &'a mut [f32],
     pub next_hc_normed: &'a mut [f32],
@@ -3108,7 +2930,7 @@ fn hc_per_stream_gemma_rmsnorm_dual_fp16(
     next_hc_normed: &mut [f32],
     next_hc_normed_fp16: &mut [f16],
 ) -> Result<()> {
-    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE; // 8192
+    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE;
     check_len("hc_streams", batch_size * TOTAL_DIM, hc_streams.len())?;
     check_len("next_norm_w", TOTAL_DIM, next_norm_w.len())?;
     check_len("next_hc_normed", batch_size * TOTAL_DIM, next_hc_normed.len())?;
@@ -3136,7 +2958,6 @@ fn hc_per_stream_gemma_rmsnorm_dual_fp16(
     Ok(())
 }
 
-/// CPU reference matching V7 4-block `fused_hc_inject_rmsnorm_fp16_bf16_sm120` across `B = 1..=8`.
 pub fn fused_hc_inject_rmsnorm_fp16_bf16_sm120_ref(
     inject_w_bf16: &[bf16],
     input: &HcInjectRmsNormFp16In<'_>,
@@ -3160,7 +2981,6 @@ pub fn fused_hc_inject_rmsnorm_fp16_bf16_sm120_ref(
     )
 }
 
-/// CPU reference matching V7 4-block `fused_hc_inject_rmsnorm_fp16_fp8_sm120` across `B = 1..=8`.
 pub fn fused_hc_inject_rmsnorm_fp16_fp8_sm120_ref(
     inject_w_fp8: &[u8],
     row_scale: &[f32],
@@ -3186,8 +3006,6 @@ pub fn fused_hc_inject_rmsnorm_fp16_fp8_sm120_ref(
     )
 }
 
-/// Input/output slices for V7-P1 zero-rollback streaming-checkpoint Gated DeltaNet verify
-/// (`fused_linear_attn_verify_ckpt_sm120_d128`).
 pub struct GdnSm120VerifyCkptIo<'a> {
     pub qkv: &'a [f32],
     pub a_proj: &'a [f32],
@@ -3199,21 +3017,17 @@ pub struct GdnSm120VerifyCkptIo<'a> {
     pub ssm_ckpt_base: Option<&'a mut [bf16]>,
 }
 
-/// CPU reference matching V7-P1 `fused_linear_attn_verify_ckpt_sm120_d128`:
-/// updates BF16 `ssm_state_bf16` across `num_tokens` on-chip and emits per-token BF16
-/// checkpoints for every intermediate token `t < num_tokens - 1` into `ssm_ckpt_base` at
-/// stride `ckpt_slot_stride_elems`.
 pub fn fused_linear_attn_verify_ckpt_sm120_d128_ref(
     num_tokens: usize,
     ckpt_slot_stride_elems: usize,
     io: &mut GdnSm120VerifyCkptIo<'_>,
 ) -> Result<()> {
-    let nk = LINEAR_NUM_KEY_HEADS; // 16
-    let nv = LINEAR_NUM_VALUE_HEADS; // 32
-    let dk = LINEAR_KEY_HEAD_DIM; // 128
-    let dv = LINEAR_VALUE_HEAD_DIM; // 128
-    let qkv_stride = nk * dk + nk * dk + nv * dv; // 8192
-    let layer_state_elems = nv * dk * dv; // 524,288
+    let nk = LINEAR_NUM_KEY_HEADS;
+    let nv = LINEAR_NUM_VALUE_HEADS;
+    let dk = LINEAR_KEY_HEAD_DIM;
+    let dv = LINEAR_VALUE_HEAD_DIM;
+    let qkv_stride = nk * dk + nk * dk + nv * dv;
+    let layer_state_elems = nv * dk * dv;
 
     check_len("qkv", num_tokens * qkv_stride, io.qkv.len())?;
     check_len("a_proj", num_tokens * nv, io.a_proj.len())?;
@@ -3343,8 +3157,6 @@ pub fn fused_linear_attn_verify_ckpt_sm120_d128_ref(
     Ok(())
 }
 
-/// CPU reference matching V7-P2 SMEM-staged `gemv_nvfp4_fp16x_b{3,4,5,6,8}_sm120` and
-/// `gemv_nvfp4_fp16x_small_n_batched_sm120` across `B = 1..=8`.
 pub fn gemv_nvfp4_fp16x_b8_ref(
     weight: &Nvfp4WeightView<'_>,
     x_f32: &[f32],
@@ -3354,9 +3166,6 @@ pub fn gemv_nvfp4_fp16x_b8_ref(
     gemv_nvfp4_fp16x_b4_ref(weight, x_f32, batch_size, out)
 }
 
-/// CPU reference matching V7-P2 single-weight-read `fused_hc_up_mix_nvfp4_v7_sm120` across
-/// `B = 1..=8`, staging `silu(x_low * 0.25)` in FP16 SMEM and writing both F32 `x_out` and
-/// optional FP16 `x_out_fp16`.
 pub fn fused_hc_up_mix_nvfp4_v7_ref(
     up_proj: &Nvfp4WeightView<'_>,
     hc_low: &[f32],
@@ -3365,7 +3174,7 @@ pub fn fused_hc_up_mix_nvfp4_v7_ref(
     x_out: &mut [f32],
     x_out_fp16: Option<&mut [f16]>,
 ) -> Result<()> {
-    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE; // 8192
+    const TOTAL_DIM: usize = HC_COUNT * HIDDEN_SIZE;
     const LOW_RANK: usize = 256;
     if batch_size == 0 {
         return Err(KernelError::InvalidArgument(
@@ -3383,8 +3192,8 @@ pub fn fused_hc_up_mix_nvfp4_v7_ref(
     check_len("hc_normed", batch_size * TOTAL_DIM, hc_normed.len())?;
     check_len("x_out", batch_size * HIDDEN_SIZE, x_out.len())?;
 
-    let groups = LOW_RANK / NVFP4_GROUP_SIZE; // 16
-    let bytes_per_row = LOW_RANK / 2; // 128
+    let groups = LOW_RANK / NVFP4_GROUP_SIZE;
+    let bytes_per_row = LOW_RANK / 2;
     let mut s_low_h = [0.0f32; LOW_RANK];
 
     for tok in 0..batch_size {
@@ -3437,9 +3246,6 @@ pub fn fused_hc_up_mix_nvfp4_v7_ref(
     Ok(())
 }
 
-/// CPU reference matching V7-P3 L2-resident shortlist `lm_head` + fused Stage-1 argmax
-/// (`gemv_nvfp4_lmhead_shortlist_argmax_b1_sm120` with persistent `num_blocks` blocks feeding
-/// `gpu_argmax_batch_vocab_reduce`).
 pub fn gemv_nvfp4_lmhead_shortlist_argmax_b1_ref(
     weight: &Nvfp4WeightView<'_>,
     x_f32: &[f32],
@@ -3521,7 +3327,6 @@ pub fn gemv_nvfp4_lmhead_shortlist_argmax_b1_ref(
     Ok((partial_vals, partial_ids, best_i, best_v))
 }
 
-/// Output and conv1d state/checkpoint buffers for V7-P5 `fused_gdn_in_proj_4way_conv_sm120`.
 pub struct GdnInProj4WayConvIo<'a> {
     pub conv_w: &'a [bf16],
     pub conv_state: &'a mut [f32],
@@ -3533,10 +3338,6 @@ pub struct GdnInProj4WayConvIo<'a> {
     pub y_b: &'a mut [f32],
 }
 
-/// CPU reference matching V7-P5 `fused_gdn_in_proj_4way_conv_sm120` across `B = 1..=8`:
-/// computes the 4-way GDN input projection, fuses 4-tap depthwise `conv1d + SiLU` in-register
-/// on `y_qkv`, updates rolling `conv_state [N_qkv, 3]`, and emits optional per-token
-/// `conv_ckpt_base` snapshots for every intermediate token `t < B - 1`.
 pub fn fused_gdn_in_proj_4way_conv_ref(
     weights: &GdnInProj4WayWeights<'_>,
     x_f32: &[f32],
@@ -3585,8 +3386,6 @@ fn check_gdn_conv_io(io: &GdnInProj4WayConvIo<'_>, n_qkv: usize, batch_size: usi
     Ok(())
 }
 
-/// In-place 4-tap causal depthwise `conv1d + SiLU` over the pre-conv `io.y_qkv`, rolling
-/// `conv_state [N_qkv, 3]` forward and snapshotting it after every token `t < B - 1`.
 fn apply_gdn_conv1d_silu(io: &mut GdnInProj4WayConvIo<'_>, n_qkv: usize, batch_size: usize) {
     for ch in 0..n_qkv {
         let w0 = io.conv_w[ch * 4].to_f32();
@@ -3622,9 +3421,6 @@ fn apply_gdn_conv1d_silu(io: &mut GdnInProj4WayConvIo<'_>, n_qkv: usize, batch_s
     }
 }
 
-/// CPU reference matching V7-P5 multi-split batched FP8 full attention
-/// (`fused_full_attn_decode_fp8_d256_batched_devpos` + `full_attn_splitkv_reduce_fp16_d256`)
-/// across `B = 1..=8` with dual F32 + optional FP16 output.
 pub fn fp8_kv_decode_splitk_fp16_attention(
     params: &Fp8KvAttnParams,
     num_splits: usize,
@@ -3641,10 +3437,6 @@ pub fn fp8_kv_decode_splitk_fp16_attention(
     Ok(())
 }
 
-/// Quantize FP32 prefill activations `[rows, cols]` into NVFP4 E2M1 zero-padded to
-/// `[m_padded, cols / 2]` (for bucketed `b_gemm % 16 == 0` cuBLASLt prefill) and `128 x 4`
-/// swizzled FP8 E4M3 block-16 scales `[pad128(max(rows, m_padded)), pad4(cols / 16)]`, matching
-/// `quantize_f32_to_nvfp4_block16_swizzled_padded` in `qwen4_sm120.cu`.
 pub fn quantize_f32_to_nvfp4_block16_swizzled_padded(
     rows: usize,
     m_padded: usize,
@@ -3668,8 +3460,6 @@ pub fn quantize_f32_to_nvfp4_block16_swizzled_padded(
     Ok(quant)
 }
 
-/// CPU reference matching `splice_ple_conv_state_after_reject_gpu` in `qwen4_sm120.cu`:
-/// splices `live[c, 0..9] = pre[c, adv..9] ++ post[c, 9 - verify_b .. 9 - verify_b + adv]`.
 pub fn splice_ple_conv_state_after_reject_ref(
     pre: &[f32],
     post: &[f32],
@@ -3709,8 +3499,6 @@ pub fn splice_ple_conv_state_after_reject_ref(
     Ok(())
 }
 
-/// In-place aliasing variant matching `splice_ple_conv_state_after_reject_gpu` when
-/// `ple_conv_live == ple_conv_post` (buffers all 9 taps in locals before overwriting).
 pub fn splice_ple_conv_state_after_reject_inplace_ref(
     pre: &[f32],
     post_and_live: &mut [f32],
@@ -3748,8 +3536,6 @@ pub fn splice_ple_conv_state_after_reject_inplace_ref(
     Ok(())
 }
 
-/// Exact Salmon et al. (2011) Philox-4x32-10 uniform float in `[0.0, 1.0)` matching
-/// `philox_u01_sm120` in `qwen4_sm120.cu` bit-for-bit.
 pub fn philox_u01_ref(seed_lo: u32, seed_hi: u32, step: u32, substream: u32) -> f32 {
     const M0: u32 = 0xD251_1F53;
     const M1: u32 = 0xCD9E_8D57;
@@ -3780,7 +3566,6 @@ pub fn philox_u01_ref(seed_lo: u32, seed_hi: u32, step: u32, substream: u32) -> 
     ((c0 >> 8) as f32) * (1.0f32 / 16_777_216.0f32)
 }
 
-/// Parameters for `gpu_topk_softmax_filter_reduce_ref`, mirroring `d_sample_f32` + `d_rng_u32`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopKFilterParams {
     pub inv_temp: f32,
@@ -3793,7 +3578,6 @@ pub struct TopKFilterParams {
     pub top_k_eff: usize,
 }
 
-/// Output buffers produced by `gpu_topk_softmax_filter_reduce_ref`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopKFilterOut {
     pub ids: Vec<i32>,
@@ -3806,8 +3590,6 @@ fn descending_topk_cmp(a: &(f32, i32), b: &(f32, i32)) -> std::cmp::Ordering {
     b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
 }
 
-/// CPU reference matching `gemv_nvfp4_lmhead_topk_batched_sm120`: computes NVFP4 FP16-activation
-/// logits across `B = 1..=8` and emits `num_partials` descending partial Top-K lists per token.
 pub fn gemv_nvfp4_lmhead_topk_batched_ref(
     lm_head: &Nvfp4Matrix,
     x_f32: &[f32],
@@ -3858,7 +3640,6 @@ pub fn gemv_nvfp4_lmhead_topk_batched_ref(
     Ok((partial_vals, partial_ids))
 }
 
-/// CPU reference matching `gemv_nvfp4_lmhead_shortlist_topk_b1_sm120` for `B = 1` shortlist Top-K.
 pub fn gemv_nvfp4_lmhead_shortlist_topk_b1_ref(
     lm_head: &Nvfp4Matrix,
     x_f32: &[f32],
@@ -3911,7 +3692,6 @@ pub fn gemv_nvfp4_lmhead_shortlist_topk_b1_ref(
     Ok((partial_vals, partial_ids))
 }
 
-/// CPU reference matching `gpu_topk_softmax_filter_reduce` in `qwen4_sm120.cu`.
 pub fn gpu_topk_softmax_filter_reduce_ref(
     partial_vals: &[f32],
     partial_ids: &[i32],
@@ -4050,7 +3830,6 @@ pub fn gpu_topk_softmax_filter_reduce_ref(
     })
 }
 
-/// Sampling and RNG parameters for `gpu_mtp_stochastic_verify_ref`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StochasticVerifyParams {
     pub inv_temp: f32,
@@ -4059,9 +3838,6 @@ pub struct StochasticVerifyParams {
     pub rng_step: u32,
 }
 
-/// CPU reference matching `gpu_mtp_stochastic_verify` in `qwen4_sm120.cu`: exact lossless
-/// speculative rejection sampling for greedy (`inv_temp <= 0.0`), stochastic MTP drafts
-/// (`draft_dist = Some(...)`), and point-mass JSON/N-gram drafts (`draft_dist = None` or `len=1, p=1.0`).
 pub fn gpu_mtp_stochastic_verify_ref(
     target_ids: &[i32],
     target_probs: &[f32],
@@ -4180,7 +3956,6 @@ pub fn gpu_mtp_stochastic_verify_ref(
     Ok(accepted)
 }
 
-/// Output buffers produced by `moe_group_experts_ref`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoeGroupExpertsOut {
     pub expert_counts: Vec<i32>,
@@ -4189,7 +3964,6 @@ pub struct MoeGroupExpertsOut {
     pub active_experts: Vec<i32>,
 }
 
-/// CPU reference matching `moe_group_experts_sm120`.
 pub fn moe_group_experts_ref(
     topk_ids: &[i32],
     batch_size: usize,
@@ -4241,11 +4015,6 @@ pub fn moe_group_experts_ref(
     })
 }
 
-// ============================================================================
-// V9 CPU REFERENCES: Single-Graph Multi-Step MTP + Ping-Pong S_A/S_B ReplaySSM
-// ============================================================================
-
-/// Mutable output buffers updated by `mtp_advance_ctrl_ref`.
 pub struct MtpAdvanceCtrlIo<'a> {
     pub d_mtp_ctrl: &'a mut [i32],
     pub d_draft_tokens: Option<&'a mut [i32]>,
@@ -4257,9 +4026,6 @@ pub struct MtpAdvanceCtrlIo<'a> {
     pub draft_lens: Option<&'a mut [i32]>,
 }
 
-/// CPU reference matching `mtp_advance_ctrl_sm120`: updates `d_mtp_ctrl = [sampled_tok,
-/// rope_pos + adv_kv_delta, kv_pos + adv_kv_delta]` and copies the step Top-K distribution into
-/// `draft_*[step_idx]`.
 pub fn mtp_advance_ctrl_ref(
     io: &mut MtpAdvanceCtrlIo<'_>,
     sampled_tok: i32,
@@ -4324,7 +4090,6 @@ pub fn mtp_advance_ctrl_ref(
     Ok(())
 }
 
-/// Inputs and outputs for `fused_mtp_embed_and_norm_fp16_ref`.
 pub struct MtpEmbedNormFp16Io<'a> {
     pub embed_w: &'a [bf16],
     pub tok_ids: &'a [i32],
@@ -4335,9 +4100,6 @@ pub struct MtpEmbedNormFp16Io<'a> {
     pub hid_norm_fp16: &'a mut [f16],
 }
 
-/// CPU reference matching `fused_mtp_embed_and_norm_fp16_sm120`: direct embedding lookup + Gemma
-/// RMSNorm (`norm_emb_w`) -> `emb_norm_fp16 [sync_b, 2048]` and 4-stream grouped Gemma RMSNorm
-/// (`norm_hid_w [4, 2048]`) -> `hid_norm_fp16 [sync_b, 4, 2048]`.
 pub fn fused_mtp_embed_and_norm_fp16_ref(
     io: &mut MtpEmbedNormFp16Io<'_>,
     eps: f32,
@@ -4393,9 +4155,6 @@ pub fn fused_mtp_embed_and_norm_fp16_ref(
     Ok(())
 }
 
-/// CPU reference matching `fused_mtp_fc_add_hc_sm120`: computes NVFP4 `fc_embedding` on
-/// `emb_norm_fp16 [sync_b, 2048]` and `fc_hidden` on `hid_norm_fp16 [sync_b, 4, 2048]`, writing
-/// `hc_out[b, s, d] = fc_hid[b, s, d] + fc_emb[b, d]`.
 pub fn fused_mtp_fc_add_hc_ref(
     w_emb: &Nvfp4WeightView<'_>,
     w_hid: &Nvfp4WeightView<'_>,
@@ -4445,7 +4204,6 @@ pub fn fused_mtp_fc_add_hc_ref(
     Ok(())
 }
 
-/// Inputs and outputs for `fused_linear_attn_verify_pingpong_sm120_d128_ref`.
 pub struct GdnSm120VerifyPingPongIo<'a> {
     pub qkv: &'a [f32],
     pub a_proj: &'a [f32],
@@ -4459,20 +4217,16 @@ pub struct GdnSm120VerifyPingPongIo<'a> {
     pub replay_gb_log: Option<&'a mut [f32]>,
 }
 
-/// CPU reference matching V9 `fused_linear_attn_verify_pingpong_sm120_d128`: reads `ssm_in`
-/// (`S_live`) without modifying it, writes ONLY the final post-(B-1) state into `ssm_out`
-/// (`S_alt`), and logs compact normalized `(k_norm [16,128], v [32,128])` BF16 + `(g [32],
-/// beta [32])` F32 for `t = 0..B-2`.
 pub fn fused_linear_attn_verify_pingpong_sm120_d128_ref(
     num_tokens: usize,
     io: &mut GdnSm120VerifyPingPongIo<'_>,
 ) -> Result<()> {
-    let nk = LINEAR_NUM_KEY_HEADS; // 16
-    let nv = LINEAR_NUM_VALUE_HEADS; // 32
-    let dk = LINEAR_KEY_HEAD_DIM; // 128
-    let dv = LINEAR_VALUE_HEAD_DIM; // 128
-    let qkv_stride = nk * dk + nk * dk + nv * dv; // 8192
-    let layer_state_elems = nv * dk * dv; // 524,288
+    let nk = LINEAR_NUM_KEY_HEADS;
+    let nv = LINEAR_NUM_VALUE_HEADS;
+    let dk = LINEAR_KEY_HEAD_DIM;
+    let dv = LINEAR_VALUE_HEAD_DIM;
+    let qkv_stride = nk * dk + nk * dk + nv * dv;
+    let layer_state_elems = nv * dk * dv;
 
     check_len("qkv", num_tokens * qkv_stride, io.qkv.len())?;
     check_len("a_proj", num_tokens * nv, io.a_proj.len())?;
@@ -4600,9 +4354,6 @@ pub fn fused_linear_attn_verify_pingpong_sm120_d128_ref(
     Ok(())
 }
 
-/// CPU reference matching V9 `gdn_replay_all30_sm120`: replays `adv` steps from `ssm_in_pool`
-/// using the compact per-layer `(k_norm, v)` BF16 and `(g, beta)` F32 logs into `ssm_out_pool`
-/// across all `num_layers` GDN linear layers.
 pub fn gdn_replay_all30_sm120_ref(
     ssm_in_pool: &[bf16],
     ssm_out_pool: &mut [bf16],
@@ -4612,9 +4363,9 @@ pub fn gdn_replay_all30_sm120_ref(
     max_log_steps: usize,
     adv: usize,
 ) -> Result<()> {
-    let nv = LINEAR_NUM_VALUE_HEADS; // 32
-    let dk = LINEAR_KEY_HEAD_DIM; // 128
-    let dv = LINEAR_VALUE_HEAD_DIM; // 128
+    let nv = LINEAR_NUM_VALUE_HEADS;
+    let dk = LINEAR_KEY_HEAD_DIM;
+    let dv = LINEAR_VALUE_HEAD_DIM;
     let ssm_layer_stride = nv * dk * dv;
     let kv_layer_stride = max_log_steps * 48 * dk;
     let gb_layer_stride = max_log_steps * 64;
@@ -4678,21 +4429,10 @@ pub fn gdn_replay_all30_sm120_ref(
     Ok(())
 }
 
-// ============================================================================
-// V13 CPU REFERENCES: weight-resident batched hc_down, expert-major / staged MoE, fused T=0.2
-// stochastic reduce+verify, `%globaltimer` round stamps, per-token-scaled NVFP4 prefill GEMM,
-// and 16-slot continuous-batching decode (paged FP8 attention + Gated DeltaNet).
-// ============================================================================
-
-/// Maximum decode batch (`B`) or concurrent sequences (`C`) handled by the V13 decode kernels
-/// (the multi-slot CUDA kernels guard `c >= 64`).
 pub const V13_MAX_DECODE_BATCH: usize = 64;
 
-/// Maximum tokens in a V13 expert map: `moe_build_expert_groups_v13_sm120` stages `B * 8`
-/// entries in `s_ids[128]`, so the expert-major MoE path stays at 16 tokens.
 pub const MOE_V13_MAX_BATCH: usize = 16;
 
-/// Maximum `tok * 8 + slot` entries in a V13 expert map (`16 tokens x top-8`).
 pub const MOE_V13_MAX_ENTRIES: usize = MOE_V13_MAX_BATCH * 8;
 
 fn check_v13_batch(name: &'static str, batch: usize) -> Result<()> {
@@ -4712,10 +4452,6 @@ fn check_batch_in(name: &'static str, batch: usize, max: usize) -> Result<()> {
     Ok(())
 }
 
-/// Weight-resident batched hc norm + `hc.down` reference matching
-/// `fused_hc_norm_down_nvfp4_batched_v13_sm120` (grid `(256, 1, 1)`, one weight-row load per
-/// block, then a `b = 0..B` loop). Per-token arithmetic is identical to
-/// `fused_hc_norm_down_nvfp4_b1_ref`; only the weight read count changes (`1` instead of `B`).
 pub fn fused_hc_norm_down_nvfp4_batched_v13_ref(
     hc_streams: &[f32],
     hc_norm_w: &[bf16],
@@ -4737,20 +4473,14 @@ pub fn fused_hc_norm_down_nvfp4_batched_v13_ref(
     )
 }
 
-/// Compact expert map built by `moe_build_expert_groups_v13_sm120` from `[B, 8]` router ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoeExpertGroupsV13 {
-    /// Number of unique experts selected across all `B` tokens.
     pub num_active: usize,
-    /// `[128]` unique expert ids in ascending order, padded with `-1`.
     pub active_experts: Vec<i32>,
-    /// `[129]` prefix offsets into `group_entries`, padded with the total entry count.
     pub group_offsets: Vec<i32>,
-    /// `[128]` flat `tok * 8 + slot` indices grouped by expert (ascending inside a group), padded with `-1`.
     pub group_entries: Vec<i32>,
 }
 
-/// Deterministic CPU reference for `moe_build_expert_groups_v13_sm120`.
 pub fn moe_build_expert_groups_v13_ref(
     topk_ids: &[i32],
     batch_size: usize,
@@ -4860,10 +4590,6 @@ fn check_moe_v13_groups(
     Ok(())
 }
 
-/// Expert-major NVFP4 MoE `gate+up+SwiGLU` reference matching
-/// `moe_nvfp4_gate_up_swiglu_expert_major_v13_sm120`: each unique expert's gate/up weights are
-/// applied ONCE to every token routed to it (batched GEMV over the expert's token list). Writes
-/// BF16 `mid_out[(tok * 8 + slot) * 512 + row]`.
 pub fn moe_nvfp4_gate_up_swiglu_expert_major_v13_ref(
     weights: &MoeNvfp4DirectWeights<'_>,
     groups: &MoeExpertGroupsV13,
@@ -4922,7 +4648,6 @@ pub fn moe_nvfp4_gate_up_swiglu_expert_major_v13_ref(
     Ok(())
 }
 
-/// BF16x2 NVFP4 dot of one 16-weight group (`a_lo` even / `a_hi` odd chains) as in the down kernels.
 fn moe_v13_down_group_dot(w_bytes: &[u8], m_blk: &[bf16]) -> f32 {
     let mut a_lo = bf16::ZERO;
     let mut a_hi = bf16::ZERO;
@@ -4936,10 +4661,6 @@ fn moe_v13_down_group_dot(w_bytes: &[u8], m_blk: &[bf16]) -> f32 {
     a_lo.to_f32() + a_hi.to_f32()
 }
 
-/// Expert-major NVFP4 MoE `down_proj` reference matching
-/// `moe_nvfp4_down_reduce_expert_major_v13_sm120`: each unique expert's down weights are applied
-/// ONCE to every routed `(tok, slot)` and the routed-weighted dot is written (atomic-free) to
-/// `slot_out[(tok * 8 + slot) * 2048 + row] = dot * topk_weight * down_ts[e]`.
 pub fn moe_nvfp4_down_reduce_expert_major_v13_ref(
     weights: &MoeNvfp4DirectWeights<'_>,
     groups: &MoeExpertGroupsV13,
@@ -4980,9 +4701,6 @@ pub fn moe_nvfp4_down_reduce_expert_major_v13_ref(
     Ok(())
 }
 
-/// Deterministic fixed-order 8-slot + shared-expert FP32 reducer reference matching
-/// `moe_reduce_8slots_shared_f32_v13_sm120`:
-/// `out[b, col] = fma(sigmoid(shared_gate[b]) or 1, shared_out[b, col], sum_{slot=0..8} slot_out)`.
 pub fn moe_reduce_8slots_shared_f32_v13_ref(
     slot_out: &[f32],
     shared_out: &[f32],
@@ -5010,21 +4728,15 @@ pub fn moe_reduce_8slots_shared_f32_v13_ref(
     Ok(())
 }
 
-/// Input/output buffers for `moe_nvfp4_down_reduce_staged_v13_ref`.
 pub struct MoeDownReduceStagedV13Io<'a> {
     pub topk_ids: &'a [i32],
     pub topk_weights: &'a [f32],
-    /// `[B, 8, 512]` BF16 SwiGLU activations (staged into 8 KiB SMEM per block on GPU).
     pub mid_bf16: &'a [bf16],
     pub shared_out: &'a [f32],
     pub shared_gate: Option<&'a [f32]>,
     pub out: &'a mut [f32],
 }
 
-/// Staged NVFP4 MoE down+reduce reference matching `moe_nvfp4_down_reduce_l2_staged_v13_sm120`:
-/// one warp per top-8 slot, each half-warp lane `hl` owns 32 contiguous weights (2 groups), a
-/// 16-lane `xor` butterfly (`8, 4, 2, 1`) reduces the row, and the 8 slot partials are summed in
-/// fixed slot order before `fma(sigmoid(shared_gate), shared_out, sum)`.
 pub fn moe_nvfp4_down_reduce_staged_v13_ref(
     weights: &MoeNvfp4DirectWeights<'_>,
     batch_size: usize,
@@ -5095,23 +4807,15 @@ pub fn moe_nvfp4_down_reduce_staged_v13_ref(
     Ok(())
 }
 
-/// Outputs of `lmhead_topk_stoch_reduce_verify_v13_ref`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StochReduceVerifyV13Out {
-    /// Accepted draft prefix + correction / bonus token (`1..=k_drafts + 1` ids).
     pub accepted: Vec<i32>,
-    /// Filtered target distributions for all `B = k_drafts + 1` positions.
     pub target: TopKFilterOut,
-    /// Per-position telemetry over the temperature softmax of the merged top-`k_eff` (pre top-p).
     pub top1_prob: Vec<f32>,
     pub margin: Vec<f32>,
     pub entropy_top32: Vec<f32>,
 }
 
-/// Fused 510-partial top-32 reduce + `inv_temp` softmax + top-k/top-p filter + lossless
-/// stochastic speculative verify (`min(1, p_target / p_draft)`) reference matching the single-block
-/// `lmhead_topk_stoch_reduce_verify_v13_sm120`. Exactly equals `gpu_topk_softmax_filter_reduce_ref`
-/// followed by `gpu_mtp_stochastic_verify_ref` with the same sampling/RNG parameters.
 pub fn lmhead_topk_stoch_reduce_verify_v13_ref(
     partial_vals: &[f32],
     partial_ids: &[i32],
@@ -5205,15 +4909,11 @@ pub fn lmhead_topk_stoch_reduce_verify_v13_ref(
     })
 }
 
-/// Host mirror of the CUDA `PerenceRoundStamp` (`%globaltimer` ns stamps + verify telemetry) in
-/// the `g_perence_trace_ring` device ring of `qwen4_sm120.cu`.
 #[repr(C, align(16))]
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct PerenceRoundStampV13 {
-    /// Verify forward begin / end (`%globaltimer` ns).
     pub tvb: u64,
     pub tve: u64,
-    /// MTP draft begin / end (`%globaltimer` ns).
     pub tdb: u64,
     pub tde: u64,
     pub p1: f32,
@@ -5222,9 +4922,6 @@ pub struct PerenceRoundStampV13 {
     pub round: u32,
 }
 
-/// Exact power-of-two per-token inverse activation scale used by
-/// `nvfp4_gemm_per_tok_scale_prefill_v13_sm120`: `amax = m * 2^E` (`m` in `[0.5, 1)`) gives
-/// `inv = 2^(8 - E)`, so `|x * inv| < 256` (FP16-safe, never clipped). Zero / non-finite -> `1.0`.
 pub fn nvfp4_per_tok_pow2_inv_scale_v13(amax: f32) -> f32 {
     if !amax.is_finite() || amax <= 0.0 {
         return 1.0;
@@ -5232,7 +4929,7 @@ pub fn nvfp4_per_tok_pow2_inv_scale_v13(amax: f32) -> f32 {
     let mut v = amax;
     let mut bias = 0i32;
     if v < f32::MIN_POSITIVE {
-        v *= 16_777_216.0; // 2^24 lifts subnormals into the normal range.
+        v *= 16_777_216.0;
         bias = -24;
     }
     let e = ((v.to_bits() >> 23) & 0xFF) as i32 - 126 + bias;
@@ -5240,10 +4937,6 @@ pub fn nvfp4_per_tok_pow2_inv_scale_v13(amax: f32) -> f32 {
     f32::from_bits(((inv_exp + 127) as u32) << 23)
 }
 
-/// Single-launch per-token-scaled NVFP4 prefill GEMM reference matching
-/// `nvfp4_gemm_per_tok_scale_prefill_v13_sm120` (`Y[M, N] = X[M, K] * W[N, K]^T`, `M` in
-/// `1..=1024`, `K % 512 == 0`): each token is scaled by its exact power-of-two inverse amax into
-/// FP16, dotted per 16-weight group with FP16 even/odd chains, and rescaled exactly.
 pub fn nvfp4_gemm_per_tok_scale_prefill_v13_ref(
     w: &Nvfp4WeightView<'_>,
     x: &[f32],
@@ -5301,40 +4994,26 @@ pub fn nvfp4_gemm_per_tok_scale_prefill_v13_ref(
     Ok(())
 }
 
-/// Geometry for `full_attn_paged_fp8_decode_multi_slot_v13_ref`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PagedFp8MultiSlotV13Params {
-    /// Concurrent decode sequences `C` (`1..=16`).
     pub num_slots: usize,
-    /// Tokens per KV page (`16` or `64`).
     pub page_size: usize,
     pub max_pages_per_seq: usize,
     pub scale: f32,
 }
 
-/// Buffers for `full_attn_paged_fp8_decode_multi_slot_v13_ref`.
 pub struct PagedFp8MultiSlotV13Io<'a> {
-    /// `[C, 16, 256]` rotated queries.
     pub q: &'a [f32],
-    /// `[C, 16, 256]` output gates (`sigmoid` applied).
     pub gate: &'a [f32],
-    /// `[num_pages, page_size, 2, 256]` FP8 E4M3 keys / values.
     pub k_pages: &'a [u8],
-    /// `[num_pages, page_size, 2]` per-token-head dequant scales.
     pub k_scales: &'a [f32],
     pub v_pages: &'a [u8],
     pub v_scales: &'a [f32],
-    /// `[C, max_pages_per_seq]` physical page ids.
     pub page_table: &'a [i32],
-    /// `[C]` tokens in each sequence (including the current decode token).
     pub seq_lens: &'a [i32],
-    /// `[C, 16, 256]` gated attention output.
     pub out: &'a mut [f32],
 }
 
-/// 16-slot continuous-batching paged FP8 decode attention reference matching
-/// `full_attn_paged_fp8_decode_multi_slot_v13_sm120`; per slot it is bit-identical to
-/// `fp8_kv_causal_attention` over that slot's gathered pages.
 pub fn full_attn_paged_fp8_decode_multi_slot_v13_ref(
     params: &PagedFp8MultiSlotV13Params,
     io: &mut PagedFp8MultiSlotV13Io<'_>,
@@ -5428,14 +5107,8 @@ pub fn full_attn_paged_fp8_decode_multi_slot_v13_ref(
     Ok(())
 }
 
-/// Buffers for `gdn_decode_multi_slot_v13_ref`. `ssm_pool` / `conv_pool` model the per-slot
-/// device pointer arrays of `gdn_decode_multi_slot_v13_sm120`: slot `c` uses pool entry
-/// `slot_ids[c]` (`[32, 128, 128]` BF16 state and the single-stream `[8192, 3]` FP32 shift-register
-/// conv state `[x(t-3), x(t-2), x(t-1)]`, so prefill state moves into a slot with a plain copy).
 pub struct GdnMultiSlotV13Io<'a> {
-    /// `[C, 8192]` raw (pre-conv) `qkv` projections.
     pub qkv_raw: &'a [f32],
-    /// `[8192, 4]` depthwise conv taps (`0` = oldest, `3` = current).
     pub conv_w: &'a [bf16],
     pub a_proj: &'a [f32],
     pub b_proj: &'a [f32],
@@ -5444,14 +5117,9 @@ pub struct GdnMultiSlotV13Io<'a> {
     pub ssm_pool: &'a mut [bf16],
     pub conv_pool: &'a mut [f32],
     pub slot_ids: &'a [usize],
-    /// `[C, 32, 128]` raw (pre-RMSNorm) Gated DeltaNet output.
     pub raw_out: &'a mut [f32],
 }
 
-/// 16-slot continuous-batching Gated DeltaNet decode reference matching
-/// `gdn_decode_multi_slot_v13_sm120`: per slot, the same 4-tap causal conv + SiLU and `[8192, 3]`
-/// shift-register update as `fused_gdn_in_proj_4way_conv_ref`, then one exact
-/// `fused_linear_attn_prefill_sm120_d128_ref` step on that slot's BF16 recurrent state.
 pub fn gdn_decode_multi_slot_v13_ref(num_slots: usize, io: &mut GdnMultiSlotV13Io<'_>) -> Result<()> {
     const QKV: usize = 8192;
     check_v13_batch("num_slots", num_slots)?;
@@ -5513,57 +5181,36 @@ pub fn gdn_decode_multi_slot_v13_ref(num_slots: usize, io: &mut GdnMultiSlotV13I
     Ok(())
 }
 
-/// Geometry for `full_attn_prep_mrope_kv_paged_multi_slot_v13_ref`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagedKvPrepV13Params {
-    /// Concurrent decode sequences `C` (`1..=16`).
     pub num_slots: usize,
-    /// Tokens per KV page (`16` or `64`).
     pub page_size: usize,
     pub max_pages_per_seq: usize,
 }
 
-/// Buffers for `full_attn_prep_mrope_kv_paged_multi_slot_v13_ref` (one decode token per slot).
 pub struct PagedKvPrepV13Io<'a> {
-    /// `[C, 16, 512]` per head: `q[0..256]`, `gate[256..512]`.
     pub q_and_gate: &'a [f32],
-    /// `[C, 2, 256]`.
     pub k_in: &'a [f32],
-    /// `[C, 2, 256]`.
     pub v_in: &'a [f32],
-    /// `[256]` GemmaRMSNorm weights (`1 + w`).
     pub q_norm_w: &'a [bf16],
     pub k_norm_w: &'a [bf16],
-    /// `[C]` 3D mRoPE positions of each slot's decode token.
     pub pos_t: &'a [i32],
     pub pos_h: &'a [i32],
     pub pos_w: &'a [i32],
-    /// `[C, max_pages_per_seq]` physical page ids.
     pub page_table: &'a [i32],
-    /// `[C]` tokens per slot including this one; the token is written at row `seq_lens[c] - 1`.
     pub seq_lens: &'a [i32],
-    /// `[C, 16, 256]` normed, `1/sqrt(256)`-scaled and rotated queries.
     pub q_rot_out: &'a mut [f32],
-    /// `[C, 16, 256]` output gates.
     pub gate_out: &'a mut [f32],
-    /// `[num_pages, page_size, 2, 256]` FP8 E4M3 keys / values.
     pub k_pages: &'a mut [u8],
-    /// `[num_pages, page_size, 2]` per-token-head dequant scales.
     pub k_scales: &'a mut [f32],
     pub v_pages: &'a mut [u8],
     pub v_scales: &'a mut [f32],
 }
 
-/// Exact double-precision mRoPE inverse frequencies (`theta = 1e7`, rotary dim 64), the same
-/// table as `kMropeInvFreq64` in `qwen4_sm121.cu`.
 fn mrope_inv_freq_d64(pair: usize) -> f64 {
     1e7f64.powf(-(pair as f64) / 32.0)
 }
 
-/// GemmaRMSNorm (`x * rsqrt(mean(x^2) + 1e-6) * extra_scale * (1 + w)`) of one 256-wide head
-/// followed by the interleaved 3D mRoPE rotation of its first 64 dims (`mrope_section` =
-/// `[11, 11, 10]` pairs: `pair % 3 == 1` -> height, `pair % 3 == 2 && pair < 30` -> width, else
-/// temporal), mirroring `full_attn_prep_mrope_kv_fp8_d256_impl`.
 fn norm_mrope_head_d256(x: &[f32], w: &[bf16], extra_scale: f32, pos: [i32; 3], out: &mut [f32]) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / 256.0;
     let r = (1.0 / (ms + 1e-6).sqrt()) * extra_scale;
@@ -5585,8 +5232,6 @@ fn norm_mrope_head_d256(x: &[f32], w: &[bf16], extra_scale: f32, pos: [i32; 3], 
     }
 }
 
-/// Dynamic per-token-head FP8 E4M3 quantization exactly as the CUDA prep kernels do it
-/// (`scale = max * (1 / 448)`, `inv = 448 / max`, `1e-30` floor -> scale `1`, all-zero bytes).
 fn quantize_head_fp8_like_cuda(src: &[f32], dst: &mut [u8]) -> f32 {
     let max_abs = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
     let (scale, inv) = if max_abs > SUBNORMAL_SCALE_FLOOR {
@@ -5600,10 +5245,6 @@ fn quantize_head_fp8_like_cuda(src: &[f32], dst: &mut [u8]) -> f32 {
     scale
 }
 
-/// 16-slot continuous-batching Q/K norm + mRoPE + paged FP8 KV scatter reference matching
-/// `full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120`: per slot `c`, the decode token at
-/// position `p = seq_lens[c] - 1` writes its quantized K / V and scales into page row
-/// `(page_table[c, p / page_size], p % page_size)`; Q is written contiguously for attention.
 pub fn full_attn_prep_mrope_kv_paged_multi_slot_v13_ref(
     params: &PagedKvPrepV13Params,
     io: &mut PagedKvPrepV13Io<'_>,
@@ -5694,7 +5335,6 @@ pub fn full_attn_prep_mrope_kv_paged_multi_slot_v13_ref(
     Ok(())
 }
 
-/// Maximum decode batch of the V14 hc and GDN mega-fused kernels (`B = 1..=8`).
 pub const V14_MAX_HC_GDN_BATCH: usize = 8;
 
 fn check_v14_hc_gdn_batch(name: &'static str, batch: usize) -> Result<()> {
@@ -5706,7 +5346,6 @@ fn check_v14_hc_gdn_batch(name: &'static str, batch: usize) -> Result<()> {
     Ok(())
 }
 
-/// Out-of-place outputs of `fused_hc_inject_norm_down_v14_sm120`.
 pub struct HcInjectNormDownV14Out<'a> {
     pub hc_streams_out: &'a mut [f32],
     pub next_hc_normed: &'a mut [f32],
@@ -5714,10 +5353,6 @@ pub struct HcInjectNormDownV14Out<'a> {
     pub next_hc_low: &'a mut [f32],
 }
 
-/// Reference for `fused_hc_inject_norm_down_v14_sm120` (grid `(256, 1, 1)`, `B = 1..=8`): BF16
-/// `hc.inject` scale + out-of-place stream combine + per-stream Gemma RMSNorm (F32 and FP16
-/// copies) + weight-resident NVFP4 `hc.down`. Per-token arithmetic equals
-/// `fused_hc_inject_rmsnorm_fp16_bf16_sm120` followed by `fused_hc_norm_down_nvfp4_batched_v13_sm120`.
 pub fn fused_hc_inject_norm_down_v14_ref(
     inject_w_bf16: &[bf16],
     input: &HcInjectNormDownIn<'_>,
@@ -5742,22 +5377,13 @@ pub fn fused_hc_inject_norm_down_v14_ref(
     Ok(())
 }
 
-/// Per-head RMSNorm + `sigmoid(z)` gate buffers fused into
-/// `fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120`.
 pub struct GdnRmsNormGateV14Io<'a> {
-    /// `[B, 32, 128]` gate input.
     pub z: &'a [f32],
-    /// `[128]` non-shifted BF16 norm weight.
     pub norm_w: &'a [bf16],
-    /// `[B, 32, 128]` gated output.
     pub out: &'a mut [f32],
-    /// Optional `[B, 32, 128]` FP16 copy of `out`.
     pub out_fp16: Option<&'a mut [f16]>,
 }
 
-/// Reference for `fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120` (`B = 1..=8`): the V9 ping-pong
-/// verify recurrence (state, `raw_out` and replay logs unchanged) followed, inside the same launch,
-/// by the per-head RMSNorm + `sigmoid(z)` gate of `gdn_rmsnorm_silu_gate_fp16_d128`.
 pub fn fused_gdn_verify_pingpong_rmsnorm_gate_v14_ref(
     num_tokens: usize,
     io: &mut GdnSm120VerifyPingPongIo<'_>,
@@ -5775,20 +5401,15 @@ pub fn fused_gdn_verify_pingpong_rmsnorm_gate_v14_ref(
     )
 }
 
-/// Input/output buffers for `moe_nvfp4_down_shared_reduce_v14_ref`.
 pub struct MoeDownSharedReduceV14Io<'a> {
     pub topk_ids: &'a [i32],
     pub topk_weights: &'a [f32],
-    /// `[B, 8, 512]` BF16 routed SwiGLU activations.
     pub mid_bf16: &'a [bf16],
-    /// `[B, 512]` F32 shared-expert SwiGLU activations.
     pub shared_mid: &'a [f32],
-    /// Optional `[B]` pre-sigmoid shared-expert gate (`None` means gate 1).
     pub shared_gate: Option<&'a [f32]>,
     pub out: &'a mut [f32],
 }
 
-/// F32 dot of one 16-weight NVFP4 group, even/odd interleaved in one chain (shared expert path).
 fn moe_v14_shared_group_dot(w_bytes: &[u8], m_blk: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     for pair in 0..(NVFP4_GROUP_SIZE / 2) {
@@ -5799,7 +5420,6 @@ fn moe_v14_shared_group_dot(w_bytes: &[u8], m_blk: &[f32]) -> f32 {
     acc
 }
 
-/// 16-lane `xor` butterfly (`8, 4, 2, 1`) as done by a CUDA half-warp; returns lane 0.
 fn half_warp_xor_sum(mut lanes: [f32; 16]) -> f32 {
     for off in [8usize, 4, 2, 1] {
         let prev = lanes;
@@ -5810,10 +5430,6 @@ fn half_warp_xor_sum(mut lanes: [f32; 16]) -> f32 {
     lanes[0]
 }
 
-/// Reference for `moe_nvfp4_down_shared_reduce_v14_sm120` (grid `(256, B, 1)`, `B = 1..=16`):
-/// the V13 staged routed down (`moe_nvfp4_down_reduce_staged_v13_ref` arithmetic) plus the shared
-/// expert `down_proj` (`[2048, 512]` NVFP4, F32 `shared_mid`) computed in the same block, combined as
-/// `out = fma(sigmoid(shared_gate), shared_dot * shared_ts, routed_sum)`.
 pub fn moe_nvfp4_down_shared_reduce_v14_ref(
     weights: &MoeNvfp4DirectWeights<'_>,
     shared_down: &Nvfp4WeightView<'_>,
@@ -5830,7 +5446,6 @@ pub fn moe_nvfp4_down_shared_reduce_v14_ref(
     }
     check_len("shared_mid", batch_size * MOE_V13_MID, io.shared_mid.len())?;
 
-    // Shared expert rows, in the kernel's half-warp layout (lane `hl` owns groups 2hl, 2hl + 1).
     let mut shared_out = vec![0.0f32; batch_size * HIDDEN_SIZE];
     for tok in 0..batch_size {
         let m = &io.shared_mid[tok * MOE_V13_MID..(tok + 1) * MOE_V13_MID];
@@ -5863,7 +5478,6 @@ pub fn moe_nvfp4_down_shared_reduce_v14_ref(
     moe_nvfp4_down_reduce_staged_v13_ref(weights, batch_size, &mut staged)
 }
 
-/// `__shfl_down_sync` tree (`16, 8, 4, 2, 1`) over one 32-lane warp; returns lane 0.
 fn warp_shfl_down_sum(mut lanes: [f32; 32]) -> f32 {
     for off in [16usize, 8, 4, 2, 1] {
         let prev = lanes;
@@ -5874,7 +5488,6 @@ fn warp_shfl_down_sum(mut lanes: [f32; 32]) -> f32 {
     lanes[0]
 }
 
-/// Per-warp `warp_reduce_sum` of 256 thread partials (8 warps).
 fn block256_warp_sums(partials: &[f32; 256]) -> [f32; 8] {
     let mut sums = [0.0f32; 8];
     for (w, sum) in sums.iter_mut().enumerate() {
@@ -5885,8 +5498,6 @@ fn block256_warp_sums(partials: &[f32; 256]) -> [f32; 8] {
     sums
 }
 
-/// 256-thread block sum as done by `warp_reduce_sum` per warp, then a second `warp_reduce_sum`
-/// over `s_red[0..8]` (lanes 8..31 zero) in warp 0.
 fn block256_tree_sum(partials: &[f32; 256]) -> f32 {
     let mut lanes = [0.0f32; 32];
     lanes[..8].copy_from_slice(&block256_warp_sums(partials));
@@ -5895,10 +5506,6 @@ fn block256_tree_sum(partials: &[f32; 256]) -> f32 {
 
 const V14_1_K8192: usize = 8192;
 
-/// Reference for `gemv_nvfp4_fp16x_small_n_k8192_b8_v14_sm120` (grid `(N, 1, 1)`, block 256,
-/// `K = 8192`, `B = 1..=8`): thread `tid` owns weight bytes `[16 tid, 16 tid + 16)` (NVFP4 groups
-/// `2 tid` and `2 tid + 1`) and reuses them for every token. Each group is an FP16 even/odd `half2`
-/// chain scaled in F32, then the block reduces with `warp_reduce_sum` twice.
 pub fn gemv_nvfp4_fp16x_small_n_k8192_b8_v14_ref(
     w: &Nvfp4WeightView<'_>,
     x_f32: &[f32],
@@ -5951,32 +5558,21 @@ pub fn gemv_nvfp4_fp16x_small_n_k8192_b8_v14_ref(
     Ok(())
 }
 
-/// Shared-expert gate GEMV fused into `moe_nvfp4_down_shared_gated_reduce_v14_sm120`.
 #[derive(Clone, Copy)]
 pub struct MoeSharedGateWeightV14<'a> {
-    /// `[2048]` BF16 shared-expert gate row.
     pub shared_gate_w: &'a [bf16],
-    /// `[B, 2048]` F32 MoE input hidden state.
     pub x_in: &'a [f32],
 }
 
-/// Input/output buffers for `moe_nvfp4_down_shared_gated_reduce_v14_ref`.
 pub struct MoeDownSharedGatedReduceV14Io<'a> {
     pub topk_ids: &'a [i32],
     pub topk_weights: &'a [f32],
-    /// `[B, 8, 512]` BF16 routed SwiGLU activations.
     pub mid_bf16: &'a [bf16],
-    /// `[B, 512]` F32 shared-expert SwiGLU activations.
     pub shared_mid: &'a [f32],
-    /// Shared-expert gate weights (`None` means gate 1, as with a null `shared_gate_w`).
     pub shared_gate: Option<MoeSharedGateWeightV14<'a>>,
     pub out: &'a mut [f32],
 }
 
-/// Reference for `moe_nvfp4_down_shared_gated_reduce_v14_sm120` (grid `(256, B, 1)`, `B = 1..=16`):
-/// `moe_nvfp4_down_shared_reduce_v14_ref` with the pre-sigmoid shared gate computed in-block as
-/// `dot(shared_gate_w, x_in[tok])`. Thread `tid` owns elements `[8 tid, 8 tid + 8)` (one F32 FMA
-/// chain), each warp reduces with `warp_reduce_sum`, and the 8 warp sums are added in order.
 pub fn moe_nvfp4_down_shared_gated_reduce_v14_ref(
     weights: &MoeNvfp4DirectWeights<'_>,
     shared_down: &Nvfp4WeightView<'_>,
@@ -6013,17 +5609,11 @@ pub fn moe_nvfp4_down_shared_gated_reduce_v14_ref(
     moe_nvfp4_down_shared_reduce_v14_ref(weights, shared_down, batch_size, &mut v14)
 }
 
-/// Layer-1 PLE / Engram weights shared by `fused_ple_engram_layer1_exact_4x2048` and
-/// `fused_ple_engram_layer1_multi_slot_v14_sm120`.
 #[derive(Clone, Copy)]
 pub struct PleEngramLayer1Weights<'a> {
-    /// `[8192]` BF16 Gemma (`1 + w`) query norm.
     pub norm_query: &'a [bf16],
-    /// `[8192]` BF16 Gemma (`1 + w`) key norm.
     pub norm_key: &'a [bf16],
-    /// `[8192]` BF16 Gemma (`1 + w`) norm applied before the conv.
     pub norm_conv: &'a [bf16],
-    /// `[8192, 4]` BF16 causal depthwise conv (kernel 4, dilation 3).
     pub conv_w: &'a [bf16],
     pub eps: f32,
 }
@@ -6031,10 +5621,6 @@ pub struct PleEngramLayer1Weights<'a> {
 const PLE_TOTAL: usize = HC_COUNT * HIDDEN_SIZE;
 const PLE_CONV_STATE_LEN: usize = 9;
 
-/// Reference for `fused_ple_engram_layer1_exact_4x2048` (grid `(4, 1, 1)`, block 256): per stream
-/// and token, Gemma RMSNorm on q and k, signed-sqrt sigmoid gate of `dot / sqrt(2048)`, Gemma RMSNorm
-/// of `gate * v` before the dilated conv on the rolling 9-entry state, and the in-place residual
-/// `hc = q + gated_v + silu(conv)`. Reductions follow the kernel's thread layout (`col = tid + 256 j`).
 pub fn fused_ple_engram_layer1_exact_ref(
     w: &PleEngramLayer1Weights<'_>,
     hc_streams: &mut [f32],
@@ -6121,10 +5707,6 @@ pub fn fused_ple_engram_layer1_exact_ref(
     Ok(())
 }
 
-/// Reference for `fused_ple_engram_layer1_multi_slot_v14_sm120` (grid `(4, C, 1)`, block 256): row
-/// `r` of the `[C, 4, 2048]` / `[C, 2048]` buffers runs the exact single-token Layer-1 PLE body on
-/// its own slot conv state `conv_states[r]` (the device kernel reads `conv_state_ptrs[r]`), so slot
-/// to row assignment can rotate between steps without touching other slots' states.
 pub fn fused_ple_engram_layer1_multi_slot_v14_ref(
     w: &PleEngramLayer1Weights<'_>,
     hc_streams: &mut [f32],
@@ -6153,34 +5735,16 @@ pub fn fused_ple_engram_layer1_multi_slot_v14_ref(
     Ok(())
 }
 
-// ============================================================================
-// V15 (Wave 5A): DFlash2 draft model references (`dflash2_*_v15_sm120`) and the B = 8
-// expert-major MoE parity reference (8 rows / block, chunk-of-4 token reuse).
-// ============================================================================
-
-/// DFlash2 draft query heads.
 pub const DFLASH2_NUM_Q_HEADS: usize = 16;
-/// DFlash2 draft KV heads (GQA group of 8).
 pub const DFLASH2_NUM_KV_HEADS: usize = 2;
-/// DFlash2 draft head dim (full NeoX rotary, `partial_rotary_factor = 1.0`).
 pub const DFLASH2_HEAD_DIM: usize = 128;
-/// DFlash2 BF16 draft KV ring length; slot of position `p` is `p & (DFLASH2_SLIDING_WINDOW - 1)`.
 pub const DFLASH2_SLIDING_WINDOW: usize = 2048;
-/// Row stride of the fused draft `[Q (2048) | K (256) | V (256)]` projection.
 pub const DFLASH2_QKV_STRIDE: usize = (DFLASH2_NUM_Q_HEADS + 2 * DFLASH2_NUM_KV_HEADS) * DFLASH2_HEAD_DIM;
-/// Row stride of the selector top-k outputs (`out_topk_ids` / `out_topk_probs`).
 pub const DFLASH2_TOPK_STRIDE: usize = 32;
 const DFLASH2_CONV_GROUP: usize = 16;
 const DFLASH2_CONV_GROUPS: usize = HIDDEN_SIZE / DFLASH2_CONV_GROUP;
 const DFLASH2_KV_WIDTH: usize = DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM;
 
-/// `DFlashGroupedConv` reference matching `dflash2_grouped_conv_v15_sm120` (`hidden = 2048`,
-/// 2 taps, 128 groups of 16 channels). `prepare` builds the per-token effective depthwise kernel
-/// `k[t][h] = base_kernel[side][t][h] + coeffs_all[b][side][t][h / 16]`; `finish` applies it as a
-/// causal 2-tap conv that never crosses a `block_size` boundary:
-/// `out[b][h] = k[0][h] * x[b][h] + (b % block_size >= 1 ? k[1][h] * x[b - 1][h] : 0)`.
-/// `x` is `[B, 2048]`, `coeffs_all` `[B, 2, 2, 128]`, `base_kernel` `[2, 2, 2048]`; `out` is the
-/// FP32 value the kernel rounds to BF16.
 pub fn dflash2_grouped_conv_ref(
     x: &[bf16],
     coeffs_all: &[bf16],
@@ -6218,17 +5782,12 @@ pub fn dflash2_grouped_conv_ref(
     Ok(())
 }
 
-/// RMSNorm epsilon and NeoX RoPE base shared by the DFlash2 Q/K norm + rotary references.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DFlash2RopeParams {
     pub eps: f32,
     pub rope_theta: f32,
 }
 
-/// Qwen3 head RMSNorm (`weight[d]` directly, not `1 + weight[d]`) followed by exact NeoX full
-/// RoPE at `pos` on one 128-dim head, in place: pairs `(d, d + 64)` rotate by
-/// `pos * rope_theta^(-2 d / 128)`. Matches one block of `dflash2_qk_norm_rope_kv_write_v15_sm120`
-/// before its BF16 store.
 pub fn dflash2_head_norm_rope_ref(
     head: &mut [f32],
     norm_w: &[bf16],
@@ -6254,10 +5813,6 @@ pub fn dflash2_head_norm_rope_ref(
     Ok(())
 }
 
-/// Context write path of `dflash2_qk_norm_rope_kv_write_v15_sm120` (`write_ctx = 1`): token `b`
-/// of `kv` (`[B, 512]` = `[K (2 x 128) | V (2 x 128)]`) lands at ring slot
-/// `(start_pos + b) & 2047`; K is RMSNormed with `k_norm_w` and roped at `start_pos + b`, V is
-/// copied. Both rings are BF16 `[2048, 2, 128]`.
 pub fn dflash2_kv_ring_write_ref(
     kv: &[bf16],
     k_norm_w: &[bf16],
@@ -6289,32 +5844,23 @@ pub fn dflash2_kv_ring_write_ref(
     Ok(())
 }
 
-/// Shape parameters of `dflash2_sliding_attn_ref`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DFlash2SlidingAttnParams {
-    /// Committed context length; block token `b` sits at position `prefix_len + b`.
     pub prefix_len: usize,
-    /// Causal mask inside the block (`kb <= qb`) instead of full block attention.
     pub is_causal: bool,
-    /// Number of split-KV partitions of the ring context (merged by log-sum-exp).
     pub num_splits: usize,
     pub rope: DFlash2RopeParams,
 }
 
-/// Buffers of `dflash2_sliding_attn_ref`.
 pub struct DFlash2SlidingAttnIo<'a> {
-    /// `[B, 2560]` raw draft `[Q | K | V]` projections (pre-norm, pre-rope).
     pub qkv_blk: &'a [bf16],
     pub q_norm_w: &'a [bf16],
     pub k_norm_w: &'a [bf16],
-    /// `[2048, 2, 128]` BF16 rings of normed + roped context K and raw V.
     pub k_ring: &'a [bf16],
     pub v_ring: &'a [bf16],
-    /// `[B, 16, 128]` attention output (FP32 value the kernels round to BF16).
     pub out: &'a mut [f32],
 }
 
-/// Online-softmax FP32 partial of one split (`m`, `l`, unnormalized `acc`).
 struct DFlash2AttnPartial {
     m: f32,
     l: f32,
@@ -6339,12 +5885,6 @@ impl DFlash2AttnPartial {
     }
 }
 
-/// Exact DFlash2 draft attention reference covering `dflash2_qk_norm_rope_kv_write_v15_sm120`
-/// (`write_ctx = 0`, in-place BF16 Q/K norm + NeoX RoPE), `dflash2_attn_sliding_bf16_v15_sm120`
-/// and `dflash2_attn_splitkv_reduce_v15_sm120`: 16 Q / 2 KV heads, head_dim 128, scale
-/// `1 / sqrt(128)`, 2048-token sliding window. Query `qb` at `pos_q = prefix + qb` attends ring
-/// context `[max(0, pos_q - 2047), prefix)` split into `num_splits` equal partitions, plus (in
-/// split 0) block tokens `0..=qb` (causal) or `0..B`; partials merge by log-sum-exp rescaling.
 pub fn dflash2_sliding_attn_ref(
     params: &DFlash2SlidingAttnParams,
     batch: usize,
@@ -6362,7 +5902,6 @@ pub fn dflash2_sliding_attn_ref(
     check_len("v_ring", DFLASH2_SLIDING_WINDOW * DFLASH2_KV_WIDTH, io.v_ring.len())?;
     check_len("out", batch * DFLASH2_NUM_Q_HEADS * HD, io.out.len())?;
 
-    // In-place kernel semantics: normed + roped Q / K are stored back as BF16.
     let heads = DFLASH2_NUM_Q_HEADS + DFLASH2_NUM_KV_HEADS;
     let mut qk = vec![0.0f32; batch * heads * HD];
     for b in 0..batch {
@@ -6419,22 +5958,14 @@ pub fn dflash2_sliding_attn_ref(
     Ok(())
 }
 
-/// Inputs of `dflash2_candidate_selector_walk_ref` (`dflash2_candidate_selector_walk_v15_sm120`).
 pub struct DFlash2SelectorInputs<'a> {
-    /// `[num_steps, cand_stride]` candidate token ids (first `top_k` used).
     pub cand_ids: &'a [i32],
-    /// `[num_steps, cand_stride]` unary candidate logits.
     pub unary_logits: &'a [f32],
-    /// `[num_steps, state_rank]` projected draft hidden states.
     pub proj_hidden: &'a [bf16],
-    /// `[vocab, state_rank]` predecessor codebook.
     pub pred_codebook: &'a [bf16],
-    /// `[vocab, state_rank]` successor codebook.
     pub succ_codebook: &'a [bf16],
     pub anchor_token: i32,
-    /// `d_sample_f32[0]`; `<= 0` selects greedy.
     pub inv_temp: f32,
-    /// `d_rng_u32`: Philox key `(rng[0], rng[1])`, counter `rng[2]`, `rng[3] == 1` forces greedy.
     pub rng: [u32; 4],
     pub num_steps: usize,
     pub top_k: usize,
@@ -6442,25 +5973,14 @@ pub struct DFlash2SelectorInputs<'a> {
     pub state_rank: usize,
 }
 
-/// Outputs of `dflash2_candidate_selector_walk_ref`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DFlash2SelectorOut {
-    /// `[num_steps]` chosen draft tokens.
     pub draft_ids: Vec<i32>,
-    /// `[num_steps, 32]` candidate ids (`-1` past `top_k`).
     pub topk_ids: Vec<i32>,
-    /// `[num_steps, 32]` selection distribution (one-hot when greedy, `0` past `top_k`).
     pub topk_probs: Vec<f32>,
-    /// `[num_steps]` valid entries per step (`top_k`).
     pub topk_lens: Vec<i32>,
 }
 
-/// Exact `CandidateSelector` sequential walk: equivalent to building the full
-/// `[num_steps, top_k, top_k]` pairwise lattice and sampling a path through it, but only scores
-/// the row of the predecessor actually chosen. Step `s` scores candidate `c` as
-/// `unary[s][c] + sum_r pred[prev][r] * proj[s][r] * succ[cand[s][c]][r]` (`prev` = anchor at
-/// step 0, else the previous choice), then picks the argmax (greedy) or samples the
-/// `softmax(score * inv_temp)` with Philox `u = philox_u01(rng[0], rng[1], rng[2], s)`.
 pub fn dflash2_candidate_selector_walk_ref(inp: &DFlash2SelectorInputs<'_>) -> Result<DFlash2SelectorOut> {
     let (steps, k, stride, rank) = (inp.num_steps, inp.top_k, inp.cand_stride, inp.state_rank);
     if steps == 0 || k == 0 || k > DFLASH2_TOPK_STRIDE || k > stride || rank == 0 || rank % 8 != 0 || rank > 1024 {
@@ -6548,7 +6068,6 @@ pub fn dflash2_candidate_selector_walk_ref(inp: &DFlash2SelectorInputs<'_>) -> R
     Ok(out)
 }
 
-/// One NVFP4 16-weight group decoded once to FP16 even / odd lanes (`half2` pairs on the GPU).
 fn fp4_group_to_f16_pairs(w_bytes: &[u8]) -> ([f16; NVFP4_GROUP_SIZE / 2], [f16; NVFP4_GROUP_SIZE / 2]) {
     let mut lo = [f16::ZERO; NVFP4_GROUP_SIZE / 2];
     let mut hi = [f16::ZERO; NVFP4_GROUP_SIZE / 2];
@@ -6559,7 +6078,6 @@ fn fp4_group_to_f16_pairs(w_bytes: &[u8]) -> ([f16; NVFP4_GROUP_SIZE / 2], [f16;
     (lo, hi)
 }
 
-/// FP16x2 chain dot of a pre-decoded group against 16 FP16 activations.
 fn fp16x_pre_decoded_group_dot(w: &([f16; NVFP4_GROUP_SIZE / 2], [f16; NVFP4_GROUP_SIZE / 2]), x_blk: &[f16]) -> f32 {
     let mut a_lo = f16::ZERO;
     let mut a_hi = f16::ZERO;
@@ -6570,11 +6088,6 @@ fn fp16x_pre_decoded_group_dot(w: &([f16; NVFP4_GROUP_SIZE / 2], [f16; NVFP4_GRO
     a_lo.to_f32() + a_hi.to_f32()
 }
 
-/// B = 8 expert-major MoE reference matching the V15 pair
-/// `moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120` (8 rows / block; each weight group is
-/// decoded ONCE per chunk of up to 4 tokens routed to the expert and applied to all of them) and
-/// `moe_nvfp4_down_reduce_expert_major_v15_sm120` (8 rows / block). Per-token arithmetic is the
-/// same as the V13 expert-major references, so `mid_out` and `slot_out` match them.
 pub fn moe_expert_major_v15_parity_ref(
     weights: &MoeNvfp4DirectWeights<'_>,
     groups: &MoeExpertGroupsV13,
@@ -6660,13 +6173,6 @@ pub fn moe_expert_major_v15_parity_ref(
     Ok(())
 }
 
-// ============================================================================
-// V16 (Wave 6A): DFlash2 FP8 GEMV (`dflash2_gemv_fp8_b8_v16_sm120`), B = 8 shortlist lm_head
-// Top-K (`gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120`) and the BF16-slot MoE reducer
-// (`moe_reduce_8slots_shared_bf16_v16_sm120`).
-// ============================================================================
-
-/// Shape of `dflash2_gemv_fp8_b8_ref`: `Y[batch, n] (+)= row_scale[n] * (W_fp8[n, k] . X[batch, k])`.
 #[derive(Debug, Clone, Copy)]
 pub struct DFlash2GemvFp8Params {
     pub n: usize,
@@ -6691,8 +6197,6 @@ fn check_fp8_gemv_shape(n: usize, k: usize) -> Result<()> {
     Ok(())
 }
 
-/// Per-row FP8 E4M3 quantization of a BF16 `[n, k]` weight: `row_scale[r] = amax(row) / 448`
-/// and `W_fp8[r, i] = e4m3(W[r, i] / row_scale[r])` (all-zero rows store zeros with scale 1).
 pub fn quantize_bf16_to_fp8_e4m3_rowwise_ref(w: &[bf16], n: usize, k: usize) -> Result<(Vec<u8>, Vec<f32>)> {
     check_fp8_gemv_shape(n, k)?;
     check_len("w", n * k, w.len())?;
@@ -6708,9 +6212,6 @@ pub fn quantize_bf16_to_fp8_e4m3_rowwise_ref(w: &[bf16], n: usize, k: usize) -> 
     Ok((w_fp8, row_scale))
 }
 
-/// CPU reference of `dflash2_gemv_fp8_b8_v16_sm120` for `1 <= batch <= 8`:
-/// `val = row_scale[r] * sum_i e4m3(W[r, i]) * X[b, i]` in FP32, then
-/// `Y[b, r] = bf16(Y[b, r] + val)` when `add_residual`, else `bf16(val)`.
 pub fn dflash2_gemv_fp8_b8_ref(
     w_fp8: &[u8],
     row_scale: &[f32],
@@ -6741,10 +6242,6 @@ pub fn dflash2_gemv_fp8_b8_ref(
     Ok(())
 }
 
-/// CPU reference of `gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120` (Block = 256, 8 warps):
-/// block `blk` warp `w` scores shortlist entries `idx = blk * 8 + w (+ num_partials * 8)...`
-/// for every token, and `partial_vals/ids[b, blk, 0..top_k]` hold that block's descending Top-K
-/// with the GLOBAL vocab id `shortlist_ids[idx]` (empty slots: `-inf` / `-1`).
 pub fn shortlist_lmhead_topk_b8_ref(
     lm_head: &Nvfp4Matrix,
     x_f32: &[f32],
@@ -6796,8 +6293,6 @@ pub fn shortlist_lmhead_topk_b8_ref(
     Ok((partial_vals, partial_ids))
 }
 
-/// CPU reference of `moe_reduce_8slots_shared_bf16_v16_sm120`: FP32 fixed-order sum of the 8
-/// BF16 slots, `out[b, col] = fma(sigmoid(shared_gate[b]) or 1, shared_out[b, col], sum)`.
 pub fn moe_bf16slot_reduce_ref(
     slot_out_bf: &[bf16],
     shared_out: &[f32],
@@ -6810,23 +6305,9 @@ pub fn moe_bf16slot_reduce_ref(
     moe_reduce_8slots_shared_f32_v13_ref(&slot_f32, shared_out, shared_gate, batch_size, out)
 }
 
-// ============================================================================
-// V17 (Wave 7A): Tensor Core `mma.sync.aligned.m16n8k16` GEMVs for B = 1..=8 tokens.
-// One block = 16 output rows (MMA `M`) x up to 8 tokens (MMA `N`); 4 warps split `K` into
-// 64-wide chunks `c = warp, warp + 4, ...`; each chunk is 4 MMAs of `K = 16`. For NVFP4 every MMA
-// is exactly one block-16 scale group, so each FP32 MMA result is scaled per row in FP32:
-// `acc_w = fma(dot16(group), scale, acc_w)`, and the 4 warp partials are summed in warp order.
-// The 16 FP4 x FP16 (or FP8 x BF16) products of one MMA are exact in FP32; their FP32 sum is
-// modelled here in ascending `k` order.
-// ============================================================================
-
-/// Rows per block (`M` of `m16n8k16`) in the V17 Tensor Core GEMVs.
 pub const V17_TC_ROWS: usize = 16;
-/// `K` elements per warp chunk (4 MMAs of `K = 16`) in the V17 Tensor Core GEMVs.
 pub const V17_TC_K_CHUNK: usize = 64;
-/// Warps per block splitting `K` in the V17 Tensor Core GEMVs.
 pub const V17_TC_WARPS: usize = 4;
-/// FP16 staging bound for the shared expert `sh_mid` in `fused_top8_and_shared_down_v17_sm120`.
 pub const V17_SH_MID_FP16_BOUND: f32 = 16384.0;
 
 fn check_v17_tc_shape(name: &'static str, n: usize, k: usize, batch: usize) -> Result<()> {
@@ -6839,8 +6320,6 @@ fn check_v17_tc_shape(name: &'static str, n: usize, k: usize, batch: usize) -> R
     Ok(())
 }
 
-/// One row of the V17 NVFP4 Tensor Core GEMV against FP16-rounded activations `x_h` (`len K`),
-/// before the tensor scale: per-warp FP32 group accumulation, then `((w0 + w1) + w2) + w3`.
 fn nvfp4_tc_row_v17(w_row: &[u8], s_row: &[u8], x_h: &[f32]) -> f32 {
     let mut warp_acc = [0.0f32; V17_TC_WARPS];
     for (g, (w_grp, &sc_raw)) in w_row.chunks_exact(NVFP4_GROUP_SIZE / 2).zip(s_row).enumerate() {
@@ -6856,10 +6335,6 @@ fn nvfp4_tc_row_v17(w_row: &[u8], s_row: &[u8], x_h: &[f32]) -> f32 {
     ((warp_acc[0] + warp_acc[1]) + warp_acc[2]) + warp_acc[3]
 }
 
-/// CPU reference of `gemv_nvfp4_tc_b8_v17_sm120` (also the projection core of
-/// `fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120` and `fused_qkv_proj_3way_tc_b8_v17_sm120`):
-/// `Y[b, n] = tensor_scale * sum_g scale[n, g] * dot16(W[n, g], fp16(X[b, g]))` with the
-/// m16n8k16 per-warp FP32 accumulation order. Requires `N % 16 == 0`, `K % 64 == 0`, `1 <= B <= 8`.
 pub fn gemv_nvfp4_tc_b8_v17_ref(
     w: &Nvfp4WeightView<'_>,
     x_f32: &[f32],
@@ -6884,10 +6359,6 @@ pub fn gemv_nvfp4_tc_b8_v17_ref(
     Ok(())
 }
 
-/// CPU reference of `fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120`: `qkv` and `z` through the V17
-/// Tensor Core projection, `a` / `b` as the exact F32 BF16 dot products, then the same 4-tap
-/// causal `conv1d + SiLU`, `conv_state` roll and `t < B - 1` checkpoints as
-/// `fused_gdn_in_proj_4way_conv_ref`.
 pub fn fused_gdn_in_proj_4way_conv_tc_b8_v17_ref(
     weights: &GdnInProj4WayWeights<'_>,
     x_f32: &[f32],
@@ -6911,7 +6382,6 @@ pub fn fused_gdn_in_proj_4way_conv_tc_b8_v17_ref(
     Ok(())
 }
 
-/// CPU reference of `fused_qkv_proj_3way_tc_b8_v17_sm120`: three V17 Tensor Core projections.
 pub fn fused_qkv_proj_3way_tc_b8_v17_ref(
     weights: &QkvProj3WayWeights<'_>,
     x_f32: &[f32],
@@ -6931,10 +6401,6 @@ pub fn fused_qkv_proj_3way_tc_b8_v17_ref(
     Ok(())
 }
 
-/// CPU reference of `hc_down_nvfp4_k8192_b8_v17_sm120` (2 rows per block, X read once for both):
-/// every row keeps the exact per-thread FP16 chain and block reduction of
-/// `gemv_nvfp4_fp16x_small_n_k8192_b8_v14_sm120`, so it is bit-identical to the V14 reference.
-/// Requires an even `N`.
 pub fn hc_down_nvfp4_k8192_b8_v17_ref(
     w: &Nvfp4WeightView<'_>,
     x_f32: &[f32],
@@ -6950,11 +6416,6 @@ pub fn hc_down_nvfp4_k8192_b8_v17_ref(
     gemv_nvfp4_fp16x_small_n_k8192_b8_v14_ref(w, x_f32, batch_size, y_out)
 }
 
-/// CPU reference of `dflash2_gemv_fp8_tc_b8_v17_sm120` (`mma.sync m16n8k16 .bf16`, FP32
-/// accumulation across all `K`): warp `w` sums `e4m3(W[r, i]) * X[b, i]` over its 64-wide chunks
-/// `c = w, w + 4, ...`, the 4 partials are added in warp order, scaled by `row_scale[r]` and
-/// stored as BF16 (`Y[b, r] = bf16(Y[b, r] + val)` when `add_residual`).
-/// Requires `N % 16 == 0`, `K % 64 == 0`, `1 <= B <= 8`.
 pub fn dflash2_gemv_fp8_tc_b8_v17_ref(
     w_fp8: &[u8],
     row_scale: &[f32],
@@ -6991,12 +6452,6 @@ pub fn dflash2_gemv_fp8_tc_b8_v17_ref(
     Ok(())
 }
 
-/// CPU reference of `fused_top8_and_shared_down_v17_sm120` for `B = 1..=8`:
-///   - router: softmax + 8-step lowest-index-tie argmax + renormalisation
-///     (`moe_router_top8_256_fast_ref`);
-///   - shared expert down (`[2048, 512]` NVFP4) through the V17 Tensor Core projection on
-///     `fp16(sh_mid * inv_mid_sc)` with `mid_sc = max|sh_mid| / 16384` when `max|sh_mid| > 16384`
-///     (else 1), times `sigmoid(gate_w . x_in) * down_ts * mid_sc`.
 pub fn fused_top8_and_shared_down_v17_ref(
     router_logits: &[f32],
     down_proj: &Nvfp4WeightView<'_>,
@@ -7019,8 +6474,6 @@ pub fn fused_top8_and_shared_down_v17_ref(
     top8_and_shared_down_tc_core(router_logits, down_proj, &gate_scalar, sh_mid, batch_size, out)
 }
 
-/// Router top-8 plus the V17 Tensor Core shared-expert down projection, gated per token by
-/// `gate_scalar[tok]` (shared by `fused_top8_and_shared_down_v17_ref` and `_v18_ref`).
 fn top8_and_shared_down_tc_core(
     router_logits: &[f32],
     down_proj: &Nvfp4WeightView<'_>,
@@ -7070,21 +6523,8 @@ fn top8_and_shared_down_tc_core(
     Ok(())
 }
 
-// ============================================================================
-// V18 (Wave 8A): Tensor Core `m16n8k16` split-K hc.down, hc.up mix, router + shared gate/up,
-// top-8 + shared down on a precomputed gate scalar, DFlash2 BF16 GEMV and lm_head Top-K.
-// Every NVFP4 projection reuses the V17 per-warp FP32 group accumulation
-// (`nvfp4_tc_row_v17`), so the references below only model what changes around it.
-// ============================================================================
-
-/// K splits (`blockIdx.y`) of `hc_down_nvfp4_tc_splitk_v18_sm120`.
 pub const V18_HC_DOWN_SPLITS: usize = 8;
 
-/// CPU reference of `hc_down_nvfp4_tc_splitk_v18_sm120`: split `s` of `K / 8` columns runs the
-/// V17 Tensor Core tile (4 warps over its local 64-wide chunks, warp partials summed in warp
-/// order) into an FP32 partial; the last arriving split sums the 8 partials in split order
-/// `((p0 + p1) + ...) + p7` and multiplies by the tensor scale once.
-/// Requires `N % 16 == 0`, `K % 512 == 0`, `1 <= B <= 8`.
 pub fn hc_down_nvfp4_tc_splitk_v18_ref(
     w: &Nvfp4WeightView<'_>,
     x_f32: &[f32],
@@ -7126,11 +6566,6 @@ pub fn hc_down_nvfp4_tc_splitk_v18_ref(
     Ok(())
 }
 
-/// CPU reference of `fused_hc_up_mix_tc_b8_v18_sm120` (same semantics as
-/// `fused_hc_up_mix_nvfp4_v7_sm120`): `x_h = fp16(silu(0.25 * hc_low))`, stream `s` row
-/// `s * 2048 + col` through the V17 Tensor Core tile, `gate_s = sigmoid(dot * tensor_scale)`,
-/// `out = 0.25 * fma(gate_3, n_3, fma(gate_2, n_2, fma(gate_1, n_1, gate_0 * n_0)))` and the
-/// optional FP16 copy of `out`.
 pub fn fused_hc_up_mix_tc_b8_v18_ref(
     up_proj: &Nvfp4WeightView<'_>,
     hc_low: &[f32],
@@ -7185,22 +6620,11 @@ pub fn fused_hc_up_mix_tc_b8_v18_ref(
     Ok(())
 }
 
-/// BF16 split of an FP32 activation for the V18 router MMA: `x = hi + lo + O(2^-16 |x|)` with
-/// `hi = bf16(x)` and `lo = bf16(x - hi)`, so the BF16 Tensor Core keeps ~16 mantissa bits.
 pub fn bf16_hi_lo_split_v18(x: f32) -> (bf16, bf16) {
     let hi = bf16::from_f32(x);
     (hi, bf16::from_f32(x - hi.to_f32()))
 }
 
-/// CPU reference of `fused_router_and_shared_gate_up_tc_b8_v18_sm120` for `1 <= B <= 8`:
-///   - `router_logits[b, e]`: BF16 `W_router[e]` against `bf16_hi_lo_split_v18(x_f32[b])` on the
-///     BF16 Tensor Core (FP32 accumulation, warp `w` owns chunks `c = w, w + 4, ...`, warp
-///     partials summed in warp order);
-///   - `sh_mid[b, n] = silu(g * sh_gate_ts) * (u * sh_up_ts)` with `g` / `u` the V17 Tensor Core
-///     NVFP4 dots on `fp16(x_f32[b])`;
-///   - `sh_gate_scalar[b] = sigmoid(sh_gate_w . x_f32[b])` in FP32.
-///
-/// Requires `N_sh % 16 == 0` and `K % 64 == 0`.
 pub fn fused_router_and_shared_gate_up_tc_b8_v18_ref(
     weights: &RouterSharedGateUpWeights<'_>,
     sh_gate_w: &[bf16],
@@ -7267,10 +6691,6 @@ pub fn fused_router_and_shared_gate_up_tc_b8_v18_ref(
     Ok(())
 }
 
-/// CPU reference of `fused_top8_and_shared_down_v18_sm120`: identical to
-/// `fused_top8_and_shared_down_v17_ref` except the shared-expert gate is the precomputed
-/// `sh_gate_scalar[b]` (written by `fused_router_and_shared_gate_up_tc_b8_v18_sm120`), so
-/// `shared_out[b] = sh_gate_scalar[b] * down_ts * mid_sc * tc_dot(fp16(sh_mid[b] * inv_mid_sc))`.
 pub fn fused_top8_and_shared_down_v18_ref(
     router_logits: &[f32],
     down_proj: &Nvfp4WeightView<'_>,
@@ -7282,11 +6702,6 @@ pub fn fused_top8_and_shared_down_v18_ref(
     top8_and_shared_down_tc_core(router_logits, down_proj, sh_gate_scalar, sh_mid, batch_size, out)
 }
 
-/// CPU reference of `dflash2_gemv_bf16_tc_b8_v18_sm120` (same ABI and semantics as
-/// `dflash2_gemv_bf16_b8_v15_sm120`) on the BF16 Tensor Core: warp `w` sums `W[r, i] * X[b, i]` in
-/// FP32 over its 64-wide chunks `c = w, w + 4, ...`, the 4 partials are added in warp order and
-/// stored as BF16 (`Y[b, r] = bf16(Y[b, r] + val)` when `add_residual`).
-/// Requires `N % 16 == 0`, `K % 64 == 0`, `1 <= B <= 8`.
 pub fn dflash2_gemv_bf16_tc_b8_v18_ref(w: &[bf16], x: &[bf16], y: &mut [bf16], params: &DFlash2GemvFp8Params) -> Result<()> {
     let DFlash2GemvFp8Params { n, k, batch, add_residual } = *params;
     check_v17_tc_shape("dflash2_gemv_bf16_tc_b8_v18", n, k, batch)?;
@@ -7315,10 +6730,6 @@ pub fn dflash2_gemv_bf16_tc_b8_v18_ref(w: &[bf16], x: &[bf16], y: &mut [bf16], p
     Ok(())
 }
 
-/// Shared Stage-1 Top-K of the V18 Tensor Core lm_head kernels: block `blk` owns the 16-entry
-/// tiles `t = blk, blk + num_partials, ...` of `0..len`; entry `idx` scores row `row_of(idx)` with
-/// the V17 Tensor Core dot times the tensor scale. `partial_vals/ids[b, blk, 0..top_k]` hold the
-/// block's descending Top-`min(top_k, 32)` (ties: lowest id), empty slots `-inf` / `-1`.
 fn lmhead_topk_tc_v18_core(
     lm_head: &Nvfp4Matrix,
     x_f32: &[f32],
@@ -7369,9 +6780,6 @@ fn lmhead_topk_tc_v18_core(
     Ok((partial_vals, partial_ids))
 }
 
-/// CPU reference of `gemv_nvfp4_lmhead_topk_tc_b8_v18_sm120` (same ABI and partial layout as
-/// `gemv_nvfp4_lmhead_topk_batched_sm120`): persistent block `blk` scores the 16-row tiles
-/// `t = blk, blk + num_partials, ...` of the vocab. Requires `vocab % 16 == 0`, `K % 64 == 0`.
 pub fn gemv_nvfp4_lmhead_topk_tc_b8_v18_ref(
     lm_head: &Nvfp4Matrix,
     x_f32: &[f32],
@@ -7388,10 +6796,6 @@ pub fn gemv_nvfp4_lmhead_topk_tc_b8_v18_ref(
     lmhead_topk_tc_v18_core(lm_head, x_f32, batch_size, lm_head.rows, |row| row, top_k, num_partials)
 }
 
-/// CPU reference of `gemv_nvfp4_shortlist_lmhead_topk_tc_b8_v18_sm120` (same ABI and partial
-/// layout as `gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120`): persistent block `blk` scores the
-/// 16-entry shortlist tiles `t = blk, blk + num_partials, ...` (the last tile may be partial)
-/// with the GLOBAL vocab id `shortlist_ids[idx]`.
 pub fn gemv_nvfp4_shortlist_lmhead_topk_tc_b8_v18_ref(
     lm_head: &Nvfp4Matrix,
     x_f32: &[f32],
@@ -7418,17 +6822,6 @@ pub fn gemv_nvfp4_shortlist_lmhead_topk_tc_b8_v18_ref(
     )
 }
 
-// ============================================================================
-// V19 (Wave 9A): router + expert groups + shared down in one launch, atomic MoE down onto the
-// pre-seeded shared output, GDN a / b on the BF16 hi/lo Tensor Core, lm_head fast stochastic
-// Top-K (parallel per-token warp merge), DFlash2 NVFP4 x BF16 Tensor Core linears and the fused
-// DFlash2 grouped conv + RMSNorm.
-// ============================================================================
-
-/// CPU reference of `fused_top8_groups_and_shared_down_v19_sm120`: the
-/// `fused_top8_and_shared_down_v18_ref` router and shared-expert down projection (written to
-/// `out.shared_out`, the kernel's `block_out` seed), plus the `moe_build_expert_groups_v13_ref`
-/// map of the selected ids, which block 0 builds from the same SMEM ids.
 pub fn fused_top8_groups_and_shared_down_v19_ref(
     router_logits: &[f32],
     down_proj: &Nvfp4WeightView<'_>,
@@ -7441,10 +6834,6 @@ pub fn fused_top8_groups_and_shared_down_v19_ref(
     moe_build_expert_groups_v13_ref(out.topk_ids, batch_size)
 }
 
-/// CPU reference of `moe_nvfp4_down_atomic_v19_sm120`: every routed entry `ent = tok * 8 + slot`
-/// adds its FP32 `dot * topk_weight * down_ts[e]` (the `moe_nvfp4_down_reduce_expert_major_v13_ref`
-/// slot value, no BF16 rounding) onto `block_out[tok]`, which holds the gated shared-expert output
-/// on entry. The GPU adds with `atomicAdd` in arbitrary order; this models group order.
 pub fn moe_nvfp4_down_atomic_v19_ref(
     weights: &MoeNvfp4DirectWeights<'_>,
     groups: &MoeExpertGroupsV13,
@@ -7468,9 +6857,6 @@ pub fn moe_nvfp4_down_atomic_v19_ref(
     Ok(())
 }
 
-/// One BF16 row against the hi / lo BF16 split of an FP32 activation on the BF16 Tensor Core:
-/// warp `w` accumulates `w * hi + w * lo` in FP32 over its 64-wide chunks `c = w, w + 4, ...`, the
-/// 4 warp partials are summed in warp order (the V18 router tile).
 fn bf16_hilo_tc_row_v19(w_row: &[bf16], x_split: &[(f32, f32)]) -> f32 {
     let mut warp_acc = [0.0f32; V17_TC_WARPS];
     for (c, (w_chunk, x_chunk)) in w_row
@@ -7487,11 +6873,6 @@ fn bf16_hilo_tc_row_v19(w_row: &[bf16], x_split: &[(f32, f32)]) -> f32 {
     ((warp_acc[0] + warp_acc[1]) + warp_acc[2]) + warp_acc[3]
 }
 
-/// CPU reference of `fused_gdn_in_proj_4way_conv_tc_b8_v19_sm120`: identical to
-/// `fused_gdn_in_proj_4way_conv_tc_b8_v17_ref` (qkv / z Tensor Core projections, conv1d + SiLU,
-/// `conv_state` roll and checkpoints) except `y_a` / `y_b` come from 16-row BF16 Tensor Core
-/// tiles against `bf16_hi_lo_split_v18(x_f32)` (~16 mantissa bits of `x`, error `< 2e-5` of the
-/// output scale). Requires `K % 64 == 0`.
 pub fn fused_gdn_in_proj_4way_conv_tc_b8_v19_ref(
     weights: &GdnInProj4WayWeights<'_>,
     x_f32: &[f32],
@@ -7518,15 +6899,8 @@ pub fn fused_gdn_in_proj_4way_conv_tc_b8_v19_ref(
     Ok(())
 }
 
-/// Warps per block of `gemv_nvfp4_lmhead_topk_fast_v19_sm120` (Block = 256 threads).
 pub const V19_LMHEAD_WARPS: usize = 8;
 
-/// CPU reference of `gemv_nvfp4_lmhead_topk_fast_v19_sm120` (same ABI and partial layout as
-/// `gemv_nvfp4_lmhead_topk_batched_sm120`, Block = 256): warp `w` of block `blk` scores rows
-/// `blk * 8 + w + j * 8 * num_partials` (FP16 activations, `nvfp4_gemv` logits) and keeps its
-/// register Top-`eff_k`; warp `b` then sorts token `b`'s 8 lists and merges them with the 8-lane
-/// sorted-cursor merge. `partial_vals/ids[b, blk, 0..top_k]` are descending (ties: lowest id)
-/// with empty slots `-inf` / `-1`.
 pub fn gemv_nvfp4_lmhead_topk_fast_v19_ref(
     lm_head: &Nvfp4Matrix,
     x_f32: &[f32],
@@ -7585,10 +6959,6 @@ pub fn gemv_nvfp4_lmhead_topk_fast_v19_ref(
     Ok((partial_vals, partial_ids))
 }
 
-/// CPU reference of `dflash2_gemv_nvfp4_tc_b8_v19_sm120` (NVFP4 weights x BF16 activations on
-/// `m16n8k16 .bf16`): the V17 per-warp FP32 group accumulation (`nvfp4_tc_row_v17`) on the BF16
-/// values of `x`, times the tensor scale, stored as BF16 (`Y = bf16(Y + val)` in FP32 when
-/// `add_residual`). Requires `N % 16 == 0`, `K % 64 == 0`, `1 <= B <= 8`.
 pub fn dflash2_gemv_nvfp4_tc_b8_v19_ref(
     w: &Nvfp4WeightView<'_>,
     x: &[bf16],
@@ -7615,10 +6985,6 @@ pub fn dflash2_gemv_nvfp4_tc_b8_v19_ref(
     Ok(())
 }
 
-/// CPU reference of `dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_sm120`:
-/// `Y_mid[b, r] = bf16(silu(g) * u)` with `g = gate_ts * dot(W_gate[r], x[b])` and
-/// `u = up_ts * dot(W_up[r], x[b])` from the V17 per-warp FP32 group accumulation on BF16 `x`.
-/// Requires `Inter % 16 == 0`, `K % 64 == 0`, `1 <= B <= 8`.
 pub fn dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_ref(
     gate: &Nvfp4WeightView<'_>,
     up: &Nvfp4WeightView<'_>,
@@ -7654,10 +7020,6 @@ pub fn dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_ref(
     Ok(())
 }
 
-/// CPU reference of `dflash2_rmsnorm_bf16_v15_sm120` (Qwen3 RMSNorm, `weight[h]` directly,
-/// `H <= 2048`): `r = x + residual` in FP32, `residual_out = bf16(r)`, the sum of squares in the
-/// kernel's order (thread `t` chains `h = t + 256 i` with `fma`, xor-butterfly warp sums, warps
-/// added in order), `out = bf16(r * (1 / sqrt(ss / H + eps)) * weight)`. The GPU uses `rsqrtf`.
 #[allow(clippy::too_many_arguments)]
 pub fn dflash2_rmsnorm_bf16_v15_ref(
     x: &[bf16],
@@ -7714,10 +7076,6 @@ pub fn dflash2_rmsnorm_bf16_v15_ref(
     Ok(())
 }
 
-/// CPU reference of `dflash2_grouped_conv_rmsnorm_v19_sm120`: `dflash2_grouped_conv_ref` with
-/// `side = 1` (v15 `[B, 2, 2, 128]` coeffs, `[2, 2, 2048]` base kernel, tap 1 masked at block
-/// starts), rounded to BF16, then `dflash2_rmsnorm_bf16_v15_ref` with the optional residual,
-/// exactly the two-launch sequence the kernel fuses.
 #[allow(clippy::too_many_arguments)]
 pub fn dflash2_grouped_conv_rmsnorm_v19_ref(
     x: &[bf16],
@@ -7737,17 +7095,6 @@ pub fn dflash2_grouped_conv_rmsnorm_v19_ref(
     dflash2_rmsnorm_bf16_v15_ref(&conv_bf, residual, norm_w, batch, HIDDEN_SIZE, eps, out, residual_out)
 }
 
-// ============================================================================
-// V20 (Wave 10A): parallel per-token router blocks with an arrival-counter expert-group build,
-// and the GQA 8:1 m16n8k16 Tensor Core FlashDecoding full attention.
-// ============================================================================
-
-/// Arrival-counter model of `fused_top8_groups_and_shared_down_v20_sm120`: router block
-/// `arrival_order[i]` is the `i`-th to `atomicAdd(router_done, 1)`. The block that reads
-/// `B - 1` is the last one, so it alone builds the expert-group map, and it stores 0 so the
-/// next layer (or CUDA Graph replay) starts from a zeroed counter. Returns that block's index.
-/// A non-zero counter on entry means a previous launch missed its reset: the build would be
-/// skipped or fire before every token's ids are visible, so it is rejected.
 pub fn router_arrival_v20_ref(router_done: &mut u32, batch_size: usize, arrival_order: &[usize]) -> Result<usize> {
     check_v16_b8("batch_size", batch_size)?;
     check_len("arrival_order", batch_size, arrival_order.len())?;
@@ -7779,11 +7126,6 @@ pub fn router_arrival_v20_ref(router_done: &mut u32, batch_size: usize, arrival_
     builder.ok_or_else(|| KernelError::InvalidArgument("no router block built the expert groups".to_string()))
 }
 
-/// CPU reference of `fused_top8_groups_and_shared_down_v20_sm120`: semantics identical to
-/// `fused_top8_groups_and_shared_down_v19_ref` (per-token router blocks run the same softmax /
-/// 8-step argmax / renormalisation, the shared down tiles are unchanged), with the group map
-/// built by the last arriving router block of `router_arrival_v20_ref`, which resets
-/// `router_done` to 0.
 pub fn fused_top8_groups_and_shared_down_v20_ref(
     router_logits: &[f32],
     down_proj: &Nvfp4WeightView<'_>,
@@ -7798,11 +7140,6 @@ pub fn fused_top8_groups_and_shared_down_v20_ref(
     fused_top8_groups_and_shared_down_v19_ref(router_logits, down_proj, sh_gate_scalar, sh_mid, batch_size, out)
 }
 
-/// PTX semantics of `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` with `C = 0`, from the
-/// per-lane fragments (lane `l`, `g = l >> 2`, `t = l & 3`, low half = lower index):
-/// `a0 = A[g][2t..]`, `a1 = A[g+8][2t..]`, `a2 = A[g][2t+8..]`, `a3 = A[g+8][2t+8..]`,
-/// `b0 = B[2t..][g]`, `b1 = B[2t+8..][g]`; returns `d0, d1 = D[g][2t, 2t+1]`,
-/// `d2, d3 = D[g+8][2t, 2t+1]` with `D = A . B` summed in FP32.
 pub fn mma_m16n8k16_f16_emulate_v20(a: &[[u32; 4]; 32], b: &[[u32; 2]; 32]) -> [[f32; 4]; 32] {
     let lo = |x: u32| f16::from_bits(x as u16).to_f32();
     let hi = |x: u32| f16::from_bits((x >> 16) as u16).to_f32();
@@ -7837,27 +7174,11 @@ pub fn mma_m16n8k16_f16_emulate_v20(a: &[[u32; 4]; 32], b: &[[u32; 2]; 32]) -> [
 const V20_ATTN_TILE: usize = 16;
 const V20_FP16_Q_LIMIT: f32 = 16384.0;
 
-/// The kernel's 8-lane butterfly sum (`xor 1, 2, 4`) of `p[2L] + p[2L + 1]` held by lane `L`.
 fn v20_tree8(p: &[f32; V20_ATTN_TILE]) -> f32 {
     let l: [f32; 8] = std::array::from_fn(|i| p[2 * i] + p[2 * i + 1]);
     ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]))
 }
 
-/// CPU reference of `full_attn_decode_fp8_tc_b8_v20_sm120` (+ `full_attn_splitkv_reduce_fp16_d256`
-/// when `num_splits > 1`), the GQA 8:1 m16n8k16 Tensor Core FlashDecoding kernel with the ABI of
-/// `fused_full_attn_decode_fp8_d256_batched_devpos`. `io.q` is the unscaled query; the kernel's
-/// `q_rot` is `q * params.scale`.
-///
-/// Per block `(kvh, split, tok_pair)` the 16 MMA rows are `m -> (tok = 2 * tok_pair + m / 8,
-/// qh = 8 * kvh + m % 8)`; the split range is cut from `max_kv_len = start_pos + 1 +
-/// min(2 * tok_pair + 1, B - 1)` and each row masks to its own causal length
-/// `start_pos + 1 + tok`. Numerics:
-/// - `q_rot` rows are staged as FP16 `q_rot * inv` with `q_sc = qmax / 16384` (`inv = 16384 / qmax`)
-///   when `qmax > 16384`, else 1; raw FP8 K / V bytes are exact in FP16.
-/// - `score[m][j] = (sum_w dot_w) * q_sc[m] * k_scale[j]`, `dot_w` the FP32 dot over the 64-wide
-///   column chunk of warp `w`, warps added in order.
-/// - Online softmax per 16-position tile; `p * v_scale` is stored as FP16 normalised by its row
-///   max `pv_max`, and the FP32 `P . V` tile is accumulated as `o = tile * pv_max + o * alpha`.
 pub fn full_attn_decode_fp8_tc_b8_v20_ref(
     params: &Fp8KvAttnParams,
     num_splits: usize,
@@ -7896,7 +7217,6 @@ pub fn full_attn_decode_fp8_tc_b8_v20_ref(
     for tok_pair in 0..batch.div_ceil(2) {
         let max_kv_len = seq + 1 + (2 * tok_pair + 1).min(batch - 1);
         for kvh in 0..KVH {
-            // Stage the 16 FP16 query rows.
             let mut q_h = vec![[0.0f32; HD]; 16];
             let mut q_sc = [1.0f32; 16];
             let mut row_len = [0usize; 16];
@@ -8048,28 +7368,14 @@ pub fn full_attn_decode_fp8_tc_b8_v20_ref(
     Ok(())
 }
 
-// ============================================================================
-// V21 (Wave 11A): target hc.down + hc.up mix in one launch, DFlash2 GQA 8:1 BF16 Tensor Core
-// sliding attention, the 256-thread L2::evict_last shortlist lm_head and the DFlash2
-// conv_proj GEMV + grouped conv fused through a last-block arrival counter.
-// ============================================================================
-
-/// Counters of `fused_hc_down_up_mix_tc_b8_v21_sm120`: `[0, 16)` per-row-tile split arrivals,
-/// `[16]` closed row tiles (the grid barrier), `[17]` blocks past the barrier.
 pub const V21_HC_DONE_COUNTERS: usize = 18;
-/// Blocks of `fused_hc_down_up_mix_tc_b8_v21_sm120` (16 row tiles x 8 K splits = 128 col tiles).
 pub const V21_HC_BLOCKS: usize = 128;
 const V21_HC_TILES: usize = 16;
 
-/// Outputs and counters of `fused_hc_down_up_mix_tc_b8_v21_ref`.
 pub struct HcDownUpMixV21Io<'a> {
-    /// `[B, 256]` FP16 `silu(0.25 * hc_down)` (the kernel's phase-1 -> phase-2 hand-off).
     pub x_low_fp16: &'a mut [f16],
-    /// `[B, 2048]` mixed hidden state.
     pub x_out: &'a mut [f32],
-    /// Optional `[B, 2048]` FP16 copy of `x_out`.
     pub x_out_fp16: Option<&'a mut [f16]>,
-    /// `done_u32[18]`, zero on entry and on exit.
     pub done_u32: &'a mut [u32; V21_HC_DONE_COUNTERS],
 }
 
@@ -8084,11 +7390,6 @@ fn check_v21_permutation(name: &str, n: usize, order: &[usize]) -> Result<()> {
     Ok(())
 }
 
-/// Generic last-block arrival counter (`dflash2_conv_proj_and_grouped_conv_v21_sm120`'s
-/// `conv_done`): block `arrival_order[i]` is the `i`-th to `atomicAdd(counter, 1)`; the block that
-/// reads `num_blocks - 1` runs the tail and stores 0, so the next launch (or CUDA Graph replay)
-/// starts from a zeroed counter. Returns that block. A non-zero counter on entry (a missed reset)
-/// is rejected.
 pub fn arrival_counter_v21_ref(counter: &mut u32, num_blocks: usize, arrival_order: &[usize]) -> Result<usize> {
     if num_blocks == 0 {
         return Err(KernelError::InvalidArgument("arrival_counter_v21: num_blocks must be > 0".to_string()));
@@ -8109,12 +7410,6 @@ pub fn arrival_counter_v21_ref(counter: &mut u32, num_blocks: usize, arrival_ord
     tail.ok_or_else(|| KernelError::InvalidArgument("no block ran the arrival tail".to_string()))
 }
 
-/// Counter model of `fused_hc_down_up_mix_tc_b8_v21_sm120` for the 128 blocks finishing their
-/// phase-1 split in `arrival_order` (and leaving the grid barrier in the same order):
-/// block `blk` (row tile `blk & 15`) bumps `done[tile]`; the one reading 7 writes the tile's
-/// `x_low`, re-arms `done[tile] = 0` and bumps `done[16]`. Every block waits for `done[16] == 16`,
-/// stages `x_low`, then bumps `done[17]`; the one reading 127 resets `done[16]` and `done[17]`.
-/// Returns the closing block of each row tile. Stale (non-zero) counters on entry are rejected.
 pub fn hc_down_up_arrival_v21_ref(done: &mut [u32; V21_HC_DONE_COUNTERS], arrival_order: &[usize]) -> Result<[usize; V21_HC_TILES]> {
     check_v21_permutation("hc_down_up_arrival_v21", V21_HC_BLOCKS, arrival_order)?;
     if done.iter().any(|&c| c != 0) {
@@ -8146,11 +7441,6 @@ pub fn hc_down_up_arrival_v21_ref(done: &mut [u32; V21_HC_DONE_COUNTERS], arriva
     Ok(closers)
 }
 
-/// CPU reference of `fused_hc_down_up_mix_tc_b8_v21_sm120`: phase 1 is
-/// `hc_down_nvfp4_tc_splitk_v18_ref` (split order, one tensor-scale multiply), handed over as
-/// `x_low_fp16 = fp16(silu(0.25 * hc_down))`; phase 2 is `fused_hc_up_mix_tc_b8_v18_ref` on the
-/// same FP32 `hc_down` (it rounds `silu(0.25 x)` to FP16 identically), so `x_out` / `x_out_fp16`
-/// are bit-identical to the two V18 launches. The counters follow `hc_down_up_arrival_v21_ref`.
 pub fn fused_hc_down_up_mix_tc_b8_v21_ref(
     down_proj: &Nvfp4WeightView<'_>,
     x_f32: &[f32],
@@ -8181,21 +7471,16 @@ pub fn fused_hc_down_up_mix_tc_b8_v21_ref(
     fused_hc_up_mix_tc_b8_v18_ref(up_proj, &hc_low, hc_normed, batch_size, io.x_out, io.x_out_fp16.as_deref_mut())
 }
 
-/// Shape of `dflash2_attn_sliding_bf16_tc_b8_v21_ref`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DFlash2AttnTcV21Params {
-    /// Committed context length; block token `b` sits at position `prefix_len + b`.
     pub prefix_len: usize,
     pub num_splits: usize,
     pub is_causal: bool,
-    /// Block tokens; the kernel derives `B = 2 * gridDim.z`, so it must be even (2, 4, 6, 8).
     pub batch: usize,
 }
 
-/// FP32 split partials (V15 layout `(qb * 16 + qh) * num_splits + split`) and the reduced output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DFlash2AttnTcV21Out {
-    /// `[B, 16, 128]` FP32 value the kernel (num_splits == 1) or the V15 reduce rounds to BF16.
     pub out: Vec<f32>,
     pub partial_out: Vec<f32>,
     pub partial_m: Vec<f32>,
@@ -8204,25 +7489,13 @@ pub struct DFlash2AttnTcV21Out {
 
 const V21_ATTN_TILE: usize = 16;
 
-/// Source of one key of a V21 attention tile.
 #[derive(Clone, Copy)]
 enum V21AttnKey {
-    /// Ring context at this absolute position.
     Ctx(usize),
-    /// In-flight block token `kb`.
     Blk(usize),
-    /// Tile padding (zero K / V).
     Pad,
 }
 
-/// CPU reference of `dflash2_attn_sliding_bf16_tc_b8_v21_sm120` (+ `dflash2_attn_splitkv_reduce_v15_sm120`)
-/// on the in-place normed + roped BF16 `qkv_blk`. Block `(kvh, split, tok_pair)` owns the 16 MMA
-/// rows `m -> (qb = 2 tok_pair + m / 8, qh = 8 kvh + m % 8)`; its split range is cut from the
-/// union window of `tok0 = 2 tok_pair` (`[max(0, prefix + tok0 - 2047), prefix)`), split 0 also
-/// walks the `B` block keys, and each row masks to its own window / causal limit. Per 16-key tile:
-/// FP32 `score = (q . k) / sqrt(128)`, masked keys `-inf`, online softmax from `m = -1e30`,
-/// `p` rounded to BF16 for both `l` and the `P . V` accumulation. Empty rows keep
-/// `(m, l, acc) = (-1e30, 0, 0)`.
 pub fn dflash2_attn_sliding_bf16_tc_b8_v21_ref(
     params: &DFlash2AttnTcV21Params,
     qkv_blk: &[bf16],
@@ -8336,13 +7609,6 @@ pub fn dflash2_attn_sliding_bf16_tc_b8_v21_ref(
     Ok(DFlash2AttnTcV21Out { out, partial_out: po, partial_m: pm, partial_l: pl })
 }
 
-/// CPU reference of `gemv_nvfp4_shortlist_lmhead_topk_fast_v21_sm120` (ABI and partial layout of
-/// `gemv_nvfp4_shortlist_lmhead_topk_tc_b8_v18_sm120`, Block = 256): warp `w` of block `blk` scores
-/// shortlist entries `idx = blk * 8 + w + j * 8 * num_partials` (FP16 activations, `nvfp4_gemv`
-/// logits of row `shortlist_ids[idx]`, reported with that GLOBAL vocab id) and keeps its register
-/// Top-`eff_k`; warp `b` then merges token `b`'s 8 sorted lists exactly like
-/// `gemv_nvfp4_lmhead_topk_fast_v19_ref`. Requires `K % 32 == 0` and `K <= 2048` (X is staged in
-/// 32 KiB of SMEM).
 pub fn gemv_nvfp4_shortlist_lmhead_topk_fast_v21_ref(
     lm_head: &Nvfp4Matrix,
     x_f32: &[f32],
@@ -8407,23 +7673,14 @@ pub fn gemv_nvfp4_shortlist_lmhead_topk_fast_v21_ref(
     Ok((partial_vals, partial_ids))
 }
 
-/// Blocks of `dflash2_conv_proj_and_grouped_conv_v21_sm120` (`conv_proj` N = 512 / 16 rows).
 pub const V21_CONV_PROJ_BLOCKS: usize = 32;
 
-/// Outputs and counter of `dflash2_conv_proj_and_grouped_conv_v21_ref`.
 pub struct DFlash2ConvProjV21Io<'a> {
-    /// `[B, 512]` = `[B, 2 sides, 2 taps, 128 groups]` BF16 coefficients (both sides written).
     pub coeffs_all: &'a mut [bf16],
-    /// `[B, 2048]` BF16 grouped conv output of `side`.
     pub conv_out: &'a mut [bf16],
-    /// `conv_done[1]`, zero on entry and on exit.
     pub conv_done: &'a mut u32,
 }
 
-/// CPU reference of `dflash2_conv_proj_and_grouped_conv_v21_sm120`: the 32 row blocks run
-/// `dflash2_gemv_bf16_tc_b8_v18_ref` (`conv_proj [512, 2048]` -> BF16 `coeffs_all`), the 32nd
-/// arrival on `conv_done` (`arrival_counter_v21_ref`, self-resetting) then applies
-/// `dflash2_grouped_conv_ref` of `side` to the same `X` and BF16 coefficients, stored as BF16.
 pub fn dflash2_conv_proj_and_grouped_conv_v21_ref(
     w_proj: &[bf16],
     x: &[bf16],

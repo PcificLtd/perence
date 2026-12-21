@@ -1,5 +1,3 @@
-//! Live DGX Spark GB10 + Samsung NVMe + Dual-Spark 200 Gbps ConnectX-7 RoCE v2 hardware benchmark.
-
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 

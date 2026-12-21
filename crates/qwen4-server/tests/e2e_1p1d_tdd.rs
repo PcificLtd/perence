@@ -133,7 +133,6 @@ async fn end_to_end_1p1d_layerwise_rdma_turn1_and_turn2_delta_prefix_handoff() {
         .with_rdma_mirror(Arc::clone(&p_kv_buf));
     let mut d_kv_storage = KvCacheStorage::new(kv_cfg.clone()).unwrap();
 
-    // Turn 1: 16 tokens (2 full pages of 8 tokens)
     let turn1_prompt: Vec<u32> = (10..26).collect();
     let req1_id = qwen4_rdma::protocol::RequestId::new("turn-1");
     prefill_engine.submit_request(PrefillRequest {
@@ -148,7 +147,6 @@ async fn end_to_end_1p1d_layerwise_rdma_turn1_and_turn2_delta_prefix_handoff() {
     assert_eq!(active1.bootstrap.negotiation.decode_matched_prefix_pages, 0);
     assert_eq!(active1.bootstrap.negotiation.delta_page_count, 2);
 
-    // Run real Qwen4Model prefill on Spark-1 with layer-wise RDMA export
     let mut seq1 = spark1_model.sequence_from_allocated(
         active1.src_kv_page_ids.clone(),
         active1.src_ssm_slot_id,
@@ -176,7 +174,6 @@ async fn end_to_end_1p1d_layerwise_rdma_turn1_and_turn2_delta_prefix_handoff() {
         assert_eq!(pushed, 2);
     }
 
-    // Export BF16 SSM + conv state into Spark-1's RDMA SSM buffer and push
     {
         let mut ssm_buf = p_ssm_buf.write().unwrap();
         export_ssm_slot_to_buffer(
@@ -193,7 +190,6 @@ async fn end_to_end_1p1d_layerwise_rdma_turn1_and_turn2_delta_prefix_handoff() {
     let completions1 = prefill_engine.poll_transfers(&transport).await.unwrap();
     assert_eq!(completions1.len(), 1);
 
-    // Spark-2 completes transfer, imports KV + SSM from its RDMA buffers, and decodes via DFlash2!
     let ready1 = decode_receiver
         .complete_transfer(completions1[0].clone())
         .unwrap();
@@ -246,7 +242,6 @@ async fn end_to_end_1p1d_layerwise_rdma_turn1_and_turn2_delta_prefix_handoff() {
         .unwrap();
     assert!(!verify1.accepted_tokens.is_empty());
 
-    // Compare Spark-2's first decoded token against single-node local reference!
     let mut local_kv = KvCacheStorage::new(kv_cfg.clone()).unwrap();
     let mut local_ssm = SsmStatePool::new(ssm_cfg.clone()).unwrap();
     let mut local_seq = spark2_model
@@ -281,7 +276,6 @@ async fn end_to_end_1p1d_layerwise_rdma_turn1_and_turn2_delta_prefix_handoff() {
     decode_receiver.finish_decode_request(&ready1).unwrap();
     transport.clear_recorded_transfers();
 
-    // Turn 2: Same 16-token prefix + 8 newly appended tokens = 24 tokens (3 pages; 2 reused, ONLY 1 delta transferred!)
     let mut turn2_prompt = turn1_prompt.clone();
     turn2_prompt.extend(100..108u32);
     let req2_id = qwen4_rdma::protocol::RequestId::new("turn-2");
@@ -317,7 +311,6 @@ async fn end_to_end_1p1d_layerwise_rdma_turn1_and_turn2_delta_prefix_handoff() {
             .push_full_attention_layer(&req2_id, layer_idx, &transport)
             .await
             .unwrap();
-        // Delta-Prefix: ONLY the 1 new page is pushed per full-attention layer!
         assert_eq!(pushed, 1);
     }
 
@@ -341,7 +334,6 @@ async fn end_to_end_1p1d_layerwise_rdma_turn1_and_turn2_delta_prefix_handoff() {
     assert_eq!(ready2.reused_prefix_pages, 2);
     assert_eq!(ready2.transferred_kv_pages, 1);
 
-    // Verify Turn-2 RDMA wire transfers sent ONLY 2 KV layer writes (1 delta page * 2 full layers) + 2 SSM/conv writes
     let recorded = transport.recorded_transfers();
     let kv_writes = recorded
         .iter()
@@ -385,7 +377,6 @@ async fn live_openai_http_sse_server_runs_real_qwen4_engine_backend_with_turn2_d
             .unwrap();
     });
 
-    // Turn 1 SSE streaming chat completion through real Qwen4Model + 1P1D RDMA + DFlash2!
     let shared_prefix = "Spark Qwen4 1P1D prefix context block.";
     let body1 = serde_json::json!({
         "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
@@ -406,7 +397,6 @@ async fn live_openai_http_sse_server_runs_real_qwen4_engine_backend_with_turn2_d
     assert!(resp1.contains("text/event-stream"));
     assert!(resp1.contains("data: [DONE]"));
 
-    // Turn 2 multi-turn follow-up extending Turn 1's exact conversation prefix -> triggers Turn-2 Delta-Prefix reuse!
     let body2 = serde_json::json!({
         "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
         "stream": true,
@@ -436,7 +426,6 @@ async fn live_openai_http_sse_server_runs_real_qwen4_engine_backend_with_turn2_d
         "Turn 2 must reuse cached Turn 1 prefix pages via HybridRadixTree + Delta-Prefix negotiation"
     );
 
-    // Verify --demo-tiny CLI flag parses cleanly
     let cli = CliArgs::parse_from(["--role", "hybrid", "--demo-tiny"]).unwrap();
     assert!(cli.demo_tiny);
 
@@ -446,8 +435,6 @@ async fn live_openai_http_sse_server_runs_real_qwen4_engine_backend_with_turn2_d
 
 #[tokio::test]
 async fn repeated_non_aligned_requests_reclaim_backend_streams_and_kv_ssm_pools_without_leaks() {
-    // max_concurrency = 2 => draft_cache_pool cap = 8 streams, ssm_pool cap = 16 slots.
-    // Running 12 sequential non-page-aligned requests MUST NOT exhaust draft streams or KV/SSM pools!
     let backend = Arc::new(
         Qwen4EngineBackend::demo_tiny(EngineRole::Hybrid, KvCacheDType::BF16, 2).unwrap(),
     );
@@ -464,7 +451,6 @@ async fn repeated_non_aligned_requests_reclaim_backend_streams_and_kv_ssm_pools_
     );
 
     for i in 0..12usize {
-        // Non-page-aligned prompt lengths (11, 13, 15... not divisible by page_size=8)
         let prompt = format!("req-{i}-prompt-{}", "x".repeat(i % 7 + 1));
         let mut stream = router
             .submit_chat_stream(prompt, 4)

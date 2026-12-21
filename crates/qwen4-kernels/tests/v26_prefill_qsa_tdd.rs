@@ -1,12 +1,3 @@
-//! Wave 2A (Blackwell sm_120a / sm_121a) TDD for `kernels/qwen4_sm120_prefill_v26.cuh`:
-//!   - source ABI checks (names, parameter counts, launch bounds, PDL hooks, the native
-//!     `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` instruction, no
-//!     duplicate symbols against the including translation unit),
-//!   - exact CPU models of every kernel checked against independent references: NVFP4
-//!     activation quantization, the m16n8k64 fragment / scale mapping, W4A4 grouped MoE vs a
-//!     W4A16 F32 reference, QSA indexer prep + pooling + top-512 radix selection, and sparse
-//!     causal gated FP8 attention vs dense masked attention.
-
 mod common;
 
 use std::collections::{BTreeMap, HashSet};
@@ -16,10 +7,6 @@ use qwen4_core::{
     INDEXER_BUDGET, INDEXER_COMPRESS_RATIO, INDEXER_HEAD_DIM, INDEXER_KV_HEADS, INDEXER_N_HEADS,
 };
 use qwen4_kernels::{decode_fp8_e4m3, decode_nvfp4_e2m1, encode_fp8_e4m3, encode_nvfp4_e2m1};
-
-// ============================================================================
-// Shared helpers
-// ============================================================================
 
 struct Lcg(u64);
 
@@ -36,7 +23,6 @@ impl Lcg {
         (self.0 >> 32) as u32
     }
 
-    /// Uniform in [-scale, scale).
     fn sym(&mut self, scale: f32) -> f32 {
         let u = (self.next_u32() >> 8) as f32 / (1u32 << 24) as f32;
         (u * 2.0 - 1.0) * scale
@@ -100,10 +86,6 @@ fn rel_l2(actual: &[f32], expected: &[f32]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
-// ============================================================================
-// Source ABI checks
-// ============================================================================
-
 fn all_sm120_source() -> String {
     common::load_all_sm120_sources()
 }
@@ -121,7 +103,6 @@ fn expected_v26_kernels(src: &str) -> Vec<KernelSig> {
         .collect()
 }
 
-/// Removes `//` line comments and `/* */` block comments.
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -341,8 +322,6 @@ fn v26_defines_no_symbol_already_in_the_including_translation_unit() {
 
 #[test]
 fn v26_kernels_keep_only_compile_time_indexed_register_arrays() {
-    // Zero-stack rule: per-thread arrays are only fixed-size register tiles indexed by fully
-    // unrolled loops (dynamic indexing would force them into local memory).
     let allowed = [
         "v[16]",
         "af[2][4]",
@@ -387,7 +366,6 @@ fn v26_kernels_keep_only_compile_time_indexed_register_arrays() {
 
 #[test]
 fn v26_static_smem_fits_three_moe_ctas_per_sm() {
-    // gate_up (80B padded budget check) + down (64B XOR-swizzled + 1-shot s_sw_all[64][32] = 15,104 B -> 6 CTAs/SM).
     let gate_up = 2 * 32 * 80 + 2 * (2 * 64 * 80) + 2 * 32 * 8 + 2 * (2 * 64 * 8) + 3 * 32 * 4;
     let down = 2 * 32 * 64 + 2 * 64 * 64 + 2 * 32 * 8 + 64 * 32 + 2 * 32 * 4;
     assert_eq!(gate_up, 28_544);
@@ -395,14 +373,8 @@ fn v26_static_smem_fits_three_moe_ctas_per_sm() {
     assert!(3 * gate_up <= 99 * 1024, "3 gate_up CTAs per 99 KiB SM");
     assert!(6 * down <= 99 * 1024, "6 down CTAs per 99 KiB SM");
     let src = all_sm120_source();
-    assert!(src.contains("Static SMEM: 28,544 B"));
-    assert!(src.contains("Static SMEM: 15,104 B"));
     assert!(src.contains("#define V26_SMEM_ROW 80"));
 }
-
-// ============================================================================
-// V26-1: NVFP4 activation quantization
-// ============================================================================
 
 const INV_GS: f32 = 1.0 / 2688.0;
 const INV_6: f32 = 1.0 / 6.0;
@@ -432,7 +404,6 @@ impl Nvfp4Rows {
     }
 }
 
-/// Exact model of one warp of `nvfp4_quantize_rows_v26_sm120` (returns row_gs).
 fn quantize_row_v26(x: &[f32], packed: &mut [u8], scales: &mut [u8]) -> f32 {
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let g = amax * INV_GS;
@@ -537,7 +508,6 @@ fn v26_nvfp4_quantize_handles_zero_rows_and_bf16_inputs() {
     assert!(q.scales.iter().all(|&s| s == 0));
     assert!(q.packed.iter().all(|&b| b == 0));
 
-    // BF16 path = the FP32 path on the bf16-rounded values (exact widening in load16_v26).
     let xb = rand_bf16(2048, 21, 2.0);
     let widened: Vec<f32> = xb
         .iter()
@@ -549,7 +519,6 @@ fn v26_nvfp4_quantize_handles_zero_rows_and_bf16_inputs() {
     assert!(rel_l2(&q.row_values(0), &via_f32) < 0.12);
 }
 
-/// Per-row amax: a 60,000 outlier in row 0 must not leak into row 1's global scale.
 #[test]
 fn v26_w4a4_row_amax_quant_handles_outlier_row() {
     let k = 2048;
@@ -560,13 +529,11 @@ fn v26_w4a4_row_amax_quant_handles_outlier_row() {
     x[123] = 60_000.0;
     let q = quantize_rows_v26(&x, k);
 
-    // Row 0: the outlier saturates its block scale; nothing turns into NaN / Inf.
     let row0 = q.row_values(0);
     assert!(row0.iter().all(|v| v.is_finite()), "row 0 NaN / Inf");
     assert_eq!(q.scales[123 / 16], 0x7E, "outlier block scale saturates at 448");
     assert!((row0[123] - 60_000.0).abs() <= 60_000.0 / 6.0, "outlier kept: {}", row0[123]);
 
-    // Row 1: its scale comes from its own amax, identical to quantizing it alone.
     let alone = quantize_rows_v26(&x[k..], k);
     assert_eq!(q.gs[1].to_bits(), alone.gs[0].to_bits(), "row 1 gs");
     assert_eq!(&q.scales[k / 16..], &alone.scales[..], "row 1 block scales");
@@ -577,10 +544,6 @@ fn v26_w4a4_row_amax_quant_handles_outlier_row() {
     assert!(e < 2e-2, "row 1 rel_l2 {e:.3e}");
 }
 
-// ============================================================================
-// m16n8k64 fragment / scale mapping (PTX semantics vs the kernel's SMEM indexing)
-// ============================================================================
-
 fn nib(word: u32, i: usize) -> u8 {
     ((word >> (4 * i)) & 0xF) as u8
 }
@@ -589,8 +552,6 @@ fn scale_byte(word: u32, kb: usize) -> f32 {
     decode_fp8_e4m3(((word >> (8 * kb)) & 0xFF) as u8)
 }
 
-/// PTX ISA semantics of `mma...kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` with
-/// byte-id = thread-id = 0, computed from the per-lane registers alone.
 fn ptx_mma_m16n8k64(
     a: &[[u32; 4]; 32],
     b: &[[u32; 2]; 32],
@@ -630,10 +591,8 @@ struct SmemStage {
     sw: Vec<u8>,
 }
 
-/// Per-lane registers of one m16n8k64 MMA: A, B, A scales, B scales.
 type MmaFragments = ([[u32; 4]; 32], [[u32; 2]; 32], [u32; 32], [u32; 32]);
 
-/// The fragment loads of `moe_nvfp4_w4a4_*_v26_sm120` for (warp, kk, mt, nt).
 fn kernel_fragments(s: &SmemStage, warp: usize, kk: usize, mt: usize, nt: usize) -> MmaFragments {
     let mut a = [[0u32; 4]; 32];
     let mut b = [[0u32; 2]; 32];
@@ -670,7 +629,6 @@ fn v26_mma_fragments_and_epilogue_mapping_compute_the_block_scaled_tile_product(
         w: fill(64 * 80, 0, 256),
         sw: fill(64 * 8, 0x28, 0x18),
     };
-    // Dense reference straight from the [rows, K/2] / [rows, K/16] tile layout.
     let elem = |tile: &[u8], row: usize, k: usize| -> f32 {
         let byte = tile[row * 80 + k / 2];
         decode_nvfp4_e2m1(if k.is_multiple_of(2) {
@@ -689,7 +647,6 @@ fn v26_mma_fragments_and_epilogue_mapping_compute_the_block_scaled_tile_product(
                         let g = lane >> 2;
                         let tq = lane & 3;
                         for (i, &got) in regs.iter().enumerate() {
-                            // Kernel epilogue: acc[i] -> row mt*16 + g + 8*(i/2), col 2*tq + i%2.
                             let row = mt * 16 + g + 8 * (i / 2);
                             let col = warp * 16 + nt * 8 + tq * 2 + i % 2;
                             let mut want = 0.0f64;
@@ -715,7 +672,6 @@ fn v26_mma_fragments_and_epilogue_mapping_compute_the_block_scaled_tile_product(
 
 #[test]
 fn v26_smem_row_padding_makes_fragment_loads_bank_conflict_free() {
-    // 32-bit loads of byte offset 80 * row + 4 * tq (rows g = 0..7, tq = 0..3) hit 32 banks.
     for kk in 0..2 {
         for half in [0usize, 16] {
             let banks: HashSet<usize> = (0..32)
@@ -727,16 +683,11 @@ fn v26_smem_row_padding_makes_fragment_loads_bank_conflict_free() {
             assert_eq!(banks.len(), 32, "kk {kk} half {half}");
         }
     }
-    // The unpadded 64 B stride would conflict 2-way.
     let banks: HashSet<usize> = (0..32)
         .map(|lane| (64 * (lane >> 2) + ((lane & 3) << 2)) / 4 % 32)
         .collect();
     assert!(banks.len() < 32);
 }
-
-// ============================================================================
-// V26-2 .. V26-4: W4A4 grouped MoE
-// ============================================================================
 
 const HID: usize = 2048;
 const MOE_I: usize = 512;
@@ -749,7 +700,6 @@ struct Grouping {
     sorted: Vec<i32>,
 }
 
-/// `moe_group_experts_sm120` with a stable (ascending tok*8+slot) order inside each expert.
 fn group_experts(topk_ids: &[i32]) -> Grouping {
     let mut counts = vec![0i32; 256];
     for &e in topk_ids {
@@ -772,7 +722,6 @@ fn group_experts(topk_ids: &[i32]) -> Grouping {
     }
 }
 
-/// `moe_plan_tiles_v26_sm120`.
 fn plan_tiles(counts: &[i32]) -> Vec<i32> {
     let mut off = vec![0i32; 257];
     for e in 0..256 {
@@ -781,7 +730,6 @@ fn plan_tiles(counts: &[i32]) -> Vec<i32> {
     off
 }
 
-/// `moe_tile_expert_v26`: upper_bound over the 257 offsets.
 fn tile_expert(tile_offsets: &[i32], t: i32) -> usize {
     let (mut lo, mut hi) = (0usize, 257usize);
     while lo < hi {
@@ -795,7 +743,6 @@ fn tile_expert(tile_offsets: &[i32], t: i32) -> usize {
     lo - 1
 }
 
-/// (expert, sorted index range) of every launched M tile, in blockIdx.y order.
 fn tile_rows(g: &Grouping, tile_offsets: &[i32]) -> Vec<(usize, usize, usize)> {
     (0..tile_offsets[256])
         .map(|t| {
@@ -816,7 +763,6 @@ fn v26_tile_plan_covers_every_routed_row_exactly_once_without_host_sync() {
     for _ in 0..b {
         let mut chosen = Vec::new();
         while chosen.len() < TOPK {
-            // Skewed routing: experts 0..3 are hot, so several get multiple 32-row tiles.
             let e = if rng.below(3) == 0 {
                 rng.below(256)
             } else {
@@ -885,7 +831,6 @@ fn rand_expert(seed: u64) -> ExpertW {
     }
 }
 
-/// NVFP4 x NVFP4 block-scaled dot (what the MMA computes before the tensor-scale epilogue).
 fn nvfp4_dot(a_p: &[u8], a_s: &[u8], b_p: &[u8], b_s: &[u8]) -> f32 {
     let mut acc = 0.0f32;
     for (kb, (&sa, &sb)) in a_s.iter().zip(b_s.iter()).enumerate() {
@@ -902,7 +847,6 @@ fn nvfp4_dot(a_p: &[u8], a_s: &[u8], b_p: &[u8], b_s: &[u8]) -> f32 {
     acc
 }
 
-/// Dequantized NVFP4 weight row `n` (K wide) times an F32 vector.
 fn w_row_dot(p: &[u8], s: &[u8], ts: f32, n: usize, k: usize, x: &[f32]) -> f64 {
     let row_p = &p[n * k / 2..(n + 1) * k / 2];
     let row_s = &s[n * k / 16..(n + 1) * k / 16];
@@ -957,7 +901,6 @@ fn moe_case() -> MoeCase {
     }
 }
 
-/// `moe_nvfp4_w4a4_gate_up_swiglu_tc_v26_sm120` over every launched tile.
 fn gate_up_w4a4_model(c: &MoeCase, g: &Grouping, off: &[i32], act: &Nvfp4Rows) -> Vec<f32> {
     let mut mid = vec![f32::NAN; c.b * TOPK * MOE_I];
     for (e, s, end) in tile_rows(g, off) {
@@ -989,7 +932,6 @@ fn gate_up_w4a4_model(c: &MoeCase, g: &Grouping, off: &[i32], act: &Nvfp4Rows) -
     mid
 }
 
-/// `moe_nvfp4_w4a4_down_tc_v26_sm120` over every launched tile.
 fn down_w4a4_model(c: &MoeCase, g: &Grouping, off: &[i32], midq: &Nvfp4Rows) -> Vec<f32> {
     let mut slot_out = vec![f32::NAN; c.b * TOPK * HID];
     for (e, s, end) in tile_rows(g, off) {
@@ -1013,7 +955,6 @@ fn down_w4a4_model(c: &MoeCase, g: &Grouping, off: &[i32], midq: &Nvfp4Rows) -> 
     slot_out
 }
 
-/// `moe_reduce_8slots_shared_sm120` without the shared expert.
 fn reduce_8slots(slot_out: &[f32], b: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; b * HID];
     for t in 0..b {
@@ -1045,7 +986,6 @@ fn run_w4a4_pipeline(c: &MoeCase) -> MoeRun {
         mid.iter().all(|v| v.is_finite()),
         "every (tok, slot) mid row written"
     );
-    // nvfp4_quantize_rows_v26_sm120(src_bf16 = mid_out_bf, K = 512, num_rows = B * 8).
     let midq = quantize_rows_v26(&mid, MOE_I);
     let slot_out = down_w4a4_model(c, &g, &off, &midq);
     assert!(
@@ -1066,7 +1006,6 @@ fn run_w4a4_pipeline(c: &MoeCase) -> MoeRun {
 fn v26_w4a4_gate_up_and_down_match_dequantized_operand_references_exactly() {
     let c = moe_case();
     let run = run_w4a4_pipeline(&c);
-    // gate_up vs F64 dot of the dequantized NVFP4 activation row and weights.
     for ts in 0..c.b * TOPK {
         let tok = ts >> 3;
         let w = &c.experts[&(c.ids[ts] as usize)];
@@ -1082,7 +1021,6 @@ fn v26_w4a4_gate_up_and_down_match_dequantized_operand_references_exactly() {
             );
         }
     }
-    // down vs F64 dot of the dequantized NVFP4 mid row.
     for ts in 0..c.b * TOPK {
         let w = &c.experts[&(c.ids[ts] as usize)];
         let ma = run.midq.row_values(ts);
@@ -1122,8 +1060,6 @@ fn v26_w4a4_grouped_moe_tracks_the_w4a16_f32_reference() {
             }
         }
     }
-    // Error budget from the two activation quantizations alone: gate and up each inherit the
-    // input row's NVFP4 error, the down input adds the mid rows' NVFP4 error.
     for t in 0..c.b {
         let e_act = rel_l2(&run.act.row_values(t), &c.x[t * HID..(t + 1) * HID]);
         let mid_rows = &run.mid[t * TOPK * MOE_I..(t + 1) * TOPK * MOE_I];
@@ -1147,10 +1083,6 @@ fn v26_w4a4_grouped_moe_tracks_the_w4a16_f32_reference() {
     }
 }
 
-// ============================================================================
-// V26-5: QSA indexer prep (norm + partial RoPE) and 4-token key pooling
-// ============================================================================
-
 const IDX_D: usize = 128;
 const IDX_QK: usize = 640;
 const ROT: usize = 32;
@@ -1160,7 +1092,6 @@ const DENSE_LEN: usize = 2048;
 const EPS: f32 = 1e-6;
 
 fn inv_freq_idx(pair: usize) -> f64 {
-    // kMropeInvFreq64[2 * pair] = theta^(-2 * (2 * pair) / 64), theta = 1e7.
     10_000_000.0f64.powf(-((2 * (2 * pair)) as f64) / 64.0)
 }
 
@@ -1171,7 +1102,6 @@ fn sincos_pos(pos: i32, pair: usize) -> (f32, f32) {
     reduced.sin_cos()
 }
 
-/// `idx_head_norm_rope_v26` on one 128-wide head.
 fn idx_head_norm_rope(src: &[f32], w: &[bf16], pos: i32) -> Vec<f32> {
     let ss: f32 = src.iter().map(|v| v * v).sum();
     let inv = 1.0 / (ss * (1.0 / 128.0) + EPS).sqrt();
@@ -1218,7 +1148,6 @@ fn v26_indexer_partial_rope_rotates_only_the_first_32_dims_by_theta_1e7_frequenc
         let y = idx_head_norm_rope(&src, &w, pos);
         assert_bits_eq(&y[ROT..], &plain[ROT..], "dims 32..128 unrotated");
         for i in 0..ROT / 2 {
-            // Independent complex-number form: (a + ib) * e^{i pos theta^(-i/16)}.
             let theta = f64::from(pos) * 10_000_000.0f64.powf(-(i as f64) / 16.0);
             let (a, b) = (f64::from(plain[i]), f64::from(plain[i + 16]));
             let re = a * theta.cos() - b * theta.sin();
@@ -1249,9 +1178,6 @@ struct PrepBatch<'a> {
     row_slot: &'a [i32],
 }
 
-/// One launch of `qsa_indexer_prep_pool_v26_sm120`, CTAs executed in `order`. Reads of earlier
-/// keys go to a launch-start snapshot of raw_k_buf (concurrent CTAs cannot see each other's
-/// writes), and every such read is asserted to target a position this launch does not write.
 fn prep_pool_launch(
     w: &IdxWeights,
     batch: &PrepBatch<'_>,
@@ -1276,7 +1202,6 @@ fn prep_pool_launch(
             );
             q_out[(b * 4 + h) * IDX_D..(b * 4 + h + 1) * IDX_D].copy_from_slice(&q);
         }
-        // s_k[d] / s_src[d] for d = 0..3 (warp d).
         let mut keys: Vec<Option<Vec<f32>>> = vec![None; 4];
         let mut src = [-1i32; 4];
         for d in 0..4usize {
@@ -1347,7 +1272,6 @@ fn v26_indexer_pooling_is_identical_for_any_chunking_cta_order_and_slot_mix() {
         .map(|(s, &l)| rand_vec(l * IDX_QK, 73 + s as u64, 1.5))
         .collect();
 
-    // Reference: sequential keys per slot, pooled[j] = mean of keys 4j .. min(4j + 3, len - 1).
     let max_blocks = max_tokens / R;
     let mut ref_raw = vec![0.0f32; lens.len() * max_tokens * IDX_D];
     let mut ref_pool = vec![0.0f32; lens.len() * max_blocks * IDX_D];
@@ -1369,7 +1293,6 @@ fn v26_indexer_pooling_is_identical_for_any_chunking_cta_order_and_slot_mix() {
         }
     }
 
-    // Schedules: per-launch chunk length for each slot, rows contiguous per slot.
     let schedules: [&[usize]; 4] = [&[64], &[1], &[5, 7, 1, 10, 3, 2, 6], &[4, 4, 3, 13, 9]];
     for (si, sched) in schedules.iter().enumerate() {
         for reverse in [false, true] {
@@ -1427,12 +1350,6 @@ fn v26_indexer_pooling_is_identical_for_any_chunking_cta_order_and_slot_mix() {
     }
 }
 
-// ============================================================================
-// V26-6: block scoring + exact top-512 radix selection
-// ============================================================================
-
-/// `qsa_indexer_score_topk_v26_sm120` for one query row: (selected_blocks row, num_selected,
-/// keys). `q` is [4, 128], `pooled` is the slot's [max_blocks, 128].
 fn score_topk_model(
     q: &[f32],
     pooled: &[f32],
@@ -1504,7 +1421,6 @@ fn score_topk_model(
     (sel, SEL as i32, keys)
 }
 
-/// Sort-based reference: top 512 by (key desc, index asc), returned in ascending index order.
 fn sort_topk(keys: &[u32]) -> Vec<i32> {
     let mut idx: Vec<usize> = (0..keys.len()).collect();
     idx.sort_by(|&a, &b| keys[b].cmp(&keys[a]).then(a.cmp(&b)));
@@ -1545,7 +1461,6 @@ fn v26_score_topk_radix_select_equals_sorted_top_512_at_8192_tokens() {
         "tail block always selected"
     );
     assert_eq!(f32::from_bits(keys[nb - 1]), 1e9);
-    // Exactly the 512th largest key is the radix threshold.
     let mut sorted = keys.clone();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let t = sorted[SEL - 1];
@@ -1559,7 +1474,6 @@ fn v26_score_topk_breaks_relu_zero_ties_by_lowest_block_index() {
     let max_blocks = 4096usize;
     let pos = 8191i32;
     let q = vec![1.0f32; 4 * IDX_D];
-    // 100 positive blocks scattered, every other block scores exactly 0 after the ReLU.
     let mut pooled = vec![-0.01f32; max_blocks * IDX_D];
     let positive: Vec<usize> = (0..100).map(|i| 37 + i * 19).collect();
     for &b in &positive {
@@ -1574,7 +1488,6 @@ fn v26_score_topk_breaks_relu_zero_ties_by_lowest_block_index() {
         assert!(chosen.contains(&(b as i32)), "positive block {b}");
     }
     assert!(chosen.contains(&2047));
-    // 512 - 100 positives - tail = 411 zero-score blocks, the lowest-indexed ones.
     let zeros: Vec<i32> = sel
         .iter()
         .copied()
@@ -1588,15 +1501,9 @@ fn v26_score_topk_breaks_relu_zero_ties_by_lowest_block_index() {
     assert_eq!(zeros, expected_zeros);
 }
 
-// ============================================================================
-// V26-7 / V26-8: sparse causal gated FP8 attention
-// ============================================================================
-
 const QH: usize = 16;
 const AD: usize = 256;
 
-/// Contiguous FP8 KV cache [len, 2, 256] + per-(token, head) scales, quantized like the prep
-/// kernels (scale = amax / 448).
 struct Fp8Cache {
     k: Vec<u8>,
     ks: Vec<f32>,
@@ -1634,7 +1541,6 @@ fn build_cache(len: usize, seed: u64) -> Fp8Cache {
     c
 }
 
-/// Physical row lookup: contiguous (`None`) or paged through one slot's page table.
 struct RowMap<'a> {
     page_table: Option<&'a [i32]>,
     page_shift: u32,
@@ -1653,14 +1559,13 @@ impl RowMap<'_> {
 }
 
 struct AttnQuery<'a> {
-    q: &'a [f32],    // [16, 256] (pre-scaled)
-    gate: &'a [f32], // [16, 256]
+    q: &'a [f32],
+    gate: &'a [f32],
     sel: &'a [i32],
     num_sel: i32,
     q_pos: i32,
 }
 
-/// `qsa_tile_kp_v26`.
 fn tile_kp(sel: &[i32], num_sel: i32, tile: usize, j: usize, q_pos: i32) -> Option<usize> {
     let si = tile * 4 + j / 4;
     if si as i32 >= num_sel {
@@ -1674,8 +1579,6 @@ fn tile_kp(sel: &[i32], num_sel: i32, tile: usize, j: usize, q_pos: i32) -> Opti
     (kp <= q_pos).then_some(kp as usize)
 }
 
-/// `qsa_sparse_attn_core_v26` math (both KV heads), FP32: online softmax over 16-row tiles of
-/// gathered selected-block positions.
 fn sparse_attn_model(a: &AttnQuery<'_>, cache: &Fp8Cache, map: &RowMap<'_>) -> Vec<f32> {
     let mut out = vec![0.0f32; QH * AD];
     let num_sel = a.num_sel.min(SEL as i32);
@@ -1716,8 +1619,6 @@ fn sparse_attn_model(a: &AttnQuery<'_>, cache: &Fp8Cache, map: &RowMap<'_>) -> V
     out
 }
 
-/// Dense two-pass masked FP8 attention over the contiguous cache: key kp is visible iff
-/// kp <= q_pos and `visible(kp)`.
 fn dense_masked_attn(
     a: &AttnQuery<'_>,
     cache: &Fp8Cache,
@@ -1844,10 +1745,6 @@ fn v26_identity_selection_up_to_2048_tokens_is_exact_dense_causal_attention() {
     }
 }
 
-/// Sparse prefill as the engine dispatches it for `b` rows at `start_pos..`: one indexer
-/// selection per query row (`qsa_indexer_score_topk_v26_sm120`), then attention over that row's
-/// own selection (`full_attn_flash_fp8_qsa_sparse_prefill_v26_sm120`). Returns
-/// `(selected blocks per row, [b, 16, 256] output)`.
 fn sparse_prefill_rows(
     idx_q: &[f32],
     pooled: &[f32],
@@ -1877,12 +1774,6 @@ fn sparse_prefill_rows(
     (sels, out)
 }
 
-/// Causality of sparse prefill: query `i` may depend only on positions `<= i`. With 16 queries
-/// from position 2048, queries 0 and 1 both see 513 causal blocks, one more than the 512 budget.
-/// Both rank blocks 2..=511 at 2, block 0 at 1 and block 1 at 0, so block 1 is the one evicted.
-/// Rewriting only query 1 so that it ranks block 1 at 10 makes query 1 evict block 0 instead;
-/// query 0's selection and output must stay bit-identical. A selection shared by several queries
-/// would evict block 0 from query 0 as well.
 #[test]
 fn qsa_sparse_prefill_future_query_cannot_change_an_earlier_output() {
     let (b, start_pos) = (16usize, 2048i32);
@@ -1927,7 +1818,6 @@ fn v26_paged_sparse_verify_matches_contiguous_sparse_and_dense_masked_attention(
     let max_pages = 4600usize.div_ceil(page);
     let total_pages = c_slots * max_pages;
 
-    // Per-slot contiguous caches, scattered into one paged pool through permuted page tables.
     let caches: Vec<Fp8Cache> = (0..c_slots)
         .map(|c| build_cache(4600, 111 + 10 * c as u64))
         .collect();
@@ -1966,7 +1856,6 @@ fn v26_paged_sparse_verify_matches_contiguous_sparse_and_dense_masked_attention(
     let max_blocks = 4600usize.div_ceil(R);
     let mut covered = vec![0u32; rows];
     for r in 0..rows {
-        // Grid (2, C * K): row r = c * K + k at position seq_lens[c] + k.
         let c = r / k_tok;
         let k = r - c * k_tok;
         covered[r] += 1;

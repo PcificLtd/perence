@@ -1,10 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! Lightweight ~5 Hz background SHM telemetry publisher writing `/dev/shm/perence_telemetry.shm`
-//! via `perence_probe::shm::ShmTelemetryWriter` so PerenceUI renders live RTX PRO 6000 128 MiB L2
-//! residency, 188-SM Green Context splits, 1M paged KV utilization, and DFlash2 acceptance.
-
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -45,7 +39,27 @@ pub struct LiveLogTelemetry {
     pub last_rounds: u64,
     pub last_b_hist: Vec<u32>,
     pub recent_completions_1s: u32,
+    pub completion_timestamps: VecDeque<Instant>,
     pub last_activity_at: Option<Instant>,
+}
+
+impl LiveLogTelemetry {
+    fn record_completion(&mut self, now: Instant) {
+        self.completion_timestamps.push_back(now);
+        self.prune_completions(now);
+        self.last_activity_at = Some(now);
+    }
+
+    fn prune_completions(&mut self, now: Instant) {
+        while let Some(&front) = self.completion_timestamps.front() {
+            if now.duration_since(front) > Duration::from_secs(1) {
+                self.completion_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent_completions_1s = self.completion_timestamps.len() as u32;
+    }
 }
 
 fn parse_kv_f64(line: &str, key: &str) -> Option<f64> {
@@ -59,7 +73,6 @@ fn parse_kv_f64(line: &str, key: &str) -> Option<f64> {
     tok.parse::<f64>().ok()
 }
 
-/// Parses a `completed generation ...` tracing log line into [`LiveLogTelemetry`].
 pub fn update_from_server_log_line(state: &mut LiveLogTelemetry, line: &str) -> bool {
     if !line.contains("completed generation") {
         return false;
@@ -100,13 +113,10 @@ pub fn update_from_server_log_line(state: &mut LiveLogTelemetry, line: &str) -> 
             state.last_b_hist = hist;
         }
     }
-    state.recent_completions_1s = state.recent_completions_1s.saturating_add(1);
-    state.last_activity_at = Some(Instant::now());
+    state.record_completion(Instant::now());
     true
 }
 
-/// Converts an optional `/debug/profile` JSON snapshot plus active PRO 6000 planner/scheduler
-/// state into [`ShmEngineMetrics`] for `/dev/shm/perence_telemetry.shm`.
 pub fn build_shm_metrics_from_profile(
     profile_json: Option<&Value>,
     plan: &Pro6000VramPlan,
@@ -389,8 +399,6 @@ pub fn build_shm_metrics_with_log(
     }
 }
 
-/// Converts a ground-truth [`LiveEngineShmSnapshot`] published by `LiveQwen4Engine`'s GPU worker
-/// thread into a [`ShmEngineMetrics`] struct for `/dev/shm/perence_telemetry.shm`.
 pub fn build_shm_metrics_from_live_state(
     engine_name: &str,
     snap: &LiveEngineShmSnapshot,
@@ -480,6 +488,8 @@ fn build_shm_metrics_from_live_state_with_log(
 }
 
 fn poll_log_tail(path: &Path, offset: &mut u64, log_state: &mut LiveLogTelemetry) {
+    let now = Instant::now();
+    log_state.prune_completions(now);
     let Ok(mut f) = File::open(path) else {
         return;
     };
@@ -498,15 +508,13 @@ fn poll_log_tail(path: &Path, offset: &mut u64, log_state: &mut LiveLogTelemetry
     let mut chunk = String::new();
     if f.read_to_string(&mut chunk).is_ok() {
         *offset = meta.len();
-        log_state.recent_completions_1s = 0;
         for line in chunk.lines() {
             update_from_server_log_line(log_state, line);
         }
+        log_state.prune_completions(Instant::now());
     }
 }
 
-/// Spawns a lightweight ~5 Hz background thread publishing live RTX PRO 6000 metrics into
-/// `shm_path` (default `/dev/shm/perence_telemetry.shm`) via `ShmTelemetryWriter`.
 pub fn spawn_shm_telemetry_publisher(
     shm_path: &Path,
     listen_port: u16,
@@ -593,4 +601,32 @@ pub fn spawn_shm_telemetry_publisher_with_opts(
         .ok()?;
 
     Some(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_log_tail_preserves_recent_completions_across_multiple_polls() {
+        let path = std::env::temp_dir().join(format!(
+            "perence_pro6000_log_tail_{}.log",
+            std::process::id()
+        ));
+        let line1 = "INFO completed generation prompt_tokens=100, prefix_reused_tokens=50, completion_tokens=16, ttft_ms=20.0, decode_tps=100.0\n";
+        let line2 = "INFO completed generation prompt_tokens=120, prefix_reused_tokens=60, completion_tokens=16, ttft_ms=22.0, decode_tps=110.0\n";
+        std::fs::write(&path, line1).unwrap();
+
+        let mut offset = 0u64;
+        let mut state = LiveLogTelemetry::default();
+        poll_log_tail(&path, &mut offset, &mut state);
+        assert_eq!(state.recent_completions_1s, 1);
+
+        let mut combined = line1.to_string();
+        combined.push_str(line2);
+        std::fs::write(&path, combined).unwrap();
+        poll_log_tail(&path, &mut offset, &mut state);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(state.recent_completions_1s, 2);
+    }
 }

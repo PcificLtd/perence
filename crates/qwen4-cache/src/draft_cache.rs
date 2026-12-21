@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// Result of appending one token into a DFlash2 sliding-window ring buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftSlotWrite {
     pub logical_pos: usize,
@@ -13,7 +12,6 @@ pub struct DraftSlotWrite {
     pub evicted_logical_pos: Option<usize>,
 }
 
-/// DFlash2 per-stream ring-buffer KV cache strictly bounded to `sliding_window` (2,048 tokens = 10 MiB).
 #[derive(Debug, Clone)]
 pub struct DFlash2StreamCache {
     config: DFlash2Config,
@@ -44,7 +42,6 @@ impl DFlash2StreamCache {
         self.config.sliding_window
     }
 
-    /// Fixed byte allocation for this stream; strictly equals `sliding_window * kv_bytes_per_token` (10 MiB).
     pub fn allocated_bytes(&self) -> usize {
         self.config.kv_bytes_per_stream()
     }
@@ -53,17 +50,14 @@ impl DFlash2StreamCache {
         self.total_tokens_seen
     }
 
-    /// Number of valid tokens currently held in the ring buffer (`<= sliding_window`).
     pub fn valid_len(&self) -> usize {
         self.valid_len
     }
 
-    /// Logical token range `[start..end)` currently retained in the ring buffer.
     pub fn window_range(&self) -> Range<usize> {
         (self.total_tokens_seen - self.valid_len)..self.total_tokens_seen
     }
 
-    /// Maps a logical token position to its physical ring slot (`0..sliding_window`), or `None` if evicted.
     pub fn logical_to_ring_slot(&self, logical_pos: usize) -> Option<usize> {
         if !self.window_range().contains(&logical_pos) {
             return None;
@@ -81,7 +75,6 @@ impl DFlash2StreamCache {
         }
     }
 
-    /// Appends one token at the next logical position, wrapping around at `sliding_window`.
     pub fn append_token(&mut self, token_id: u32) -> DraftSlotWrite {
         let window = self.config.sliding_window;
         let logical_pos = self.total_tokens_seen;
@@ -108,12 +101,10 @@ impl DFlash2StreamCache {
         }
     }
 
-    /// Appends a batch of tokens sequentially.
     pub fn append_tokens(&mut self, token_ids: &[u32]) -> Vec<DraftSlotWrite> {
         token_ids.iter().map(|&t| self.append_token(t)).collect()
     }
 
-    /// Rolls back speculative draft tokens to `target_logical_len` without reallocating or corrupting retained history.
     pub fn rollback_to(&mut self, target_logical_len: usize) -> Result<(), CacheError> {
         let window_start = self.total_tokens_seen - self.valid_len;
         if target_logical_len < window_start || target_logical_len > self.total_tokens_seen {
@@ -134,7 +125,6 @@ impl DFlash2StreamCache {
     }
 }
 
-/// Multi-stream pool managing bounded 10 MiB DFlash2 ring-buffer caches across concurrent requests.
 #[derive(Debug)]
 pub struct DFlash2CachePool {
     config: DFlash2Config,
@@ -218,7 +208,6 @@ mod tests {
         assert_eq!(cache.sliding_window(), 2048);
         assert_eq!(cache.allocated_bytes(), 10 * 1024 * 1024);
 
-        // Push 5,000 tokens (well past 2,048 sliding window, simulating long target context)
         for tok in 0..5_000u32 {
             let write = cache.append_token(tok);
             assert_eq!(write.logical_pos, tok as usize);
@@ -231,20 +220,17 @@ mod tests {
             }
         }
 
-        // Memory strictly never grows beyond 10 MiB / 2,048 tokens
         assert_eq!(cache.allocated_bytes(), 10 * 1024 * 1024);
         assert_eq!(cache.total_tokens_seen(), 5_000);
         assert_eq!(cache.valid_len(), 2048);
         assert_eq!(cache.window_range(), 2952..5000);
 
-        // Old evicted positions return None; retained positions map accurately
         assert_eq!(cache.logical_to_ring_slot(0), None);
         assert_eq!(cache.logical_to_ring_slot(2951), None);
         assert_eq!(cache.logical_to_ring_slot(2952), Some(2952 % 2048));
         assert_eq!(cache.token_at_logical_pos(2952), Some(2952));
         assert_eq!(cache.token_at_logical_pos(4999), Some(4999));
 
-        // Speculative rollback of 8 rejected draft tokens
         cache.rollback_to(4992).unwrap();
         assert_eq!(cache.total_tokens_seen(), 4992);
         assert_eq!(cache.valid_len(), 2040);
@@ -252,7 +238,6 @@ mod tests {
         assert_eq!(cache.token_at_logical_pos(4991), Some(4991));
         assert_eq!(cache.token_at_logical_pos(4992), None);
 
-        // Cannot roll back before the retained window start
         assert!(matches!(
             cache.rollback_to(2900),
             Err(CacheError::InvalidDraftRollback { .. })

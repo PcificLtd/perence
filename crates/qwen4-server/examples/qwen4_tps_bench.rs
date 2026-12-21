@@ -1,12 +1,3 @@
-//! Full 40-layer GPU-resident Qwen4-35B-A3B-NVFP4 real-weight TPS benchmark on NVIDIA GB10 (sm_121).
-//!
-//! Loads ALL 40 REAL LAYERS from `./models/Qwen4-35B-A3B-NVFP4` (override via `--model-dir`)
-//! directly into GB10 GPU memory, pins activations in GB10's 18 MiB persisting L2 cache, captures the
-//! entire 40-layer forward pass into a CUDA Graph, and benchmarks real Tokens/Sec (TPS) across:
-//! - `--precision stock`       : Exact BF16 dense + NVFP4 MoE experts straight from disk
-//! - `--precision fp8-dense`   : FP8 E4M3 dense layers + NVFP4 MoE experts (quantized live on load)
-//! - `--precision nvfp4-dense` : NVFP4 block-16 dense + FP8 lm_head + NVFP4 MoE experts (GB10 max!)
-
 #[cfg(not(feature = "cuda"))]
 fn main() {
     eprintln!("Build with --features cuda on NVIDIA DGX Spark (GB10 sm_121)");
@@ -48,7 +39,6 @@ mod gpu_bench {
     ) -> c_int;
     type CublasDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
-    // Runtime dlopen wrapper for NVIDIA libcublas.so.13 (Blackwell sm_121 Tensor Core GEMMs!).
     struct CublasTensorCore {
         lib: *mut c_void,
         handle: *mut c_void,
@@ -110,7 +100,6 @@ mod gpu_bench {
             }
         }
 
-        /// Computes row-major `Y[B, N] (F32) = X[B, K] (BF16) * W[N, K]^T (BF16)` on Blackwell Tensor Cores!
         fn gemm_bf16_f32(&self, w_bf16: u64, x_bf16: u64, y_f32: u64, n: i32, b: i32, k: i32) {
             const CUBLAS_OP_N: c_int = 0;
             const CUBLAS_OP_T: c_int = 1;
@@ -216,7 +205,6 @@ mod gpu_bench {
     ) -> c_int;
     type LtDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
-    // Runtime dlopen wrapper for NVIDIA libcublasLt.so.13 (Blackwell FP8 E4M3 Tensor Core GEMMs!).
     struct CublasLtFp8 {
         lib: *mut c_void,
         handle: *mut c_void,
@@ -333,8 +321,6 @@ mod gpu_bench {
             }
         }
 
-        /// Runs `Y[B_pad, N] (F32) = X[B_pad, K] (FP8 E4M3) * W[N, K]^T (FP8 E4M3)` on Blackwell FP8 Tensor Cores!
-        /// Returns `true` if executed on FP8 Tensor Cores, `false` if shape isn't supported.
         fn gemm_fp8_f32(
             &self,
             stream: *mut c_void,
@@ -504,12 +490,10 @@ mod gpu_bench {
     }
 
     fn i32_slice_as_bytes(s: &[i32]) -> &[u8] {
-        // SAFETY: i32 has no padding.
         unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
     }
 
     fn i32_slice_as_bytes_mut(s: &mut [i32]) -> &mut [u8] {
-        // SAFETY: i32 has no padding and all bit patterns are valid.
         unsafe {
             std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(s))
         }
@@ -528,8 +512,6 @@ mod gpu_bench {
         read_flat_image_header, save_flat_payload_atomic, stream_flat_payload_parallel,
     };
 
-    /// Single contiguous GPU-native `cuMemAlloc_v2` weight image: full `~240 GB/s` SM bandwidth
-    /// on GB10 (zero host-coherency snoop penalty!) fed by overlapped 16-thread `O_DIRECT` DMA.
     struct DeviceFlatWeights {
         header: FlatImageHeader,
         index: HashMap<String, usize>,
@@ -559,7 +541,6 @@ mod gpu_bench {
         }
     }
 
-    /// Zero-copy GPU pointer view into a `2 MiB`-aligned GB10 ATS `FlatWeightImage`.
     #[derive(Clone, Copy)]
     struct GpuView {
         ptr: u64,
@@ -640,7 +621,7 @@ mod gpu_bench {
         dt_bias: GpuView,
         norm: GpuView,
         out_proj: DenseWeight,
-        ssm_state: DeviceBuffer, // [32, 128, 128] BF16 = 1 MiB
+        ssm_state: DeviceBuffer,
     }
 
     struct FullAttnGpu {
@@ -650,8 +631,8 @@ mod gpu_bench {
         o_proj: DenseWeight,
         q_norm: GpuView,
         k_norm: GpuView,
-        k_cache: DeviceBuffer, // [max_seq, 2, 256] BF16
-        v_cache: DeviceBuffer, // [max_seq, 2, 256] BF16
+        k_cache: DeviceBuffer,
+        v_cache: DeviceBuffer,
     }
 
     enum AttnGpu {
@@ -660,20 +641,20 @@ mod gpu_bench {
     }
 
     struct MoeGpu {
-        router_gate: DenseWeight, // [256, 2048]
-        gate_u8: GpuView,         // [256, 512, 1024]
-        gate_sc: GpuView,         // [256, 512, 128]
-        gate_ts: GpuView,         // [256] f32
-        up_u8: GpuView,           // [256, 512, 1024]
-        up_sc: GpuView,           // [256, 512, 128]
-        up_ts: GpuView,           // [256] f32
-        down_u8: GpuView,         // [256, 2048, 256]
-        down_sc: GpuView,         // [256, 2048, 32]
-        down_ts: GpuView,         // [256] f32
+        router_gate: DenseWeight,
+        gate_u8: GpuView,
+        gate_sc: GpuView,
+        gate_ts: GpuView,
+        up_u8: GpuView,
+        up_sc: GpuView,
+        up_ts: GpuView,
+        down_u8: GpuView,
+        down_sc: GpuView,
+        down_ts: GpuView,
         shared_gate_proj: DenseWeight,
         shared_up_proj: DenseWeight,
         shared_down_proj: DenseWeight,
-        shared_gate_w: DenseWeight, // [1, 2048] BF16
+        shared_gate_w: DenseWeight,
     }
 
     struct LayerGpu {
@@ -684,21 +665,21 @@ mod gpu_bench {
     }
 
     struct PleLayer1Gpu {
-        key_proj: DenseWeight,   // [8192, 2048]
-        value_proj: DenseWeight, // [2048, 2048]
-        norm_query: GpuView,     // [8192] bf16
-        norm_key: GpuView,       // [8192] bf16
-        norm_conv: GpuView,      // [8192] bf16
-        conv1d: GpuView,         // [8192, 1, 4] bf16
-        conv_state: DeviceBuffer,// [8192, 3] f32 rolling causal state
+        key_proj: DenseWeight,
+        value_proj: DenseWeight,
+        norm_query: GpuView,
+        norm_key: GpuView,
+        norm_conv: GpuView,
+        conv1d: GpuView,
+        conv_state: DeviceBuffer,
     }
 
     struct MtpGpu {
-        pre_fc_norm_embedding: GpuView, // [2048] bf16
-        pre_fc_norm_hidden: GpuView,    // [8192] bf16
-        fc_embedding: DenseWeight,      // [2048, 2048]
-        fc_hidden: DenseWeight,         // [2048, 2048]
-        layer0: LayerGpu,               // full attention + 256 NVFP4 MoE experts + shared expert
+        pre_fc_norm_embedding: GpuView,
+        pre_fc_norm_hidden: GpuView,
+        fc_embedding: DenseWeight,
+        fc_hidden: DenseWeight,
+        layer0: LayerGpu,
         final_hc: HcWeightsGpu,
     }
 
@@ -808,37 +789,37 @@ mod gpu_bench {
     }
 
     struct ScratchGpu {
-        token_ids: DeviceBuffer,      // [MAX_B] i32
-        hc_streams: DeviceBuffer,     // [MAX_B, 8192] f32
-        hc_normed: DeviceBuffer,      // [MAX_B, 8192] f32
-        hc_low: DeviceBuffer,         // [MAX_B, 256] f32
-        hc_up: DeviceBuffer,          // [MAX_B, 8192] f32
-        hc_inject: DeviceBuffer,      // [MAX_B, 4] f32
-        x_in: DeviceBuffer,           // [MAX_B, 2048] f32
-        block_out: DeviceBuffer,      // [MAX_B, 2048] f32
-        qkv_buf: DeviceBuffer,        // [MAX_B, 8192] f32
-        z_buf: DeviceBuffer,          // [MAX_B, 4096] f32
-        a_buf: DeviceBuffer,          // [MAX_B, 32] f32
-        b_buf: DeviceBuffer,          // [MAX_B, 32] f32
-        k_buf: DeviceBuffer,          // [MAX_B, 512] f32
-        v_buf: DeviceBuffer,          // [MAX_B, 512] f32
-        attn_out: DeviceBuffer,       // [MAX_B, 4096] f32
-        router_logits: DeviceBuffer,  // [MAX_B, 256] f32
-        topk_ids: DeviceBuffer,       // [MAX_B, 8] i32
-        topk_weights: DeviceBuffer,   // [MAX_B, 8] f32
-        expert_counts: DeviceBuffer,  // [256] i32
-        expert_offsets: DeviceBuffer, // [257] i32
-        sorted_tok_slot: DeviceBuffer,// [MAX_B * 8] i32
-        active_experts: DeviceBuffer, // [257] i32 ([256] = num_active)
-        moe_mid: DeviceBuffer,        // [MAX_B, 8, 512] f32
-        sh_gate: DeviceBuffer,        // [MAX_B, 512] f32
-        sh_up: DeviceBuffer,          // [MAX_B, 512] f32
-        sh_out: DeviceBuffer,         // [MAX_B, 2048] f32
-        sh_gate_scalar: DeviceBuffer, // [MAX_B] f32
-        logits: DeviceBuffer,         // [MAX_B, 248320] f32
-        out_ids: DeviceBuffer,        // [MAX_B] i32
-        x_bf16_tmp: DeviceBuffer,     // [MAX_B, 8192] bf16 for Tensor Core cuBLAS GemmEx!
-        ple_engram_in: DeviceBuffer,  // [MAX_B, 2048] f32 streamed from SSD Engram table!
+        token_ids: DeviceBuffer,
+        hc_streams: DeviceBuffer,
+        hc_normed: DeviceBuffer,
+        hc_low: DeviceBuffer,
+        hc_up: DeviceBuffer,
+        hc_inject: DeviceBuffer,
+        x_in: DeviceBuffer,
+        block_out: DeviceBuffer,
+        qkv_buf: DeviceBuffer,
+        z_buf: DeviceBuffer,
+        a_buf: DeviceBuffer,
+        b_buf: DeviceBuffer,
+        k_buf: DeviceBuffer,
+        v_buf: DeviceBuffer,
+        attn_out: DeviceBuffer,
+        router_logits: DeviceBuffer,
+        topk_ids: DeviceBuffer,
+        topk_weights: DeviceBuffer,
+        expert_counts: DeviceBuffer,
+        expert_offsets: DeviceBuffer,
+        sorted_tok_slot: DeviceBuffer,
+        active_experts: DeviceBuffer,
+        moe_mid: DeviceBuffer,
+        sh_gate: DeviceBuffer,
+        sh_up: DeviceBuffer,
+        sh_out: DeviceBuffer,
+        sh_gate_scalar: DeviceBuffer,
+        logits: DeviceBuffer,
+        out_ids: DeviceBuffer,
+        x_bf16_tmp: DeviceBuffer,
+        ple_engram_in: DeviceBuffer,
     }
 
     impl ScratchGpu {
@@ -872,7 +853,6 @@ mod gpu_bench {
                 sh_up: f(max_b * 512),
                 sh_out: f(max_b * HIDDEN_SIZE),
                 sh_gate_scalar: f(max_b),
-                // Hack #6: Prefill (B > 16) slices lm_head to the last token only!
                 logits: f(max_b.min(16) * VOCAB_SIZE),
                 out_ids: f(max_b),
                 x_bf16_tmp: backend
@@ -1002,9 +982,6 @@ mod gpu_bench {
         ts
     }
 
-    /// Builds a single contiguous GPU-native `cuMemAlloc` weight image directly from raw
-    /// `.safetensors` across all 20 ARM cores, optionally including Layer-1 PLE GPU weights,
-    /// shipped MTP (`mtp.*`, quantized live to NVFP4), and saving `.q4bin` atomically.
     fn build_device_weights_parallel(
         backend: &CudaBackend,
         idx: &SafetensorsIndex,
@@ -1241,7 +1218,6 @@ mod gpu_bench {
             reserve_dense(&mut layout, &mut tasks, &format!("{mp}.mlp.shared_expert.down_proj.weight"), prec, true);
             reserve_dense(&mut layout, &mut tasks, &format!("{mp}.mlp.shared_expert_gate.weight"), DensePrecision::StockBf16, false);
 
-            // Reserve NVFP4-packed slots for MTP's 256 experts (shrinks 1.61 GB BF16 -> 0.44 GB NVFP4!)
             let g_u8_off = layout.reserve("mtp.layers.0.mlp.packed.gate_proj.u8", NUM_EXPERTS * 512 * 1024, vec![NUM_EXPERTS, 512 * 1024], FlatDType::U8, 1.0) as usize;
             let g_sc_off = layout.reserve("mtp.layers.0.mlp.packed.gate_proj.sc", NUM_EXPERTS * 512 * 128, vec![NUM_EXPERTS, 512 * 128], FlatDType::Fp8E4M3, 1.0) as usize;
             let g_ts_off = layout.reserve("mtp.layers.0.mlp.packed.gate_proj.ts", NUM_EXPERTS * 4, vec![NUM_EXPERTS], FlatDType::F32, 1.0) as usize;
@@ -1252,7 +1228,6 @@ mod gpu_bench {
             let d_sc_off = layout.reserve("mtp.layers.0.mlp.packed.down_proj.sc", NUM_EXPERTS * 2048 * 32, vec![NUM_EXPERTS, 2048 * 32], FlatDType::Fp8E4M3, 1.0) as usize;
             let d_ts_off = layout.reserve("mtp.layers.0.mlp.packed.down_proj.ts", NUM_EXPERTS * 4, vec![NUM_EXPERTS], FlatDType::F32, 1.0) as usize;
 
-            // Split 256 experts into 16 parallel chunks of 16 experts across all 20 ARM cores!
             for chunk in 0..16 {
                 let e_start = chunk * 16;
                 let e_end = e_start + 16;
@@ -1302,8 +1277,6 @@ mod gpu_bench {
                                 len,
                             } => {
                                 let src = idx.tensor_bytes(src_name).expect("raw bytes");
-                                // SAFETY: Layout guarantees every reserved `[off, off + len)` is
-                                // strictly disjoint across all tasks inside `backing`.
                                 let dst = unsafe {
                                     std::slice::from_raw_parts_mut(
                                         (base_addr + *dst_off) as *mut u8,
@@ -1569,7 +1542,6 @@ mod gpu_bench {
         let mut header = layout
             .build_header_for_payload(prec.as_str(), backing.as_slice())
             .expect("build flat header");
-        // Stamp computed NVFP4 tensor_scales directly into header metadata so GPU-only loads need 0 DtoH reads!
         let ts_map: HashMap<String, f32> = header
             .tensors
             .iter()
@@ -1601,7 +1573,6 @@ mod gpu_bench {
             );
         }
 
-        // Upload into ONE GPU-native cuMemAlloc buffer in 16 parallel chunks (~0.35 s for 21.5 GB!)
         let dev_buf = backend
             .alloc_device_bytes_raw(data_len)
             .expect("alloc GPU-native DeviceBuffer");
@@ -1617,7 +1588,6 @@ mod gpu_bench {
                 let end = (start + chunk).min(data_len);
                 let part = &src_all[start..end];
                 scope.spawn(move || {
-                    // SAFETY: Disjoint `[start, end)` range inside `dev_buf`.
                     unsafe { backend.copy_htod_disjoint(dev_ptr, start, part) }
                         .expect("parallel htod into DeviceBuffer");
                 });
@@ -1692,7 +1662,6 @@ mod gpu_bench {
         let mut xp = x_ptr;
         match w {
             DenseWeight::Bf16 { buf, n, k: kdim } => {
-                // Use Blackwell Tensor Core cuBLAS GemmEx when cublas is provided
                 if let Some(cb) = ctx.cublas {
                     let mut dst_bf16 = ctx.x_bf16_tmp;
                     let mut tot = b * (*kdim);
@@ -1764,12 +1733,10 @@ mod gpu_bench {
                 n,
                 k: kdim,
             } => {
-                // Use native Blackwell FP8 E4M3 Tensor Core cuBLASLt for batched B >= 8!
                 if b >= 8
                     && let Some(lt) = ctx.cublas_fp8
                 {
                     let b_pad = ((b + 15) / 16) * 16;
-                    // Static activation scale (1/16) keeps activations cleanly inside FP8 E4M3 [-448, 448]
                     let x_scale = 1.0f32 / 16.0f32;
                     let mut inv_x_scale = 16.0f32;
                     let mut dst_fp8 = ctx.x_bf16_tmp;
@@ -1903,8 +1870,6 @@ mod gpu_bench {
                     }
                     return;
                 }
-                // Batched B >= 2 NVFP4: convert X [B, K] F32 -> BF16 once, then dispatch specialized
-                // low-register BF16x2 __hfma2 kernels (b2 = 44 regs, b4/b8 = 56 regs)!
                 let mut dst_bf16 = ctx.x_bf16_tmp;
                 let mut tot_x = b * (*kdim);
                 unsafe {
@@ -1972,7 +1937,6 @@ mod gpu_bench {
         }
         launch_dense(ctx, &hc.down, s.hc_normed.device_ptr(), s.hc_low.device_ptr(), b);
         if b == 1 {
-            // Fused silu(x_low * 0.25) + hc.up + hc_mix_reduce_4x2048 (saves 162 launches + 81 DRAM round-trips!)
             let mut p_low = s.hc_low.device_ptr();
             let mut p_out = s.x_in.device_ptr();
             match &hc.up {
@@ -2066,10 +2030,9 @@ mod gpu_bench {
         if b == 1
             && let DenseWeight::Bf16 { buf, .. } = inject
         {
-            // High-occupancy 128-block split-K hc.inject + fused combine (zero atomics, zero memset!)
             let mut pw = buf.device_ptr();
             let mut p_norm = s.hc_normed.device_ptr();
-            let mut p_part = s.hc_up.device_ptr(); // reuses hc_up scratch for [1, 4, 32] partials!
+            let mut p_part = s.hc_up.device_ptr();
             let mut p_res = s.hc_streams.device_ptr();
             let mut p_bo = s.block_out.device_ptr();
             unsafe {
@@ -2179,7 +2142,6 @@ mod gpu_bench {
         let stream = ctx.stream;
         let mut b_arg = 1i32;
 
-        // 1. Embed draft input token -> x_in[2048] (reuse embed_tokens_to_hc4 into hc_up, first 2048 = stream 0!)
         let mut p_emb = embed_tokens.device_ptr();
         let mut p_tok = s.token_ids.device_ptr();
         let mut p_tmp4 = s.hc_up.device_ptr();
@@ -2194,7 +2156,6 @@ mod gpu_bench {
                 .launch((1, 8, 1), (256, 1, 1), 0, stream, &mut args)
                 .unwrap();
         }
-        // pre_fc_norm_embedding -> fc_embedding -> block_out[2048]
         let mut p_nw_e = mtp.pre_fc_norm_embedding.device_ptr();
         let mut p_xin = s.x_in.device_ptr();
         let mut eps = 1e-6f32;
@@ -2212,7 +2173,6 @@ mod gpu_bench {
         }
         launch_dense(ctx, &mtp.fc_embedding, s.x_in.device_ptr(), s.block_out.device_ptr(), 1);
 
-        // 2. pre_fc_norm_hidden on 4-stream hc_streams -> fc_hidden(b=4) -> hc_up[4, 2048]
         let mut p_hc = s.hc_streams.device_ptr();
         let mut p_nw_h = mtp.pre_fc_norm_hidden.device_ptr();
         let mut p_norm = s.hc_normed.device_ptr();
@@ -2230,7 +2190,6 @@ mod gpu_bench {
         }
         launch_dense(ctx, &mtp.fc_hidden, s.hc_normed.device_ptr(), s.hc_up.device_ptr(), 4);
 
-        // 3. mtp_broadcast_add_4x2048(fc_embed_out, fc_hidden_out -> hc_streams)
         let mut p_fe = s.block_out.device_ptr();
         let mut p_fh = s.hc_up.device_ptr();
         unsafe {
@@ -2245,7 +2204,6 @@ mod gpu_bench {
                 .unwrap();
         }
 
-        // 4. Run shipped mtp.layers.0 (full attention + 256 NVFP4 MoE experts + shared expert + HC!)
         let layer = &mtp.layer0;
         launch_hc_mix(ctx, &layer.attn_hc, s, 1);
         if let AttnGpu::Full(fa) = &layer.attn {
@@ -2379,7 +2337,6 @@ mod gpu_bench {
         }
         launch_hc_combine(ctx, &layer.mlp_hc, s, 1);
 
-        // 5. MTP final HC mixer -> shared lm_head (full 248K or Hack #6 top-K shortlist!) -> argmax
         launch_hc_mix(ctx, &mtp.final_hc, s, 1);
         let vocab_n = shortlist_vocab.unwrap_or(VOCAB_SIZE as i32);
         let lm_sliced = match lm_head {
@@ -2449,7 +2406,6 @@ mod gpu_bench {
         let k = ctx.k;
         let stream = ctx.stream;
 
-        // 1. Embed token_ids -> 4 Hyper-Connection streams
         let mut p_emb = model.embed_tokens.device_ptr();
         let mut p_tok = s.token_ids.device_ptr();
         let mut p_hc = s.hc_streams.device_ptr();
@@ -2476,8 +2432,6 @@ mod gpu_bench {
             }
         };
 
-        // 2. All 40 layers (30 Linear + 10 Full QSA, each + 256-expert NVFP4 MoE + Shared Expert)
-        //    Layer 1 optionally fuses live SSD-offloaded Engram/PLE (`model.language_model.layers.1.ple.*`)!
         for (layer_idx, layer) in model.layers.iter().enumerate() {
             if layer_idx == 1
                 && let Some(ple) = model.ple_layer1
@@ -2578,7 +2532,6 @@ mod gpu_bench {
             launch_hc_mix(ctx, &layer.mlp_hc, s, b);
             sync_mark(|p| &mut p.hc_ms, t4);
 
-            // MLP stage (Router Top-8 -> Shared Expert -> 8 NVFP4 experts -> Combine)
             let t5 = Instant::now();
             let moe = &layer.moe;
             launch_dense(ctx, &moe.router_gate, s.x_in.device_ptr(), s.router_logits.device_ptr(), b);
@@ -2598,7 +2551,6 @@ mod gpu_bench {
                         .unwrap();
                 }
             }
-            // Shared expert (fused gate+up+SwiGLU at B=1 saves 80 launches + reads x_in once!)
             if b == 1 {
                 let mut p_x = s.x_in.device_ptr();
                 let mut p_out = s.sh_gate.device_ptr();
@@ -2727,9 +2679,7 @@ mod gpu_bench {
             launch_dense(ctx, &moe.shared_gate_w, s.x_in.device_ptr(), s.sh_gate_scalar.device_ptr(), b);
             sync_mark(|p| &mut p.moe_shared_ms, t5);
 
-            // Routed 8-of-256 NVFP4 experts
             let t6 = Instant::now();
-            // Convert x_in [B, 2048] F32 -> BF16 into x_bf16_tmp once for all 8 experts (~2 us!)
             {
                 let mut p_src = s.x_in.device_ptr();
                 let mut p_dst = s.x_bf16_tmp.device_ptr();
@@ -2746,7 +2696,6 @@ mod gpu_bench {
                 }
             }
             if b == 1 {
-                // Dedicated C=1 ZERO-GROUPING, ZERO-ATOMIC BF16x2 MoE path (6 blocks/SM = 100% occupancy!)
                 let mut p_gu8 = moe.gate_u8.device_ptr();
                 let mut p_gsc = moe.gate_sc.device_ptr();
                 let mut p_gts = moe.gate_ts.device_ptr();
@@ -2903,7 +2852,6 @@ mod gpu_bench {
             sync_mark(|p| &mut p.hc_ms, t7);
         }
 
-        // 3. Final Hyper-Connection mixer -> lm_head (Hack #6 last-token slice for Prefill!) -> GPU argmax
         let t8 = Instant::now();
         launch_hc_mix(ctx, model.final_hc, s, b);
         sync_mark(|p| &mut p.hc_ms, t8);
@@ -3074,7 +3022,6 @@ mod gpu_bench {
                 io_threads,
                 use_o_direct,
                 |off, slice| {
-                    // SAFETY: Disjoint `[off, off + slice.len())` inside `dev_buf`.
                     unsafe { backend.copy_htod_disjoint(dev_ptr, off, slice) }
                         .map_err(|e| WeightsError::InvalidFlatImage(format!("HtoD failed: {e}")))
                 },
@@ -3116,7 +3063,6 @@ mod gpu_bench {
             img
         };
 
-        // Zero-copy pointer hydration into all 40 layers via GB10 ATS host page tables (< 1 ms!)
         let embed_tokens = view_raw(&flat_img, "model.language_model.embed_tokens.weight");
         let lm_head = view_dense(&flat_img, "lm_head.weight");
         let final_hc = view_hc(&flat_img, "model.language_model.hyper_connection_mixer", false);
@@ -3259,11 +3205,9 @@ mod gpu_bench {
         let load_s = t_load.elapsed().as_secs_f64();
 
         let mut scratch = ScratchGpu::new(&backend, 256);
-        // Pin hot activations in GB10's 18 MiB persisting L2 cache
         let l2_win = L2PersistenceWindow::for_gb10(scratch.hc_streams.device_ptr(), 8 * 1024 * 1024, 1.0);
         let _ = backend.set_stream_l2_window(l2_win);
 
-        // Active MoE bytes for B=1: 8 of 256 experts out of 18.12 GB = 0.566 GB
         let active_moe_b1 = 18_120_000_000.0 * (8.0 / 256.0);
         let est_bytes_b1 = dense_streamed_bytes_per_tok as f64 + active_moe_b1 + 60_000_000.0;
         println!(
@@ -3293,7 +3237,6 @@ mod gpu_bench {
             .copy_from_host(i32_slice_as_bytes(&seed_tokens))
             .unwrap();
 
-        // Warmup + CUDA Graph Capture for B=1, B=2 (1-step MTP), B=4 (3-step MTP), B=8, C=16, and Prefill B=256!
         let benches: &[(&str, i32, bool, bool)] = &[
             ("C=1 decode (custom GEMV, Graph)", 1, false, false),
             ("C=1 decode (cuBLAS TC, Graph)", 1, true, false),
@@ -3312,7 +3255,6 @@ mod gpu_bench {
             lm_head: &lm_head,
         };
 
-        // Pre-populate live SSD Engram vector for B=256 if SSD Engram is active!
         if let Some(ref rt) = ssd_engram {
             let histories: Vec<&[i32]> = (0..256)
                 .map(|j| {
@@ -3343,7 +3285,6 @@ mod gpu_bench {
         let mut measured_b4_ms = 0.0f64;
 
         for &(label, b, use_cublas, last_tok_lm) in benches {
-            // Skip duplicate C=1 cuBLAS row when precision isn't StockBf16
             if b == 1 && use_cublas && prec != DensePrecision::StockBf16 {
                 continue;
             }
@@ -3354,7 +3295,6 @@ mod gpu_bench {
                 x_bf16_tmp: scratch.x_bf16_tmp.device_ptr(),
                 stream,
             };
-            // Warmup 3 steps eagerly
             for w in 0..3 {
                 dispatch_40_layers(
                     &ctx,
@@ -3368,7 +3308,6 @@ mod gpu_bench {
             }
             backend.synchronize().unwrap();
 
-            // Capture full 40-layer CUDA Graph!
             let t_cap = Instant::now();
             backend.begin_graph_capture().expect("begin capture");
             dispatch_40_layers(
@@ -3383,7 +3322,6 @@ mod gpu_bench {
             let graph = backend.end_graph_capture().expect("end capture");
             let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
 
-            // Benchmark captured graph replay!
             graph.launch_on(&backend).unwrap();
             backend.synchronize().unwrap();
 
@@ -3398,7 +3336,6 @@ mod gpu_bench {
             let raw_steps_per_s = steps as f64 / elapsed_s;
             let agg_tps = raw_steps_per_s * b as f64;
 
-            // Read back output token IDs + first-row logits to PROVE zero NaNs/Infs!
             let mut out_ids = [0i32; 16];
             scratch
                 .out_ids
@@ -3464,7 +3401,6 @@ mod gpu_bench {
             }
         }
 
-        // Live Shipped MTP (`mtp.*` quantized to NVFP4) CUDA Graph benchmark + Combined Speculative TPS!
         if let Some(ref mtp) = mtp_gpu {
             println!("\n=== LIVE SHIPPED MTP (mtp.* quantized to NVFP4) + COMBINED SPECULATIVE TPS ===");
             let ctx = DenseCtx {
@@ -3532,7 +3468,6 @@ mod gpu_bench {
                 }
                 assert_eq!(nans, 0, "NON-FINITE MTP LOGITS in {mtp_label}!");
 
-                // Combined cycle times using MEASURED draft_ms + MEASURED 40-layer B=2 / B=4 verify_ms:
                 let cycle_k1_ms = draft_ms + measured_b2_ms;
                 let cycle_k3_ms = 3.0 * draft_ms + measured_b4_ms;
                 println!(
@@ -3554,7 +3489,6 @@ mod gpu_bench {
             }
         }
 
-        // Live End-to-End SSD Engram Overlap Benchmark (async prefetch during Layer 0 + lookup + trim RSS!)
         if let Some(ref rt) = ssd_engram {
             println!("\n=== LIVE 20.48 GB SSD ENGRAM OVERLAP + RSS BOUND CHECK ===");
             let _ = rt.trim_page_cache();
@@ -3564,9 +3498,7 @@ mod gpu_bench {
             for step in 0..10i32 {
                 let hist = [9707 + step * 37, 1265 + step * 19, 2073 + step * 11];
                 let h_slice: [&[i32]; 1] = [&hist[..]];
-                // 1. Fire async SSD prefetch BEFORE Layer 0 starts on GPU
                 let _ = rt.prefetch_for_tokens(&h_slice);
-                // 2. Simulate Layer 0 GPU execution (~0.4 ms overlap) by running real Layer 0 on GPU!
                 let ctx_l0 = DenseCtx {
                     k: &kernels,
                     cublas: None,
@@ -3576,7 +3508,6 @@ mod gpu_bench {
                 };
                 launch_hc_mix(&ctx_l0, &layers[0].attn_hc, &scratch, 1);
                 backend.synchronize().unwrap();
-                // 3. Read prefetched 16x128 FP8 rows from NVMe & copy 8 KiB to GPU ple_engram_in
                 let t_lk = Instant::now();
                 let _ = rt.lookup_batch_f32(&h_slice, &mut host_engram);
                 let host_b = unsafe {
@@ -3595,7 +3526,6 @@ mod gpu_bench {
             );
         }
 
-        // Per-stage GPU bottleneck breakdown for C=1, B=8, and C=16!
         println!("\n--- Per-Stage GPU Bottleneck Breakdown (40 layers total, avg of 3 runs) ---");
         for &(tag, b, use_cb) in &[("C=1", 1i32, false), ("B=8", 8i32, true), ("C=16", 16i32, true)] {
             let mut sp = StageProfile::default();

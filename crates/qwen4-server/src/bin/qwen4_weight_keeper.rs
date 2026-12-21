@@ -1,8 +1,3 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! Architecture F: Persistent VMM POSIX FD weight-keeper daemon for <0.25 s warm server restarts.
-
 #[cfg(not(feature = "cuda"))]
 fn main() {
     eprintln!(

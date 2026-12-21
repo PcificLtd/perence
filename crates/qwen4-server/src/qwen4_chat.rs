@@ -1,8 +1,3 @@
-//! Exact Qwen4 chat protocol encoder, reasoning effort controls, XML tool-call stream parser,
-//! and Qwen3-VL / Qwen4 3D mRoPE position computation.
-//!
-//! Mirrors `encoding_qwen4.py` and `qwen4_detector.py` from `RadixArk--Qwen4-35B-A3B-NVFP4`.
-
 use std::collections::HashMap;
 
 use base64::Engine as _;
@@ -30,9 +25,6 @@ fn default_function_type() -> String {
     "function".to_string()
 }
 
-/// Reasoning effort levels. Qwen4 was post-trained on `off`, `low`, `high`, `xhigh`;
-/// `Medium` is a serving-side level that renders Qwen4's canonical `high` instruction and
-/// differs only in its default thinking budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
@@ -44,8 +36,6 @@ pub enum ReasoningEffort {
     XHigh,
 }
 
-/// Thinking-token budget for one request: past `soft_tokens` the engine should steer toward
-/// closing `</think>`, and at `hard_tokens` it must force it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkingBudget {
     pub soft_tokens: usize,
@@ -53,7 +43,6 @@ pub struct ThinkingBudget {
 }
 
 impl ThinkingBudget {
-    /// Budget from an explicit hard cap; `0` means explicitly unbounded.
     pub fn from_hard_cap(hard: usize) -> Option<Self> {
         if hard == 0 {
             return None;
@@ -66,7 +55,6 @@ impl ThinkingBudget {
 }
 
 impl ReasoningEffort {
-    /// Canonical Qwen4 effort name.
     pub fn as_str(self) -> &'static str {
         match self {
             ReasoningEffort::Off => "off",
@@ -77,8 +65,6 @@ impl ReasoningEffort {
         }
     }
 
-    /// Exact system prompt instruction injected by `encoding_qwen4.py`. `Medium` emits the
-    /// `high` string because Qwen4 never saw a `medium` instruction in post-training.
     pub fn system_instruction(self) -> &'static str {
         match self {
             ReasoningEffort::Off => "Reasoning effort is set to off.",
@@ -88,13 +74,10 @@ impl ReasoningEffort {
         }
     }
 
-    /// Returns `true` when `<think>` is left open at generation start (`effort != Off`).
     pub fn is_thinking_enabled(self) -> bool {
         !matches!(self, ReasoningEffort::Off)
     }
 
-    /// Default thinking budget for this effort; `None` means no thinking (`Off`) or
-    /// unbounded thinking (`XHigh`).
     pub fn default_thinking_budget(self) -> Option<ThinkingBudget> {
         match self {
             ReasoningEffort::Off | ReasoningEffort::XHigh => None,
@@ -113,15 +96,6 @@ impl ReasoningEffort {
         }
     }
 
-    /// Parse OpenAI-compatible `enable_thinking` and `reasoning_effort` parameters into a
-    /// canonical Qwen4 `ReasoningEffort`.
-    ///
-    /// Supported effort aliases:
-    /// - `"none"` | `"off"` -> `Off`
-    /// - `"minimal"` | `"low"` -> `Low`
-    /// - `"medium"` -> `Medium`
-    /// - `"high"` -> `High`
-    /// - `"xhigh"` -> `XHigh`
     pub fn parse_openai(
         enable_thinking: Option<bool>,
         reasoning_effort: Option<&str>,
@@ -162,7 +136,6 @@ impl ReasoningEffort {
     }
 }
 
-/// Extracted image reference from multimodal chat messages in exact appearance order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageInput {
     pub url: String,
@@ -171,7 +144,6 @@ pub struct ImageInput {
 }
 
 impl ImageInput {
-    /// Decode a `data:image/...;base64,...` data URL into raw encoded image bytes.
     pub fn decode_data_url_bytes(&self) -> Result<Vec<u8>, String> {
         let rest = self
             .url
@@ -189,7 +161,6 @@ impl ImageInput {
             .map_err(|e| format!("invalid base64 image data: {e}"))
     }
 
-    /// Decode a base64 `data:` image URL into a `DynamicImage` via the `image` crate.
     pub fn decode_data_url_image(&self) -> Result<image::DynamicImage, String> {
         let bytes = self.decode_data_url_bytes()?;
         image::load_from_memory(&bytes).map_err(|e| format!("failed to decode image bytes: {e}"))
@@ -352,23 +323,16 @@ pub struct FunctionDefinition {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
-    /// OpenAI strict function calling: the arguments must match `parameters` exactly, so a call
-    /// whose arguments do not is reported as an error instead of being published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
 }
 
-/// The request's `tool_choice`, which decides how the offered functions may be used.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ToolChoice {
-    /// The model may answer in text or call any offered function.
     #[default]
     Auto,
-    /// No function is offered, so the model answers in text.
     None,
-    /// The model must call at least one of the offered functions.
     Required,
-    /// The model must call this one function, the only one offered.
     Function(String),
 }
 
@@ -471,8 +435,6 @@ impl ChatMessage {
     }
 }
 
-/// One contiguous chunk of a rendered Qwen4 conversation, tagged with `allow_special` so
-/// user/tool data can never inject control tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodeSegment {
     pub text: String,
@@ -481,14 +443,12 @@ pub struct EncodeSegment {
     pub tag: &'static str,
 }
 
-/// Options controlling Qwen4 chat prompt encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatEncodeOptions {
     pub add_generation_prompt: bool,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
     pub preserve_thinking: bool,
-    /// Selects the tools block's calling instruction; `Auto` renders the stock template text.
     pub tool_choice: ToolChoice,
 }
 
@@ -504,7 +464,6 @@ impl Default for ChatEncodeOptions {
     }
 }
 
-/// Encoded Qwen4 chat prompt IR together with extracted images and effective reasoning effort.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedPrompt {
     pub segments: Vec<EncodeSegment>,
@@ -513,7 +472,6 @@ pub struct EncodedPrompt {
 }
 
 impl EncodedPrompt {
-    /// Concatenate all segments into the rendered prompt string (for debugging / inspection).
     pub fn render_string(&self) -> String {
         let total_len: usize = self.segments.iter().map(|s| s.text.len()).sum();
         let mut out = String::with_capacity(total_len);
@@ -523,7 +481,6 @@ impl EncodedPrompt {
         out
     }
 
-    /// Tokenize every segment using its exact `allow_special` flag.
     pub fn to_tokens(&self, tokenizer: &Qwen4Tokenizer) -> Vec<i32> {
         let mut ids = Vec::new();
         for seg in &self.segments {
@@ -533,12 +490,9 @@ impl EncodedPrompt {
     }
 }
 
-/// Exact Rust port of `encoding_qwen4.Qwen4ChatEncoder`.
 pub struct Qwen4ChatEncoder;
 
 impl Qwen4ChatEncoder {
-    /// Encode OpenAI messages and optional tool definitions into Qwen4 `EncodeSegment`s and
-    /// ordered `ImageInput`s.
     pub fn encode_segments(
         messages: &[ChatMessage],
         tools: Option<&[ToolDefinition]>,
@@ -552,10 +506,8 @@ impl Qwen4ChatEncoder {
         let mut msgs = normalize_messages(messages, options.preserve_thinking)?;
         let tools_slice = tools.unwrap_or(&[]);
 
-        // Prepend the Qwen4 reasoning effort system turn (matches encoding_qwen4.py verbatim).
         msgs.insert(0, ChatMessage::system(effective_effort.system_instruction()));
 
-        // Attach tools to the first system turn (index 0).
         let tools_target = if tools_slice.is_empty() {
             None
         } else {
@@ -607,7 +559,6 @@ impl Qwen4ChatEncoder {
         })
     }
 
-    /// Render a conversation directly to its concatenated prompt string.
     pub fn render_string(
         messages: &[ChatMessage],
         tools: Option<&[ToolDefinition]>,
@@ -616,7 +567,6 @@ impl Qwen4ChatEncoder {
         Ok(Self::encode_segments(messages, tools, options)?.render_string())
     }
 
-    /// Render and tokenize a conversation, returning `(token_ids, images, effective_effort)`.
     pub fn render_tokens(
         tokenizer: &Qwen4Tokenizer,
         messages: &[ChatMessage],
@@ -898,8 +848,6 @@ fn render_tools_block(
             push_special(segs, "\n".to_string(), "tools/sep", false);
         }
     }
-    // A required or named choice tells the model it must call; the named function is the only
-    // one listed above, so its name never needs to be spliced into this control text.
     let instruction = match tool_choice {
         ToolChoice::Auto | ToolChoice::None => "If you choose to call a function, use",
         ToolChoice::Required => "You must call one or more of these functions. Use",
@@ -954,7 +902,6 @@ fn render_assistant(
         true,
     );
 
-    // Canonicalize only outer data-text boundaries (stopping at media/special segments).
     for seg in &mut content_block {
         if seg.text.is_empty() {
             continue;
@@ -1069,11 +1016,6 @@ fn value_as_param_text(v: &Value) -> String {
     }
 }
 
-// ============================================================================
-// Streaming <think> + XML <tool_call> Parser (qwen4_detector.py port)
-// ============================================================================
-
-/// Structured tool call extracted from `<tool_call><function=...>...</function></tool_call>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedToolCall {
     pub id: String,
@@ -1081,8 +1023,6 @@ pub struct ParsedToolCall {
     pub arguments_json: String,
 }
 
-/// Incremental OpenAI SSE delta for an in-progress `<tool_call>` so streaming clients see
-/// the function name and arguments arrive live instead of blacking out until `</tool_call>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallStreamDelta {
     pub index: usize,
@@ -1091,16 +1031,12 @@ pub struct ToolCallStreamDelta {
     pub arguments_delta: String,
 }
 
-/// Incremental output emitted by `Qwen4ResponseStreamParser::push_text` / `finish`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamParseOutput {
     pub reasoning_content: String,
     pub content: String,
     pub tool_calls: Vec<ParsedToolCall>,
-    /// Live incremental deltas emitted while inside `<tool_call>...</tool_call>`.
     pub tool_call_deltas: Vec<ToolCallStreamDelta>,
-    /// Calls the model produced that cannot be published: malformed markup, a function the
-    /// request did not offer, or arguments that do not fit the declared parameter types.
     pub tool_call_errors: Vec<String>,
 }
 
@@ -1114,17 +1050,12 @@ impl StreamParseOutput {
     }
 }
 
-/// Why a `<tool_call>` body could not become a [`ParsedToolCall`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ToolCallError {
-    /// The body ends before its `</function>`; only generation stopping early explains it.
     Incomplete,
-    /// The body is complete but cannot be published.
     Invalid(String),
 }
 
-/// One offered function: its parameter schema for type coercion and, for `strict: true`, the
-/// compiled schema every argument object must satisfy.
 #[derive(Debug)]
 struct OfferedTool {
     parameters: Option<Value>,
@@ -1148,9 +1079,6 @@ struct ActiveToolCallStream {
     emitted_params: usize,
 }
 
-/// Streaming parser for Qwen4 assistant outputs combining `<think>...</think>` reasoning blocks
-/// and XML `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
-/// invocations with JSON Schema parameter type coercion.
 #[derive(Debug)]
 pub struct Qwen4ResponseStreamParser {
     state: StreamParserState,
@@ -1158,16 +1086,10 @@ pub struct Qwen4ResponseStreamParser {
     tools: HashMap<String, OfferedTool>,
     next_tool_call_index: usize,
     active_tool_stream: Option<ActiveToolCallStream>,
-    /// Set by `finish` when generation stopped inside a `<tool_call>` that never completed.
     unfinished_tool_call: bool,
 }
 
 impl Qwen4ResponseStreamParser {
-    /// Create a new stream parser.
-    ///
-    /// Pass `thinking_prefilled_open = true` when the prompt ended with `<|im_start|>assistant\n<think>`
-    /// (i.e. `effort != ReasoningEffort::Off`), and `false` when the prompt already closed
-    /// `<think></think>` (i.e. `effort == ReasoningEffort::Off`).
     pub fn new(thinking_prefilled_open: bool) -> Self {
         Self {
             state: if thinking_prefilled_open {
@@ -1183,12 +1105,6 @@ impl Qwen4ResponseStreamParser {
         }
     }
 
-    /// Attach the request's offered OpenAI tools; `<tool_call>` markup is extracted only when at
-    /// least one function is offered, otherwise it stays ordinary content. XML parameter values
-    /// are coerced according to each parameter's JSON Schema type (keeping `"type": "string"` raw
-    /// while parsing numbers, booleans, arrays, objects, and null via `serde_json`); a call to
-    /// any other function, or a `strict: true` call whose arguments do not fit its schema, is
-    /// reported in `tool_call_errors` instead of published.
     pub fn with_tools(mut self, tools: &[ToolDefinition]) -> Self {
         for tool in tools {
             let strict_schema = (tool.function.strict == Some(true)).then(|| {
@@ -1207,7 +1123,6 @@ impl Qwen4ResponseStreamParser {
         self
     }
 
-    /// Feed a newly decoded text chunk into the parser and return any complete deltas / tool calls.
     pub fn push_text(&mut self, chunk: &str) -> StreamParseOutput {
         let mut out = StreamParseOutput::default();
         self.buf.push_str(chunk);
@@ -1224,11 +1139,8 @@ impl Qwen4ResponseStreamParser {
                         continue;
                     }
                     if THINK_OPEN.starts_with(&self.buf) {
-                        // Could still complete into `<think>`; hold back without emitting.
                         break;
                     }
-                    // Cannot be `<think>` at stream start; hand `self.buf` directly to `InContent`
-                    // so leading `<tool_call>` tags are still held back without leaking.
                     self.state = StreamParserState::InContent;
                     continue;
                 }
@@ -1248,7 +1160,6 @@ impl Qwen4ResponseStreamParser {
                     break;
                 }
                 StreamParserState::InContent => {
-                    // With no function offered, `<tool_call>` is ordinary text the model wrote.
                     if self.tools.is_empty() {
                         out.content.push_str(&self.buf);
                         self.buf.clear();
@@ -1269,8 +1180,6 @@ impl Qwen4ResponseStreamParser {
                     break;
                 }
                 StreamParserState::InToolCall => {
-                    // Stream function name and completed parameters live as they arrive so SSE
-                    // clients do not experience a multi-second blackout until `</tool_call>`.
                     self.emit_incremental_tool_deltas(&mut out);
                     if let Some(close_idx) = self.buf.find(TOOL_CALL_CLOSE) {
                         let raw_body = self.buf[..close_idx].to_string();
@@ -1305,7 +1214,6 @@ impl Qwen4ResponseStreamParser {
         out
     }
 
-    /// Flush any buffered state at end-of-generation.
     pub fn finish(&mut self) -> StreamParseOutput {
         let mut out = StreamParseOutput::default();
         if self.buf.is_empty() {
@@ -1318,8 +1226,6 @@ impl Qwen4ResponseStreamParser {
                 out.content.push_str(&remaining);
             }
             StreamParserState::InToolCall => {
-                // If generation stopped right after `</function>` without `</tool_call>`,
-                // recover the complete tool call instead of dropping it.
                 let active = self.active_tool_stream.take();
                 let reserved_id = active.as_ref().map(|a| a.id.clone());
                 match self.parse_xml_tool_call_with_id(&remaining, reserved_id) {
@@ -1342,7 +1248,6 @@ impl Qwen4ResponseStreamParser {
         out
     }
 
-    /// Whether `finish` found a `<tool_call>` cut off before its `</function>`.
     pub fn ended_inside_tool_call(&self) -> bool {
         self.unfinished_tool_call
     }
@@ -1508,14 +1413,6 @@ fn strip_single_outer_newlines(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-/// Coerce an XML parameter string according to its JSON Schema definition (matching
-/// `qwen4_detector.py`):
-/// - `"string"` keeps the raw string untouched (so `"123"` or `"true"` stays a JSON string).
-/// - `"integer"`, `"number"`, `"boolean"`, `"object"`, `"array"`, `"null"` are parsed via `serde_json`.
-/// - Without a schema, attempts `serde_json::from_str` and falls back to raw string.
-/// - For `strict == true`, a value that fits none of the declared types (`"three"` for an
-///   `integer`) is an error, never a string the schema does not allow. Non-strict tools keep the
-///   lenient raw-string fallback so callers can handle model slips or loose schemas.
 fn coerce_parameter_value(
     raw: &str,
     schema: Option<&Value>,
@@ -1530,7 +1427,6 @@ fn coerce_parameter_value(
         return Ok(parse_json_or_string(raw));
     }
 
-    // Pure string schema: never coerce numeric/boolean/JSON-looking text away from String.
     if !has_untyped_branch && allowed_types.len() == 1 && allowed_types[0] == "string" {
         return Ok(Value::String(raw.to_string()));
     }
@@ -1666,13 +1562,6 @@ fn longest_suffix_matching_prefix(buf: &str, tag: &str) -> usize {
     0
 }
 
-// ============================================================================
-// Qwen3-VL / Qwen4 3D mRoPE Position Computation
-// ============================================================================
-
-/// Expand each single `image_token_id` placeholder produced by `Qwen4ChatEncoder` into
-/// `grid_t * (grid_h / spatial_merge_size) * (grid_w / spatial_merge_size)` copies of
-/// `image_token_id`, matching the ViT merged patch count for each image.
 pub fn expand_image_pad_tokens(
     token_ids: &[i32],
     image_grids: &[(usize, usize, usize)],
@@ -1716,14 +1605,6 @@ pub fn expand_image_pad_tokens(
     Ok(expanded)
 }
 
-/// Compute exact Qwen3-VL / Qwen4 3D mRoPE positions `(pos_t, pos_h, pos_w)`.
-///
-/// - Text tokens (including `<|vision_start|>` and `<|vision_end|>`) get `(p, p, p)` incrementing
-///   `p` by 1 per token.
-/// - Each image run of `llm_t * llm_h * llm_w` consecutive `image_token_id` tokens (where
-///   `llm_h = grid_h / spatial_merge_size`, `llm_w = grid_w / spatial_merge_size`) receives
-///   `(base + ti, base + hi, base + wi)` in row-major `(t, h, w)` order, and advances the
-///   subsequent text position to `base + max(llm_t, llm_h, llm_w)`.
 pub fn compute_mrope_positions(
     token_ids: &[i32],
     image_grids: &[(usize, usize, usize)],
@@ -1915,7 +1796,6 @@ mod tests {
             ReasoningEffort::Low
         );
 
-        // Conflicts & invalid values must return Err
         assert!(ReasoningEffort::parse_openai(Some(false), Some("high")).is_err());
         assert!(ReasoningEffort::parse_openai(Some(true), Some("off")).is_err());
         assert!(ReasoningEffort::parse_openai(None, Some("turbo")).is_err());
@@ -1953,7 +1833,6 @@ mod tests {
         assert!(ReasoningEffort::parse_openai(Some(false), Some("medium")).is_err());
 
         assert_eq!(ReasoningEffort::Medium.as_str(), "medium");
-        // Qwen4 was only post-trained on off/low/high/xhigh: Medium must stay in-distribution.
         assert_eq!(
             ReasoningEffort::Medium.system_instruction(),
             "Reasoning effort is set to high."
@@ -2073,7 +1952,6 @@ mod tests {
                 id: None,
                 name: None,
             },
-            // Intentionally out-of-order tool responses to test reordering by tool_call_id
             ChatMessage::tool(Some("call_nyc".to_string()), "NYC: 70F"),
             ChatMessage::tool(Some("call_sf".to_string()), "SF: 62F"),
         ];
@@ -2088,7 +1966,6 @@ mod tests {
         let encoded = Qwen4ChatEncoder::encode_segments(&messages, Some(&tools), &opts_low).unwrap();
         let rendered = encoded.render_string();
 
-        // System effort + tools block attached to first system turn
         assert!(rendered.starts_with(
             "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\n\
              You may call one or more functions to assist with the user query.\n\n\
@@ -2100,22 +1977,17 @@ mod tests {
              <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n\
              {parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
         ));
-        // Developer role normalized to system turn
         assert!(rendered.contains("<|im_start|>system\nBe concise.<|im_end|>\n"));
-        // Assistant outer whitespace trimmed + reasoning normalized from `reasoning` field
         assert!(rendered.contains(
             "<|im_start|>assistant\n<think>need two calls</think>Checking both cities.\
              <tool_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n\
              <parameter=location>\nSF\n</parameter>\n</function>\n</tool_call>"
         ));
-        // Tool responses reordered so call_sf appears before call_nyc!
         let sf_pos = rendered.find("<|im_start|>tool\nSF: 62F\n<|im_end|>\n").unwrap();
         let nyc_pos = rendered.find("<|im_start|>tool\nNYC: 70F\n<|im_end|>\n").unwrap();
         assert!(sf_pos < nyc_pos, "tool results must be reordered to match tool_calls order");
-        // Generation prompt with effort != off leaves <think> open
         assert!(rendered.ends_with("<|im_start|>assistant\n<think>"));
 
-        // With effort == off, generation prompt closes <think></think> immediately
         let opts_off = ChatEncodeOptions {
             add_generation_prompt: true,
             enable_thinking: Some(false),
@@ -2165,10 +2037,8 @@ mod tests {
         ));
 
         let ids = encoded.to_tokens(&tok);
-        // Exactly 2 real IM_END tokens (system + user), NOT 3 from user text injection!
         let im_end_count = ids.iter().filter(|&&id| id == IM_END_ID).count();
         assert_eq!(im_end_count, 2);
-        // Exactly 2 real IMAGE_PAD tokens
         let img_pad_count = ids.iter().filter(|&&id| id == IMAGE_PAD_ID).count();
         assert_eq!(img_pad_count, 2);
     }
@@ -2198,7 +2068,6 @@ mod tests {
             "</tool_call>",
         );
 
-        // Stream 1 UTF-8 char (1-byte steps for ASCII) at a time with thinking prefilled open
         let mut parser = Qwen4ResponseStreamParser::new(true).with_tools(&tools);
         let mut reasoning = String::new();
         let mut content = String::new();
@@ -2208,7 +2077,6 @@ mod tests {
             let mut tmp = [0u8; 4];
             let piece = ch.encode_utf8(&mut tmp);
             let out = parser.push_text(piece);
-            // Verify raw XML tags NEVER leak into content or reasoning deltas
             assert!(!out.content.contains("<tool_call>"));
             assert!(!out.content.contains("</tool_call>"));
             assert!(!out.reasoning_content.contains("</think>"));
@@ -2229,7 +2097,6 @@ mod tests {
         assert_eq!(calls[0].name, "get_weather");
         let args0: Value = serde_json::from_str(&calls[0].arguments_json).unwrap();
         assert_eq!(args0["location"], Value::String("San Francisco".to_string()));
-        // String schema preserves leading zeros & numeric-looking string as raw String!
         assert_eq!(args0["zip_code"], Value::String("02138".to_string()));
         assert_eq!(args0["days"], serde_json::json!(5));
         assert_eq!(args0["temperature_threshold"], serde_json::json!(72.5));
@@ -2241,7 +2108,6 @@ mod tests {
         );
         assert_eq!(args0["optional_note"], Value::Null);
 
-        // Second call: string schema keeps "true" as a JSON string, NOT boolean!
         assert_eq!(calls[1].id, "call_1");
         let args1: Value = serde_json::from_str(&calls[1].arguments_json).unwrap();
         assert_eq!(args1["location"], Value::String("true".to_string()));
@@ -2273,15 +2139,12 @@ mod tests {
 
     #[test]
     fn compute_mrope_positions_text_only_and_mixed_multimodal() {
-        // Text-only prompt: positions increment identically across (t, h, w)
         let text_ids = vec![10, 20, 30, 40];
         let (pt, ph, pw) = compute_mrope_positions(&text_ids, &[], IMAGE_PAD_ID, 2);
         assert_eq!(pt, vec![0, 1, 2, 3]);
         assert_eq!(ph, vec![0, 1, 2, 3]);
         assert_eq!(pw, vec![0, 1, 2, 3]);
 
-        // Mixed text + 1 image: grid (t=1, h=4, w=6), merge=2 => llm (1, 2, 3) => 6 image tokens
-        // Prompt: [10, 20, VISION_START, IMAGE_PAD, VISION_END, 30, 40]
         let unexpanded = vec![10, 20, VISION_START_ID, IMAGE_PAD_ID, VISION_END_ID, 30, 40];
         let expanded =
             expand_image_pad_tokens(&unexpanded, &[(1, 4, 6)], IMAGE_PAD_ID, 2).unwrap();
@@ -2304,14 +2167,10 @@ mod tests {
         );
 
         let (pt, ph, pw) = compute_mrope_positions(&expanded, &[(1, 4, 6)], IMAGE_PAD_ID, 2);
-        // Prefix text (3 tokens): 0, 1, 2
-        // Image base = 3, llm_t=1, llm_h=2, llm_w=3 => max = 3 => next text starts at 3 + 3 = 6!
         assert_eq!(pt, vec![0, 1, 2, 3, 3, 3, 3, 3, 3, 6, 7, 8]);
         assert_eq!(ph, vec![0, 1, 2, 3, 3, 3, 4, 4, 4, 6, 7, 8]);
         assert_eq!(pw, vec![0, 1, 2, 3, 4, 5, 3, 4, 5, 6, 7, 8]);
 
-        // Two images with different aspect ratios: (1, 4, 2) -> llm (1,2,1) [max=2, 2 tokens]
-        // and (1, 2, 4) -> llm (1,1,2) [max=2, 2 tokens]
         let multi_unexpanded = vec![
             1,
             VISION_START_ID,
@@ -2328,7 +2187,6 @@ mod tests {
                 .unwrap();
         let (mt, mh, mw) =
             compute_mrope_positions(&multi_exp, &[(1, 4, 2), (1, 2, 4)], IMAGE_PAD_ID, 2);
-        // Tokens: [1(0), VS(1), IMG1(2,2,2),(2,3,2), VE(4), 2(5), VS(6), IMG2(7,7,7),(7,7,8), VE(9), 3(10)]
         assert_eq!(mt, vec![0, 1, 2, 2, 4, 5, 6, 7, 7, 9, 10]);
         assert_eq!(mh, vec![0, 1, 2, 3, 4, 5, 6, 7, 7, 9, 10]);
         assert_eq!(mw, vec![0, 1, 2, 2, 4, 5, 6, 7, 8, 9, 10]);
@@ -2356,7 +2214,6 @@ mod tests {
                     },
                 }]),
             ),
-            // Unresolved tool_call_id keeps original order untouched
             ChatMessage::tool(Some("unknown".to_string()), "first"),
             ChatMessage::tool(Some("c1".to_string()), "second"),
         ];
@@ -2518,7 +2375,6 @@ mod tests {
         );
         let mut sp = Qwen4ResponseStreamParser::new(false).with_tools(&[tool]);
         let part1 = sp.push_text("<tool_call><function=search><parameter=q>rust</parameter>");
-        // Before `</tool_call>` arrives, we must already have incremental tool call output!
         assert!(
             !part1.tool_call_deltas.is_empty(),
             "streaming parser must emit incremental tool_call_deltas before </tool_call>"

@@ -1,50 +1,24 @@
-//! Two-tier hierarchical Engine Control Unit (ECU) and request-aware adaptive scheduler.
-//!
-//! All policy thresholds derive parametrically from startup-probed [`HardwareProfile`] fields
-//! (`sm_count`, `l2_bytes`, `mem_bw_gbps`, `unified_memory`, `target_arch`) so one implementation
-//! adapts across NVIDIA Blackwell GPUs (`sm_121a` GB10 Spark, `sm_120a` RTX 5090 / RTX PRO 6000,
-//! and future `sm_100a` B200/B300) without hardcoded per-card magic numbers. Per-arch gates are
-//! used only where hardware capabilities genuinely differ (unified vs discrete memory, PDL,
-//! Green Context SM splitting, and host-DDR5 swap).
-
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use qwen4_core::HardwareProfile;
 
-/// Number of routed MoE experts per layer in Qwen4-35B-A3B.
 pub const MOE_NUM_EXPERTS: f64 = 256.0;
-/// Active routed experts selected per token.
 pub const MOE_TOP_K: f64 = 8.0;
-/// Total routed NVFP4 expert weight bytes across all 40 layers (~18.1 GB).
 pub const MOE_TOTAL_EXPERT_BYTES: f64 = 18.1e9;
-/// Minimum dwell duration in seconds between slow-loop memory pressure transitions.
 pub const ECU_PRESSURE_DWELL_SECS: u64 = 2;
-/// Minimum dwell steps at `C == 1` before re-pinning the single-stream L2 persisting window.
 pub const ECU_L2_REPIN_DWELL_STEPS: u32 = 32;
-/// Hysteresis margin around online speculative breakeven `e*` (`+-10%` Schmitt trigger).
 pub const SPEC_SCHMITT_HYSTERESIS: f32 = 0.10;
-/// Minimum dwell duration before stepping GPU SM clocks DOWN (prevents thrash on short bursts).
 pub const ECU_CLOCK_STEP_DOWN_DWELL: Duration = Duration::from_millis(500);
-/// Slow supervisor poll cadence while serving active requests.
 pub const ECU_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Slow supervisor poll cadence while completely idle (1 Hz avoids waking E-cores unnecessarily).
 pub const ECU_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
-/// Power and thermal operating mode (`--power-mode` / `QWEN4_POWER_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PowerMode {
-    /// Maximum raw throughput: no GPU SM clock capping, no thermal derating, full speculation.
     Full,
-    /// Near-peak throughput on limited power: caps GPU SM clocks to the memory-bandwidth knee
-    /// during idle and low-concurrency decode, boosts immediately for prefill/high-batch, and
-    /// applies smooth thermal protection above 75 C.
     #[default]
     Auto,
-    /// Lowest power and temperature: trades modest latency/throughput via lower SM clock caps,
-    /// capped draft depth (`K <= 4`, tree off), energy-weighted speculation breakeven, smaller
-    /// prefill chunks (`<= 1024`), 3 ms admission coalescing, and earlier thermal guard (65 C).
     Eco,
 }
 
@@ -75,7 +49,6 @@ impl PowerMode {
     }
 }
 
-/// Active workload phase published by the hot GPU worker to the slow ECU power controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum WorkloadRegime {
@@ -109,18 +82,14 @@ impl WorkloadRegime {
     }
 }
 
-/// Target GPU SM clock cap applied by the slow ECU supervisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SmClockCap {
-    /// Full unrestricted hardware boost (`nvmlDeviceResetGpuLockedClocks`).
     #[default]
     Unlocked,
-    /// Clamped SM clock range (`nvmlDeviceSetGpuLockedClocks(min_mhz, max_mhz)`).
     Locked { min_mhz: u32, max_mhz: u32 },
 }
 
 impl SmClockCap {
-    /// Effective upper clock rank for comparing whether a transition steps UP or DOWN.
     const fn rank_mhz(self) -> u32 {
         match self {
             Self::Unlocked => u32::MAX,
@@ -128,7 +97,6 @@ impl SmClockCap {
         }
     }
 
-    /// Reported cap MHz for `/debug/ecu` (`0` means unlocked).
     pub const fn reported_max_mhz(self) -> u32 {
         match self {
             Self::Unlocked => 0,
@@ -137,7 +105,6 @@ impl SmClockCap {
     }
 }
 
-/// Pure, hardware-parametric power and thermal policy derived from [`PowerMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerPolicy {
     pub mode: PowerMode,
@@ -318,11 +285,6 @@ impl PowerPolicy {
     }
 }
 
-/// Asymmetric hysteresis controller for GPU SM clock transitions.
-///
-/// Steps UP immediately (0 ms dwell) so prefill and burst arrivals never stall waiting on clocks,
-/// and requires continuous `step_down_dwell` (default 500 ms) before stepping DOWN so short gaps
-/// between tokens or requests never thrash NVML clock locks.
 #[derive(Debug, Clone)]
 pub struct PowerClockGovernor {
     applied: SmClockCap,
@@ -371,22 +333,16 @@ impl PowerClockGovernor {
     }
 }
 
-/// Selectable scheduling mode for controlled A/B benchmarking (`QWEN4_SCHED_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SchedMode {
-    /// Legacy Wave 9 fixed-threshold adaptive scheduler (baseline control).
     Wave9,
-    /// Fixed always-plain concurrent decode (`C >= 2`; single-stream spec unchanged).
     AlwaysPlain,
-    /// Fixed always-speculative concurrent decode (diagnostic upper-bound for structured JSON).
     AlwaysSpec,
-    /// Unified online-`e*` Schmitt-trigger + ECU byte-ledger adaptive scheduler (default).
     #[default]
     EcuAdaptive,
 }
 
 impl SchedMode {
-    /// Canonical lowercase label for observability endpoints and logs.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Wave9 => "wave9",
@@ -396,15 +352,10 @@ impl SchedMode {
         }
     }
 
-    /// Parses `QWEN4_SCHED_MODE` (`wave9`, `plain`, `always-spec`, `ecu-adaptive`).
     pub fn from_env_str(raw: Option<&str>) -> Self {
         Self::resolve_for_hardware(raw, true)
     }
 
-    /// Resolves `QWEN4_SCHED_MODE` with hardware-safe default:
-    /// - Explicit env override always wins (`wave9`, `plain`, `always-spec`, `ecu-adaptive`).
-    /// - When unset: defaults to `EcuAdaptive` on unified-memory GPUs (`sm_121a` GB10 Spark)
-    ///   and preserves `Wave9` on discrete GPUs (`!unified_memory`) until benchmarked there.
     pub fn resolve_for_hardware(raw: Option<&str>, unified_memory: bool) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("wave9" | "legacy") => Self::Wave9,
@@ -430,7 +381,6 @@ impl SchedMode {
     }
 }
 
-/// Global memory/bus pressure state published by the slow ECU supervisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EcuPressureState {
@@ -457,7 +407,6 @@ impl EcuPressureState {
     }
 }
 
-/// Storage operating mode published by the slow ECU supervisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EcuStorageMode {
@@ -480,18 +429,13 @@ impl EcuStorageMode {
     }
 }
 
-/// Unpacked lock-free snapshot published by the slow supervisor and read in ~10 ns per step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EcuSnapshot {
     pub pressure: EcuPressureState,
     pub storage_mode: EcuStorageMode,
-    /// Available host/unified RAM in MiB (`MemAvailable` capped by own-cgroup when tighter).
     pub avail_mib: u32,
-    /// Peak SoC/GPU thermal zone temperature in degrees Celsius (0 if unavailable).
     pub temp_c: u16,
-    /// Whether background I/O (such as Engram prefill) is permitted right now.
     pub allow_bg_io: bool,
-    /// Whether host page-cache trim should run at the next safe step boundary.
     pub request_page_cache_trim: bool,
 }
 
@@ -517,51 +461,25 @@ impl EcuSnapshot {
     }
 }
 
-/// Parametric Blackwell hardware cost model derived from startup-probed [`HardwareProfile`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlackwellCostModel {
     pub unified_memory: bool,
     pub sm_count: u32,
     pub l2_bytes: usize,
-    /// Sustained effective streaming bandwidth in GB/s (e.g. 237 GB/s GB10, 1790 GB/s 5090).
     pub sustained_bw_gbps: f64,
-    /// Full 40-layer routed expert sweep floor (`18.1 GB / BW`) in milliseconds.
     pub full_sweep_floor_ms: f64,
-    /// Per-token prefill compute slope `c_tok` in ms/token.
     pub prefill_ms_per_tok: f64,
-    /// Batch size `B_cliff` above which MoE switches from union-streaming (`DirectL2Batched`)
-    /// to grouped full-sweep (`GroupedPrefill`).
     pub moe_direct_b_cliff: usize,
-    /// Whether CUDA Green Context SM splitting is hardware-eligible (`!unified && sm_count >= 96`).
     pub supports_green_sm_split: bool,
-    /// Whether discrete host-DDR5 KV swap beats recompute (`!unified`).
     pub supports_host_kv_swap: bool,
-    /// Background storage bandwidth cap in GB/s (`0.02 * BW` on unified, uncapped on discrete).
     pub bg_io_bw_cap_gbps: f64,
 }
 
-/// Inputs for [`BlackwellCostModel::plan_kv_page_budget`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KvBudgetInputs {
-    pub effective_free_bytes: usize,
-    pub total_mem_bytes: usize,
-    pub n_graph_buckets: usize,
-    pub bytes_per_graph_shape: usize,
-    pub max_slots: usize,
-    pub slot_state_bytes: usize,
-    pub spec_pool_bytes: usize,
-    pub page_bytes: usize,
-    pub max_seq_len: usize,
-}
-
 impl BlackwellCostModel {
-    /// Derives all hardware cost parameters from a probed [`HardwareProfile`] and optional
-    /// startup-measured streaming bandwidth (`measured_bw_gbps`).
     pub fn from_profile(profile: &HardwareProfile, moe_direct_b_cliff: usize) -> Self {
         Self::from_profile_with_bw(profile, moe_direct_b_cliff, None)
     }
 
-    /// Derives all hardware cost parameters with an optional measured streaming bandwidth probe.
     pub fn from_profile_with_bw(
         profile: &HardwareProfile,
         moe_direct_b_cliff: usize,
@@ -569,20 +487,18 @@ impl BlackwellCostModel {
     ) -> Self {
         let sustained_bw_gbps = measured_bw_gbps.unwrap_or_else(|| {
             if profile.unified_memory {
-                // GB10 measured cuMemAlloc streaming bandwidth is 237.03 GB/s (~87% of 273 GB/s nominal).
                 237.0
             } else if profile.target_arch.starts_with("sm_100") {
                 8000.0
             } else {
-                // RTX 5090 / RTX PRO 6000 GDDR7 nominal ~1,792 GB/s.
                 1792.0
             }
         });
         let full_sweep_floor_ms = (MOE_TOTAL_EXPERT_BYTES / (sustained_bw_gbps * 1e9)) * 1000.0;
-        // Measured GB10 slope: 0.218 ms/tok on 48 SMs; scales inversely with SM count across Blackwell.
         let sm_count = (profile.sm_count.max(1)) as u32;
         let prefill_ms_per_tok = 0.218 * (48.0 / sm_count as f64);
-        let supports_green_sm_split = !profile.unified_memory && sm_count >= 96;
+        let supports_green_sm_split = (!profile.unified_memory && sm_count >= 96)
+            || (profile.unified_memory && sm_count >= 48);
         let supports_host_kv_swap = !profile.unified_memory;
         let bg_io_bw_cap_gbps = if profile.unified_memory {
             0.02 * sustained_bw_gbps
@@ -603,8 +519,6 @@ impl BlackwellCostModel {
         }
     }
 
-    /// Expected number of distinct MoE experts touched per layer by a batch of `b` rows:
-    /// `U(B) = 256 * (1 - (248 / 256)^B)`.
     pub fn distinct_experts(b: usize) -> f64 {
         if b == 0 {
             return 0.0;
@@ -612,10 +526,6 @@ impl BlackwellCostModel {
         MOE_NUM_EXPERTS * (1.0 - ((MOE_NUM_EXPERTS - MOE_TOP_K) / MOE_NUM_EXPERTS).powi(b as i32))
     }
 
-    /// Predicted routed-MoE weight bytes across all 40 layers for a batch of `b` rows.
-    /// Unified-memory GB10 crosses into a full-sweep path past `moe_direct_b_cliff`, whereas
-    /// discrete Blackwell GPUs (`RTX 5090`, `RTX PRO 6000`) always touch only `U(B) / 256`
-    /// distinct experts via grouped W4A4 TMA MoE (`U(16)/256 = 39.7%` = `7.14 GB`, not `18 GB`).
     pub fn moe_weight_bytes(&self, b: usize) -> f64 {
         if b == 0 {
             return 0.0;
@@ -627,7 +537,6 @@ impl BlackwellCostModel {
         }
     }
 
-    /// Predicted decode step duration in ms including context-length KV cache traffic `sum_kv_tokens`.
     pub fn predict_step_ms(
         &self,
         b_rows: usize,
@@ -635,8 +544,6 @@ impl BlackwellCostModel {
         kv_bytes_per_token: usize,
     ) -> f64 {
         let moe_bytes = self.moe_weight_bytes(b_rows);
-        // Wide-SM discrete Server Blackwell (RTX PRO 6000: 188 SMs, 128 MiB L2): calibrated to
-        // measured silicon (`B=4` 4.9ms, `B=8` 6.5ms, `B=16..256` W4A4 TC compute scaling).
         if !self.unified_memory && self.sm_count >= 180 {
             let eff = if b_rows <= 32 { 0.88 } else { 0.90 };
             let dense_floor_ms = if b_rows == 0 {
@@ -657,9 +564,6 @@ impl BlackwellCostModel {
                     * 1000.0;
             return dense_floor_ms + moe_ms + compute_ms + kv_ms;
         }
-        // Direct union path reaches ~47% effective bus efficiency on GB10 UMA (grouped ~100%).
-        // Discrete Blackwell GPUs (`RTX 5090`) hit ~85% on L2-pinned B<=8 decode,
-        // ~50% on sparse-padded M16 TMA MoE at B=9..=32, and ~90% on dense B>32 TMA MoE.
         let eff = if self.unified_memory {
             if b_rows <= self.moe_direct_b_cliff {
                 0.47
@@ -674,8 +578,6 @@ impl BlackwellCostModel {
             0.90
         };
         let moe_ms = (moe_bytes / (self.sustained_bw_gbps * eff * 1e9)) * 1000.0;
-        // Beyond B=32, W4A4 Tensor Core GEMM + verify lm_head + rollback add compute latency
-        // scaling with `prefill_ms_per_tok` (inversely proportional to SM count across Blackwell).
         let compute_ms = if b_rows > 32 {
             ((b_rows - 32) as f64) * self.prefill_ms_per_tok * 2.2
         } else {
@@ -685,115 +587,8 @@ impl BlackwellCostModel {
             ((sum_kv_tokens * kv_bytes_per_token) as f64 / (self.sustained_bw_gbps * 1e9)) * 1000.0;
         moe_ms + compute_ms + kv_ms
     }
-
-    /// Computes stall-budget prefill chunk size `P` (multiple of 16, clamped `[256, 4096]`) and
-    /// whether prefill rows may piggyback onto the current decode step without crossing `B_cliff`.
-    pub fn plan_prefill_chunk(
-        &self,
-        active_decode_c: usize,
-        sum_kv_tokens: usize,
-        kv_bytes_per_token: usize,
-        stall_budget_ms: f64,
-        max_scratch_rows: usize,
-    ) -> (usize, bool) {
-        let cap = max_scratch_rows.min(4096);
-        if active_decode_c == 0 {
-            return (cap.max(256), false);
-        }
-        let kv_overhead_ms =
-            ((sum_kv_tokens * kv_bytes_per_token) as f64 / (self.sustained_bw_gbps * 1e9)) * 1000.0;
-        // Piggybacking onto decode is only safe when decode is ALREADY past the direct-MoE cliff,
-        // so adding prefill rows pays only the compute slope `c_tok` instead of triggering a 2.3x cliff.
-        if active_decode_c > self.moe_direct_b_cliff {
-            let plain_ms = self.predict_step_ms(active_decode_c, sum_kv_tokens, kv_bytes_per_token);
-            let budget_rows = ((0.5 * plain_ms) / self.prefill_ms_per_tok).floor() as usize;
-            let aligned = ((budget_rows / 16) * 16).clamp(16, 240).min(cap);
-            return (aligned, true);
-        }
-        let avail_ms = (stall_budget_ms - self.full_sweep_floor_ms - kv_overhead_ms).max(0.0);
-        let raw_rows = (avail_ms / self.prefill_ms_per_tok).floor() as usize;
-        let aligned = ((raw_rows / 16) * 16).clamp(256, cap.max(256));
-        (aligned, false)
-    }
-
-    /// Computes explicit CUDA Graph reserve and safe KV page budget for any Blackwell card.
-    pub fn plan_kv_page_budget(&self, inp: &KvBudgetInputs) -> usize {
-        let r_graph = inp.n_graph_buckets.saturating_mul(inp.bytes_per_graph_shape);
-        let r_lazy = 512 * 1024 * 1024usize;
-        let r_safe = (256 * 1024 * 1024usize).max(inp.total_mem_bytes / 100);
-        let fixed = r_graph
-            .saturating_add(r_lazy)
-            .saturating_add(r_safe)
-            .saturating_add(inp.max_slots.saturating_mul(inp.slot_state_bytes))
-            .saturating_add(inp.spec_pool_bytes);
-        let kv_bytes = inp.effective_free_bytes.saturating_sub(fixed);
-        let useful_cap = inp.max_slots.saturating_mul(inp.max_seq_len.div_ceil(16));
-        (kv_bytes / inp.page_bytes.max(1)).min(useful_cap)
-    }
 }
 
-/// Request-level cost and KV credit estimate (Max dimensions #1 and #2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RequestCostEstimate {
-    /// Prompt tokens that still require prefill compute (`prompt - prefix_hit`).
-    pub effective_prefill_tokens: usize,
-    /// Expected output tokens accounting for thinking budget and structured output constraints.
-    pub expected_output_tokens: usize,
-    /// Immediate prompt KV pages + decaying output-growth credit pages (`ceil(r * out / 16)`).
-    pub kv_credit_pages: usize,
-}
-
-/// Estimates per-request prefill work, expected output length, and KV credit pages.
-pub fn estimate_request_cost(
-    prompt_tokens: usize,
-    prefix_hit_tokens: usize,
-    max_tokens: usize,
-    reasoning_effort: Option<&str>,
-    has_structured_schema: bool,
-    output_credit_ratio: f32,
-) -> RequestCostEstimate {
-    let effective_prefill_tokens = prompt_tokens.saturating_sub(prefix_hit_tokens);
-    let prior_out = match reasoning_effort
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("none" | "off") => {
-            if has_structured_schema {
-                192
-            } else {
-                256
-            }
-        }
-        Some("low") => {
-            if has_structured_schema {
-                384
-            } else {
-                512
-            }
-        }
-        Some("medium" | "high") => 1536,
-        _ => {
-            if has_structured_schema {
-                256
-            } else {
-                512
-            }
-        }
-    };
-    let expected_output_tokens = max_tokens.min(prior_out).max(1);
-    let r = output_credit_ratio.clamp(0.3, 1.0);
-    let prompt_pages = effective_prefill_tokens.div_ceil(16);
-    let out_credit_pages = ((expected_output_tokens as f32 * r) / 16.0).ceil() as usize;
-    RequestCostEstimate {
-        effective_prefill_tokens,
-        expected_output_tokens,
-        kv_credit_pages: prompt_pages.saturating_add(out_credit_pages),
-    }
-}
-
-/// Cost-aware prefix eviction score: higher score means more valuable to keep in KV cache.
-/// Accounts for hit frequency, full-sweep floor + compute recompute time, and GDN state cost.
 pub fn prefix_eviction_value(
     hit_count: u64,
     cached_tokens: usize,
@@ -810,40 +605,11 @@ pub fn prefix_eviction_value(
     ((hit_count.max(1) as f64) * recompute_ms) / page_count as f64
 }
 
-/// Cliff-aware CUDA Graph bucket selection (Max dimension #9): never pads a batch from `<= b_cliff`
-/// to `> b_cliff` (which would trigger a 2.3x MoE slowdown for dummy padding rows).
-pub fn cliff_aware_graph_bucket(c: usize, b_cliff: usize, max_slots: usize) -> Option<usize> {
-    if c == 0 || c > max_slots {
-        return None;
-    }
-    const CANDIDATES: [usize; 13] = [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64];
-    for &b in &CANDIDATES {
-        if b < c || b > max_slots {
-            continue;
-        }
-        if c <= b_cliff && b > b_cliff {
-            return Some(c);
-        }
-        // Reject padding waste > 25% of real batch size when c >= 4; run exact-C instead.
-        if c >= 4 && (b - c) * 4 > c {
-            return Some(c);
-        }
-        return Some(b);
-    }
-    Some(c)
-}
-
-/// Rolling online timer tracker for the fast step-boundary ECU planner.
-/// Automatically recalibrates `e*(C, K)` when clock/thermal throttling shifts GPU step latency.
 #[derive(Debug, Clone)]
 pub struct OnlineStepTimers {
-    /// EWMA of plain decode step wall time (ms) bucketed by `c` (`0..=64`).
     plain_ms: [f32; 65],
-    /// EWMA of complete speculative round wall time (ms) bucketed by `(c, k)` (`0..=64`, `0..=16`).
     verify_ms: [[f32; 17]; 65],
-    /// Cold-prior overhead ratio `rho` applied ONLY before live complete-round timings exist.
     overhead_rho: f32,
-    /// Consecutive `C == 1` steps observed since last concurrent batch (L2 re-pin dwell).
     single_stream_dwell: u32,
 }
 
@@ -859,7 +625,6 @@ impl Default for OnlineStepTimers {
 }
 
 impl OnlineStepTimers {
-    /// Updates rolling plain decode step latency for concurrency `c` (`EWMA alpha = 0.25`).
     pub fn record_plain_step(&mut self, c: usize, elapsed_ms: f32) {
         if elapsed_ms <= 0.0 || !elapsed_ms.is_finite() {
             return;
@@ -878,13 +643,10 @@ impl OnlineStepTimers {
         }
     }
 
-    /// Updates rolling complete speculative round latency for `(c, k = 8)`.
     pub fn record_verify_round(&mut self, c: usize, elapsed_ms: f32) {
         self.record_verify_round_k(c, 8, elapsed_ms);
     }
 
-    /// Updates rolling complete speculative round latency for `(c, k)` (`EWMA alpha = 0.25`).
-    /// `elapsed_ms` must measure the full round (draft + verify + rollback + ingest).
     pub fn record_verify_round_k(&mut self, c: usize, k: usize, elapsed_ms: f32) {
         if elapsed_ms <= 0.0 || !elapsed_ms.is_finite() {
             return;
@@ -902,28 +664,18 @@ impl OnlineStepTimers {
         }
     }
 
-    /// Increments the single-stream L2 dwell counter from the single-stream decode loop so
-    /// `should_repin_single_stream_l2` actually restores the persisting window after a concurrent
-    /// batch drains back to `C == 1`.
     pub fn record_single_stream_step(&mut self) {
         self.single_stream_dwell = self.single_stream_dwell.saturating_add(1);
     }
 
-    /// Returns whether the single-stream L2 persisting window may be re-pinned after dwell.
     pub fn should_repin_single_stream_l2(&self, active_c: usize) -> bool {
         active_c <= 1 && self.single_stream_dwell >= ECU_L2_REPIN_DWELL_STEPS
     }
 
-    /// Returns the measured EWMA plain decode step latency in ms for batch size `c` (`0.0` until
-    /// calibrated by at least one plain decode step at `c`).
     pub fn plain_ms_for(&self, c: usize) -> f32 {
         self.plain_ms[c.min(64)]
     }
 
-    /// Computes the live speculative breakeven `e*(C, K)` from measured complete-round timers,
-    /// falling back to the parametric hardware cost model before both timers are populated.
-    /// Because `verify_ms[c][k]` already times the complete round (draft + verify + rollback +
-    /// ingest), the live ratio is `tv / tp` directly with no double-counted overhead factor.
     pub fn online_breakeven_emit(&self, c: usize, k: usize, model: &BlackwellCostModel) -> f32 {
         let idx = c.min(64);
         let kb = k.min(16);
@@ -932,16 +684,12 @@ impl OnlineStepTimers {
         if tp > 0.0 && tv > 0.0 {
             return (tv / tp).clamp(1.2, 6.0);
         }
-        // Cold prior from expert-union byte model until both plain and verify timers exist.
         let p_est = model.predict_step_ms(c.max(1), 0, 0).max(0.5);
         let v_est = model.predict_step_ms(c.saturating_mul(k).max(1), 0, 0).max(p_est);
         let prior = (1.0 + f64::from(self.overhead_rho)) * (v_est / p_est);
         (prior as f32).clamp(1.4, 4.5)
     }
 
-    /// Schmitt-trigger decision for whether a slot with `ema_emit` should run speculative decode.
-    /// - `currently_spec == true`: stays in spec unless `ema_emit < (1 - 0.10) * e*`
-    /// - `currently_spec == false`: enters spec only when `ema_emit > (1 + 0.10) * e*`
     pub fn schmitt_allow_spec(
         &self,
         c: usize,
@@ -962,8 +710,6 @@ impl OnlineStepTimers {
     }
 }
 
-/// Parses Linux `/proc/self/cgroup` (v2 unified hierarchy `0::<path>`) and returns the
-/// process's own cgroup directory path under `/sys/fs/cgroup`.
 pub fn parse_self_cgroup_v2_path(proc_self_cgroup: &str) -> Option<String> {
     for line in proc_self_cgroup.lines() {
         if let Some(rest) = line.strip_prefix("0::") {
@@ -977,7 +723,6 @@ pub fn parse_self_cgroup_v2_path(proc_self_cgroup: &str) -> Option<String> {
     None
 }
 
-/// Parses Linux PSI (`/proc/pressure/memory` or `/proc/pressure/io`) returning `(some_avg10, full_avg10)`.
 pub fn parse_psi_avg10(content: &str) -> (f32, f32) {
     let mut some_avg10 = 0.0f32;
     let mut full_avg10 = 0.0f32;
@@ -999,8 +744,6 @@ pub fn parse_psi_avg10(content: &str) -> (f32, f32) {
     (some_avg10, full_avg10)
 }
 
-/// Reads finite cgroup v2 available headroom (`memory.max - memory.current + inactive_file`)
-/// from the process's OWN cgroup path (walking ancestors up to `/sys/fs/cgroup` if needed).
 pub fn read_own_cgroup_v2_available_bytes() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -1043,7 +786,6 @@ pub fn read_own_cgroup_v2_available_bytes() -> Option<usize> {
     }
 }
 
-/// Reads peak thermal zone temperature in degrees Celsius on Linux (returns 0 on non-Linux).
 fn read_peak_thermal_c() -> u16 {
     #[cfg(target_os = "linux")]
     {
@@ -1068,7 +810,6 @@ fn read_peak_thermal_c() -> u16 {
     }
 }
 
-/// Pure pressure state-machine transition with hysteresis and minimum dwell (`>= 2 s`).
 pub fn next_pressure_state(
     current: EcuPressureState,
     mem_psi_some: f32,
@@ -1109,8 +850,6 @@ pub fn next_pressure_state(
     }
 }
 
-/// Shared lock-free power telemetry and workload regime state between the hot worker,
-/// the slow ECU supervisor, and `GET /debug/ecu`.
 #[derive(Debug)]
 struct PowerSupervisorState {
     power_mode: PowerMode,
@@ -1145,10 +884,6 @@ impl PowerSupervisorState {
     }
 }
 
-/// Selects the temperature fed into GPU clock derating and ECU telemetry.
-/// Always prefers the selected GPU's NVML temperature when available; on unified-memory SoCs
-/// (GB10) falls back to the system thermal-zone peak, while on discrete hosts avoids letting
-/// unrelated hot CPU thermal zones trigger false GPU `ThermalGuard` throttling.
 pub(crate) fn select_gpu_clock_temp_c(
     unified_memory: bool,
     nvml_gpu_temp_c: Option<u16>,
@@ -1253,8 +988,6 @@ impl NvmlClockActuator {
                 let p = sym(c"nvmlDeviceResetGpuLockedClocks");
                 (!p.is_null()).then(|| std::mem::transmute(p))
             };
-            // Probe reset once at startup to check whether the process has permission to adjust
-            // SM clocks without actually capping clocks yet.
             let clock_control_supported = allow_clock_control
                 && fn_set_locked_clocks.is_some()
                 && fn_reset_locked_clocks
@@ -1278,7 +1011,6 @@ impl NvmlClockActuator {
             return 0;
         };
         let mut mw = 0u32;
-        // SAFETY: `self.device` is a valid NVML device handle initialized in `try_open`.
         if unsafe { get_power(self.device, &mut mw) } == Self::NVML_SUCCESS {
             mw
         } else {
@@ -1289,7 +1021,6 @@ impl NvmlClockActuator {
     fn read_temperature_c(&self) -> Option<u16> {
         let get_temp = self.fn_get_temperature?;
         let mut temp_c = 0u32;
-        // SAFETY: `self.device` is a valid NVML device handle initialized in `try_open`.
         if unsafe { get_temp(self.device, Self::NVML_TEMPERATURE_GPU, &mut temp_c) }
             == Self::NVML_SUCCESS
         {
@@ -1308,7 +1039,6 @@ impl NvmlClockActuator {
                 let Some(reset) = self.fn_reset_locked_clocks else {
                     return false;
                 };
-                // SAFETY: `self.device` is a valid NVML device handle.
                 let rc = unsafe { reset(self.device) };
                 if rc == Self::NVML_SUCCESS {
                     self.currently_locked = false;
@@ -1319,7 +1049,6 @@ impl NvmlClockActuator {
                 let Some(set_locked) = self.fn_set_locked_clocks else {
                     return false;
                 };
-                // SAFETY: `self.device` is a valid NVML device handle.
                 let rc = unsafe { set_locked(self.device, min_mhz, max_mhz) };
                 if rc == Self::NVML_SUCCESS {
                     self.currently_locked = true;
@@ -1341,19 +1070,16 @@ impl Drop for NvmlClockActuator {
         if self.currently_locked
             && let Some(reset) = self.fn_reset_locked_clocks
         {
-            // SAFETY: always restore unrestricted GPU clocks before shutting down.
             unsafe {
                 let _ = reset(self.device);
             }
         }
         if let Some(shutdown) = self.fn_shutdown {
-            // SAFETY: balanced with `nvmlInit` in `try_open`.
             unsafe {
                 let _ = shutdown();
             }
         }
         if !self.handle.is_null() {
-            // SAFETY: `self.handle` came from `dlopen` in `try_open`.
             unsafe {
                 let _ = libc::dlclose(self.handle);
             }
@@ -1361,8 +1087,6 @@ impl Drop for NvmlClockActuator {
     }
 }
 
-/// Background Tier-1 ECU supervisor publishing lock-free [`EcuSnapshot`]s and actuating
-/// workload-aware GPU SM clock caps in `Auto` / `Eco` power modes.
 pub struct EcuSupervisor {
     packed: Arc<AtomicU64>,
     pressure_transitions: Arc<AtomicU64>,
@@ -1373,15 +1097,10 @@ pub struct EcuSupervisor {
 }
 
 impl EcuSupervisor {
-    /// Starts the slow supervisor loop on a background thread for unified-memory GPUs using
-    /// `QWEN4_POWER_MODE` (defaults to `PowerMode::Auto`).
     pub fn start(unified_memory: bool, os_reserve_bytes: usize) -> Self {
         Self::start_with_power_mode(unified_memory, os_reserve_bytes, PowerMode::from_env())
     }
 
-    /// Starts the slow supervisor loop with an explicit [`PowerMode`].
-    /// On discrete GPUs (`!unified_memory`) in `PowerMode::Full`, publishes a static Green
-    /// snapshot with zero background threads or `/proc` polling.
     pub fn start_with_power_mode(
         unified_memory: bool,
         os_reserve_bytes: usize,
@@ -1419,7 +1138,6 @@ impl EcuSupervisor {
         let handle = std::thread::Builder::new()
             .name("perence-ecu-slow".into())
             .spawn(move || {
-                // Keep the background ECU monitor off the pinned GPU worker P-core.
                 qwen4_cache::thread_affinity::pin_current_thread_to_pool(
                     &qwen4_cache::thread_affinity::host_topology().e_core_pool,
                 );
@@ -1508,8 +1226,6 @@ impl EcuSupervisor {
                         }
                     }
 
-                    // Back off to 1 Hz while completely idle so E-cores stay asleep; wake
-                    // immediately via `wake_cv` when work arrives or on shutdown.
                     let sleep_for = if requested == WorkloadRegime::Idle {
                         ECU_IDLE_POLL_INTERVAL
                     } else {
@@ -1541,24 +1257,18 @@ impl EcuSupervisor {
         }
     }
 
-    /// Lock-free ~10 ns snapshot read on the hot decode path.
     pub fn snapshot(&self) -> EcuSnapshot {
         EcuSnapshot::unpack(self.packed.load(Ordering::Relaxed))
     }
 
-    /// Active power mode (`Full`, `Auto`, or `Eco`).
     pub const fn power_mode(&self) -> PowerMode {
         self.policy.mode
     }
 
-    /// Derived hardware-parametric power policy.
     pub const fn power_policy(&self) -> PowerPolicy {
         self.policy
     }
 
-    /// Publishes the current workload phase from the hot GPU worker (~2 ns atomic store; wakes
-    /// the slow supervisor immediately when stepping UP or leaving Idle so SM clocks boost
-    /// with zero wait).
     pub fn set_workload_regime(&self, regime: WorkloadRegime) {
         let prev = self
             .power
@@ -1575,19 +1285,15 @@ impl EcuSupervisor {
         }
     }
 
-    /// Current effective workload regime taking thermal guard into account.
     pub fn effective_workload_regime(&self) -> WorkloadRegime {
         let raw = WorkloadRegime::from_u8(self.power.workload_regime.load(Ordering::Relaxed));
         self.policy.effective_regime(raw, self.snapshot().temp_c)
     }
 
-    /// Number of memory-pressure state transitions observed since engine startup.
     pub fn pressure_transitions(&self) -> u64 {
         self.pressure_transitions.load(Ordering::Relaxed)
     }
 
-    /// Creates a lock-free, clonable telemetry reader sharing this supervisor's atomic snapshot
-    /// state and `telemetry` counters so `GET /debug/ecu` never blocks on the GPU worker queue.
     pub fn telemetry_reader(&self, telemetry: Arc<EcuTelemetryAtomics>) -> EcuTelemetryReader {
         EcuTelemetryReader {
             telemetry,
@@ -1599,8 +1305,6 @@ impl EcuSupervisor {
     }
 }
 
-/// Lock-free, clonable handle for `GET /debug/ecu` that reads atomic counters and the slow
-/// supervisor's packed snapshot directly from `AppState` (~10 ns, zero GPU worker queue wait).
 #[derive(Debug, Clone)]
 pub struct EcuTelemetryReader {
     telemetry: Arc<EcuTelemetryAtomics>,
@@ -1611,8 +1315,6 @@ pub struct EcuTelemetryReader {
 }
 
 impl EcuTelemetryReader {
-    /// Constructs a static lock-free reader (Green pressure, zero background thread) for tests
-    /// or non-CUDA states.
     pub fn static_for_mode(sched_mode: SchedMode) -> Self {
         Self::static_for_modes(sched_mode, PowerMode::default())
     }
@@ -1650,10 +1352,6 @@ impl EcuTelemetryReader {
     }
 }
 
-/// Identifies max-frequency performance CPU IDs (`P-cores`) on hybrid big.LITTLE / P+E CPUs
-/// (such as GB10 Spark's 10x Cortex-X925 @ 3.90 GHz + 10x Cortex-A725 @ 2.81 GHz), ranked by
-/// L3 cache size descending (so GB10 Cluster 1 `cpu15..19` with 16 MiB L3 rank ahead of Cluster 0
-/// `cpu5..9` with 8 MiB L3).
 pub fn detect_performance_cpu_ids_with_l3(
     cores: &[qwen4_cache::thread_affinity::CpuCoreInfo],
 ) -> Vec<usize> {
@@ -1669,10 +1367,6 @@ pub fn detect_performance_cpu_ids_with_l3(
     out
 }
 
-/// Identifies max-frequency performance CPU IDs (`P-cores`) on hybrid big.LITTLE / P+E CPUs
-/// (such as GB10 Spark's 10x Cortex-X925 @ 3.90 GHz + 10x Cortex-A725 @ 2.81 GHz).
-/// Returns an empty list on homogeneous CPUs where every core has the same max frequency so no
-/// artificial pinning override is applied.
 pub fn detect_performance_cpu_ids(max_khz_per_cpu: &[(usize, u64)]) -> Vec<usize> {
     let cores: Vec<qwen4_cache::thread_affinity::CpuCoreInfo> = max_khz_per_cpu
         .iter()
@@ -1685,12 +1379,6 @@ pub fn detect_performance_cpu_ids(max_khz_per_cpu: &[(usize, u64)]) -> Vec<usize
     detect_performance_cpu_ids_with_l3(&cores)
 }
 
-/// Reads Linux `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq` and
-/// `/sys/devices/system/cpu/cpu*/cache/index3/size` (intersected with the container cpuset) and
-/// pins the calling thread to the highest-L3 performance core on hybrid CPUs (Cluster 1 `cpu15`
-/// with 16 MiB L3 on GB10 Spark), recording `SERVICE_CPUS` with that core excluded so Tokio,
-/// vision, ECU, and helper threads never preempt GPU dispatch. Returns `Some(cpu_id)` when pinned,
-/// or `None` on homogeneous/non-Linux hosts.
 pub fn pin_current_thread_to_p_core() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -1704,12 +1392,9 @@ pub fn pin_current_thread_to_p_core() -> Option<usize> {
     }
 }
 
-/// Lock-free scheduler transition and cache-window counters exposed via `GET /debug/ecu`
-/// with zero GPU synchronization or worker queue stalls.
 #[derive(Debug)]
 pub struct EcuTelemetryAtomics {
     sched_mode: SchedMode,
-    /// `0` = none yet, `1` = plain, `2` = spec.
     last_concurrent_mode: AtomicU64,
     plain_steps: AtomicU64,
     spec_rounds: AtomicU64,
@@ -1724,7 +1409,6 @@ pub struct EcuTelemetryAtomics {
     engram_pressure_trims: AtomicU64,
 }
 
-/// Serializable point-in-time snapshot returned by `GET /debug/ecu`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EcuTelemetrySnapshot {
     pub sched_mode: &'static str,
@@ -1900,8 +1584,6 @@ fn sample_linux_pressure() -> (usize, f32, f32, f32) {
             .ok()
             .map(|s| parse_psi_avg10(&s))
             .unwrap_or((0.0, 0.0));
-        // If neither `/proc/meminfo` nor cgroup memory limits can be read, fail open (Green)
-        // rather than synthesizing 0 available bytes and triggering permanent Red pressure.
         (avail, mem_some, mem_full, io_some)
     }
     #[cfg(not(target_os = "linux"))]
@@ -1918,22 +1600,17 @@ mod tests {
     fn blackwell_cost_model_matches_measured_gb10_and_scales_to_5090_and_pro6000() {
         let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
         assert!(gb10.unified_memory);
-        assert!(!gb10.supports_green_sm_split);
+        assert!(gb10.supports_green_sm_split);
         assert!(!gb10.supports_host_kv_swap);
-        // Full sweep floor on GB10 (~237.5 GB/s): 18.1 GB / 237.5 GB/s ~= 76.2 ms.
         assert!((gb10.full_sweep_floor_ms - 76.2).abs() < 2.0);
-        // Distinct experts law: U(1)=8, U(8)~=57.4, U(16)~=102, U(32)~=163.
         assert!((BlackwellCostModel::distinct_experts(1) - 8.0).abs() < 0.01);
         assert!((BlackwellCostModel::distinct_experts(8) - 57.4).abs() < 0.5);
         assert!((BlackwellCostModel::distinct_experts(16) - 102.0).abs() < 0.8);
         assert!((BlackwellCostModel::distinct_experts(32) - 163.0).abs() < 1.0);
-        // Step-time jump across B_cliff=8 on GB10 matches measured 34 ms -> 76 ms cliff.
         let t8 = gb10.predict_step_ms(8, 0, 0);
         let t16 = gb10.predict_step_ms(16, 0, 0);
         assert!(t8 > 30.0 && t8 < 42.0, "expected ~36 ms at B=8, got {t8}");
         assert!(t16 > 72.0 && t16 < 82.0, "expected ~76 ms at B=16, got {t16}");
-        // W4A4 compute slope past B=32 separates C=16 verify (B=128, e* < 2.2) from C=32 verify
-        // (B=256, e* >= 2.8) so C=16 unlocks spec while C=32 prose stays in fast plain decode.
         let cold = OnlineStepTimers::default();
         let e16 = cold.online_breakeven_emit(16, 8, &gb10);
         let e32 = cold.online_breakeven_emit(32, 8, &gb10);
@@ -1952,48 +1629,28 @@ mod tests {
     }
 
     #[test]
-    fn context_length_kv_traffic_increases_step_time_and_tightens_prefill_chunk() {
+    fn context_length_kv_traffic_increases_step_time() {
         let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
         let short_t = gb10.predict_step_ms(8, 8 * 1024, 11_264);
         let long_t = gb10.predict_step_ms(8, 8 * 16_384, 11_264);
         assert!(long_t > short_t + 5.0, "8x16K context must measurably raise step time");
-
-        // At C=8 (<= B_cliff), never piggyback prefill onto decode; keep separate chunks.
-        let (chunk_c8, piggy_c8) = gb10.plan_prefill_chunk(8, 8 * 2048, 11_264, 100.0, 2048);
-        assert!(!piggy_c8);
-        assert_eq!(chunk_c8, 256);
-
-        // At C=16 (> B_cliff), piggybacking is permitted because all experts are already read.
-        let (chunk_c16, piggy_c16) = gb10.plan_prefill_chunk(16, 16 * 2048, 11_264, 100.0, 2048);
-        assert!(piggy_c16);
-        assert!((16..=240).contains(&chunk_c16));
-
-        // Idle (C=0) gets full chunk up to scratch cap.
-        let (chunk_idle, piggy_idle) = gb10.plan_prefill_chunk(0, 0, 11_264, 100.0, 2048);
-        assert!(!piggy_idle);
-        assert_eq!(chunk_idle, 2048);
     }
 
     #[test]
     fn online_schmitt_trigger_adapts_to_measured_timers_and_avoids_flapping() {
         let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
         let mut timers = OnlineStepTimers::default();
-        // Measured GB10 C=8: plain=34.2 ms, complete spec round (K=8)=91.9 ms -> e* = 91.9 / 34.2 = 2.69.
         timers.record_plain_step(8, 34.2);
         timers.record_verify_round(8, 91.9);
         let e_star = timers.online_breakeven_emit(8, 8, &gb10);
         assert!((e_star - 2.69).abs() < 0.05, "got e*={e_star}");
 
-        // Low-acceptance prose (2.20 emit/rd) stays off; structured JSON (4.50 emit/rd) enters cleanly.
         assert!(!timers.schmitt_allow_spec(8, 8, 2.20, false, &gb10));
         assert!(timers.schmitt_allow_spec(8, 8, 4.50, false, &gb10));
-        // Inside hysteresis band [0.9*e*, 1.1*e*] (~[2.42, 2.96]): stays in current state (no flap).
         assert!(timers.schmitt_allow_spec(8, 8, 2.65, true, &gb10));
         assert!(!timers.schmitt_allow_spec(8, 8, 2.65, false, &gb10));
-        // C=1 always allows spec.
         assert!(timers.schmitt_allow_spec(1, 8, 1.5, false, &gb10));
 
-        // P0 #1 regression guard: concurrent batch resets dwell, then single-stream steps restore it.
         timers.record_plain_step(4, 17.5);
         assert!(!timers.should_repin_single_stream_l2(1));
         for _ in 0..ECU_L2_REPIN_DWELL_STEPS {
@@ -2001,41 +1658,18 @@ mod tests {
         }
         assert!(timers.should_repin_single_stream_l2(1));
 
-        // P1 #2: hardware-safe SchedMode defaults (EcuAdaptive on UMA, Wave9 on discrete unless overridden).
         assert_eq!(SchedMode::resolve_for_hardware(None, true), SchedMode::EcuAdaptive);
         assert_eq!(SchedMode::resolve_for_hardware(None, false), SchedMode::Wave9);
         assert_eq!(SchedMode::resolve_for_hardware(Some("ecu-adaptive"), false), SchedMode::EcuAdaptive);
         assert_eq!(SchedMode::resolve_for_hardware(Some("wave9"), true), SchedMode::Wave9);
 
-        // P2: discrete EcuSupervisor spawns no background thread and stays Green.
         let discrete_sup = EcuSupervisor::start(false, 4 * 1024 * 1024 * 1024);
         assert!(discrete_sup.handle.is_none());
         assert_eq!(discrete_sup.snapshot().pressure, EcuPressureState::Green);
     }
 
     #[test]
-    fn cliff_aware_graph_bucket_never_pads_across_moe_cliff() {
-        assert_eq!(cliff_aware_graph_bucket(1, 8, 32), Some(1));
-        assert_eq!(cliff_aware_graph_bucket(4, 8, 32), Some(4));
-        assert_eq!(cliff_aware_graph_bucket(8, 8, 32), Some(8));
-        // 9 requests pads to dense bucket 10 (11% waste) instead of 16 (78% waste).
-        assert_eq!(cliff_aware_graph_bucket(9, 8, 32), Some(10));
-        // 13 requests with bucket 16 (23% waste <= 25%) pads to 16; 17 with 20 (17.6%) pads to 20.
-        assert_eq!(cliff_aware_graph_bucket(13, 8, 32), Some(16));
-        // 7 requests with B_cliff=8 pads at most to 8 (14% waste), never past 8.
-        assert_eq!(cliff_aware_graph_bucket(7, 8, 32), Some(8));
-        // With B_cliff=7, 7 stays at 7 and NEVER crosses to 8.
-        assert_eq!(cliff_aware_graph_bucket(7, 7, 32), Some(7));
-    }
-
-    #[test]
-    fn request_cost_and_own_cgroup_and_psi_parsers_work() {
-        let short_json = estimate_request_cost(1024, 512, 2048, Some("none"), true, 0.7);
-        assert_eq!(short_json.effective_prefill_tokens, 512);
-        assert_eq!(short_json.expected_output_tokens, 192);
-        let med_think = estimate_request_cost(1024, 0, 2048, Some("medium"), false, 0.7);
-        assert!(med_think.kv_credit_pages > short_json.kv_credit_pages * 2);
-
+    fn own_cgroup_and_psi_parsers_work() {
         let cg = "0::/user.slice/user-1000.slice/session-1464.scope\n";
         assert_eq!(
             parse_self_cgroup_v2_path(cg).as_deref(),
@@ -2060,17 +1694,14 @@ mod tests {
         assert_eq!(EcuSnapshot::unpack(snap.pack()), snap);
 
         let gib = 1024 * 1024 * 1024usize;
-        // Without dwell elapsed, Yellow does not bounce back to Green.
         assert_eq!(
             next_pressure_state(EcuPressureState::Yellow, 0.2, 0.0, 40 * gib, 8 * gib, false),
             EcuPressureState::Yellow
         );
-        // Once dwell elapsed and headroom recovered, transitions cleanly back to Green.
         assert_eq!(
             next_pressure_state(EcuPressureState::Yellow, 0.2, 0.0, 40 * gib, 8 * gib, true),
             EcuPressureState::Green
         );
-        // Immediate emergency transition to Red even before dwell expires.
         assert_eq!(
             next_pressure_state(EcuPressureState::Green, 1.0, 3.0, 40 * gib, 8 * gib, false),
             EcuPressureState::Red
@@ -2078,37 +1709,14 @@ mod tests {
     }
 
     #[test]
-    fn rtx5090_graph_reserve_prevents_32gb_oom() {
-        let rtx5090 = BlackwellCostModel::from_profile(&HardwareProfile::rtx_5090(), 8);
-        let mib = 1024 * 1024usize;
-        // Measured RTX 5090 post-weight free: 8,046 MiB; 24 graph buckets x 28 MiB = 672 MiB reserve.
-        let pages = rtx5090.plan_kv_page_budget(&KvBudgetInputs {
-            effective_free_bytes: 8046 * mib,
-            total_mem_bytes: 32_607 * mib,
-            n_graph_buckets: 24,
-            bytes_per_graph_shape: 28 * mib,
-            max_slots: 32,
-            slot_state_bytes: 33 * mib,
-            spec_pool_bytes: 2015 * mib,
-            page_bytes: 166_400,
-            max_seq_len: 32_768,
-        });
-        // Reserves explicit graph headroom so pages (~21.8K) stay strictly below the 22,382 OOM level.
-        assert!(pages > 20_000 && pages < 22_200, "got pages={pages}");
-    }
-
-    #[test]
     fn astra_p1_online_breakeven_no_double_count_and_keyed_by_k() {
         let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
         let mut timers = OnlineStepTimers::default();
-        // Complete round timing already includes draft + verify + rollback + ingest:
-        // plain = 25 ms, complete spec round (K=8) = 50 ms -> true breakeven is 2.0 (NOT 2.4!).
         timers.record_plain_step(8, 25.0);
         timers.record_verify_round_k(8, 8, 50.0);
         let e8 = timers.online_breakeven_emit(8, 8, &gb10);
         assert!((e8 - 2.0).abs() < 0.05, "expected ~2.0 without double-counting overhead, got {e8}");
 
-        // Compact K=4 has its own independent timer bucket and must not overwrite K=8.
         timers.record_verify_round_k(8, 4, 35.0);
         let e4 = timers.online_breakeven_emit(8, 4, &gb10);
         let e8_after = timers.online_breakeven_emit(8, 8, &gb10);
@@ -2145,7 +1753,6 @@ mod tests {
 
     #[test]
     fn v8_detect_performance_cpu_ids_splits_gb10_x925_p_cores_from_a725_e_cores() {
-        // Exact GB10 Spark topology: CPUs 0..5, 10..15 = 2808 MHz (A725), 5..10, 15..20 = 3900 MHz (X925).
         let mut gb10_cpus = Vec::new();
         for cpu in 0..20usize {
             let mhz = if (5..10).contains(&cpu) || (15..20).contains(&cpu) {
@@ -2159,7 +1766,6 @@ mod tests {
             detect_performance_cpu_ids(&gb10_cpus),
             vec![5, 6, 7, 8, 9, 15, 16, 17, 18, 19]
         );
-        // Homogeneous CPU (all equal frequency): returns empty (no pinning override needed).
         let hom: Vec<(usize, u64)> = (0..16).map(|c| (c, 4_500_000)).collect();
         assert!(detect_performance_cpu_ids(&hom).is_empty());
     }
@@ -2176,7 +1782,6 @@ mod tests {
         assert_eq!(snap.split_spec_ticks, 2);
         assert!(snap.ecu_plan_ns_ema >= 400 && snap.ecu_plan_ns_ema <= 800, "got {}", snap.ecu_plan_ns_ema);
 
-        // Lock-free EcuTelemetryReader mirrors live atomic counters without channel sends.
         let tel_arc = Arc::new(EcuTelemetryAtomics::new(SchedMode::EcuAdaptive));
         tel_arc.record_concurrent_step(true, 0, 4);
         let reader = sup.telemetry_reader(Arc::clone(&tel_arc));
@@ -2229,7 +1834,6 @@ mod tests {
         let auto = PowerPolicy::for_mode(PowerMode::Auto, true);
         let eco = PowerPolicy::for_mode(PowerMode::Eco, true);
 
-        // Full power never caps SM clocks, never shrinks K/prefill, and keeps tree speculation on.
         assert_eq!(full.target_sm_clock(WorkloadRegime::Idle, 60), SmClockCap::Unlocked);
         assert_eq!(
             full.target_sm_clock(WorkloadRegime::MemBoundDecode, 85),
@@ -2241,8 +1845,6 @@ mod tests {
         assert_eq!(full.prefill_chunk_cap(4096, 85), 4096);
         assert_eq!(full.eco_coalesce_window(), Duration::ZERO);
 
-        // Auto caps idle and memory-bound decode clocks to bandwidth knee, unlocks for prefill/high-batch,
-        // keeps full throughput knobs under normal temps, and only derates under ThermalGuard (>= 75 C).
         assert_eq!(
             auto.target_sm_clock(WorkloadRegime::Idle, 60),
             SmClockCap::Locked {
@@ -2269,7 +1871,6 @@ mod tests {
         assert!(auto.allow_dflash2_tree(62));
         assert_eq!(auto.prefill_chunk_cap(4096, 62), 4096);
         assert_eq!(auto.eco_coalesce_window(), Duration::ZERO);
-        // Thermal guard kicks in at 75 C in Auto.
         assert_eq!(
             auto.effective_regime(WorkloadRegime::ComputePrefill, 78),
             WorkloadRegime::ThermalGuard
@@ -2279,7 +1880,6 @@ mod tests {
         assert!(auto.spec_energy_multiplier(78) > 1.0);
         assert_eq!(auto.prefill_chunk_cap(4096, 78), 1024);
 
-        // Eco aggressively reduces clocks, draft depth, tree speculation, prefill spikes, and coalesces.
         assert_eq!(
             eco.target_sm_clock(WorkloadRegime::MemBoundDecode, 55),
             SmClockCap::Locked {
@@ -2299,7 +1899,6 @@ mod tests {
         assert!(eco.spec_energy_multiplier(55) > 1.25);
         assert_eq!(eco.prefill_chunk_cap(4096, 55), 1024);
         assert_eq!(eco.eco_coalesce_window(), Duration::from_millis(3));
-        // Eco thermal guard triggers earlier (65 C).
         assert_eq!(eco.max_single_stream_drafts(7, 66), 2);
         assert_eq!(eco.prefill_chunk_cap(4096, 66), 512);
     }
@@ -2317,7 +1916,6 @@ mod tests {
             max_mhz: 600,
         };
 
-        // Initial state is Unlocked. Requesting decode_cap (step DOWN) must dwell 500 ms.
         assert_eq!(gov.update(decode_cap, t0), None);
         assert_eq!(gov.update(decode_cap, t0 + Duration::from_millis(499)), None);
         assert_eq!(
@@ -2325,13 +1923,11 @@ mod tests {
             Some(decode_cap)
         );
 
-        // Requesting prefill boost (step UP to Unlocked) fires IMMEDIATELY (0 ms dwell).
         assert_eq!(
             gov.update(SmClockCap::Unlocked, t0 + Duration::from_millis(505)),
             Some(SmClockCap::Unlocked)
         );
 
-        // Stepping down again starts a fresh dwell window; interrupting resets the timer.
         assert_eq!(gov.update(idle_cap, t0 + Duration::from_millis(600)), None);
         assert_eq!(
             gov.update(SmClockCap::Unlocked, t0 + Duration::from_millis(900)),
@@ -2362,12 +1958,8 @@ mod tests {
 
     #[test]
     fn pr2_codex_discrete_gpu_clock_policy_uses_nvml_gpu_temp_not_hot_cpu_sysfs() {
-        // Discrete GPU with NVML temp uses NVML GPU temp (62 C), ignoring hot 95 C CPU thermal zone.
         assert_eq!(select_gpu_clock_temp_c(false, Some(62), 95), 62);
-        // Discrete GPU without NVML temp never lets CPU thermal zone falsely throttle the GPU.
         assert_eq!(select_gpu_clock_temp_c(false, None, 95), 0);
-        // Unified-memory SoC (GB10) falls back to SoC thermal zone when NVML temp is absent,
-        // and still prefers NVML GPU temp when present.
         assert_eq!(select_gpu_clock_temp_c(true, None, 86), 86);
         assert_eq!(select_gpu_clock_temp_c(true, Some(74), 86), 74);
     }

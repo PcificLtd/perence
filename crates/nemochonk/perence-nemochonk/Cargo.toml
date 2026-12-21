@@ -8,7 +8,8 @@ description = "Dedicated NVIDIA DGX Spark GB10 (sm_121a) inference server, Tekke
 
 [features]
 default = []
-cuda = ["nemochonk-model/cuda"]
+cuda = ["dep:nemochonk-model", "nemochonk-model/cuda"]
+tp2 = ["nemochonk-model/tp2"]
 
 [dependencies]
 anyhow.workspace = true
@@ -16,10 +17,10 @@ base64.workspace = true
 fancy-regex.workspace = true
 libc.workspace = true
 nemochonk-core.workspace = true
-nemochonk-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+nemochonk-model = { workspace = true, optional = true }

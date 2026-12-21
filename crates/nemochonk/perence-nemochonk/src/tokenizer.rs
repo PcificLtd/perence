@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -8,29 +9,35 @@ use fancy_regex::Regex;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
-struct TekkenJson {
-    config: TekkenConfig,
-    vocab: Vec<TekkenVocabEntry>,
-    special_tokens: Vec<TekkenSpecialToken>,
+struct TekkenJson<'a> {
+    #[serde(borrow)]
+    config: TekkenConfig<'a>,
+    #[serde(borrow)]
+    vocab: Vec<TekkenVocabEntry<'a>>,
+    #[serde(borrow)]
+    special_tokens: Vec<TekkenSpecialToken<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct TekkenConfig {
-    pattern: String,
+struct TekkenConfig<'a> {
+    #[serde(borrow)]
+    pattern: Cow<'a, str>,
     default_vocab_size: usize,
     default_num_special_tokens: usize,
 }
 
 #[derive(Debug, Deserialize)]
-struct TekkenVocabEntry {
+struct TekkenVocabEntry<'a> {
     rank: u32,
-    token_bytes: String,
+    #[serde(borrow)]
+    token_bytes: Cow<'a, str>,
 }
 
 #[derive(Debug, Deserialize)]
-struct TekkenSpecialToken {
+struct TekkenSpecialToken<'a> {
     rank: u32,
-    token_str: String,
+    #[serde(borrow)]
+    token_str: Cow<'a, str>,
     #[serde(default)]
     is_control: bool,
 }
@@ -39,37 +46,48 @@ pub struct TekkenTokenizer {
     pattern: Regex,
     num_special_tokens: u32,
     vocab_size: usize,
-    encoder: HashMap<Vec<u8>, u32>,
-    decoder: Vec<Vec<u8>>,
+    encoder: HashMap<Box<[u8]>, u32>,
+    decoder_data: Vec<u8>,
+    decoder_spans: Vec<(u32, u32)>,
     special_by_id: Vec<Option<(String, bool)>>,
     special_by_str: HashMap<String, u32>,
 }
 
 impl TekkenTokenizer {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let raw = std::fs::read_to_string(path.as_ref())
+        let raw = std::fs::read(path.as_ref())
             .with_context(|| format!("read tekken.json at {}", path.as_ref().display()))?;
-        Self::from_json_str(&raw)
+        Self::from_json_bytes(&raw)
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self> {
-        let parsed: TekkenJson = serde_json::from_str(raw).context("parse tekken.json")?;
+        Self::from_json_bytes(raw.as_bytes())
+    }
+
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self> {
+        let parsed: TekkenJson<'_> = serde_json::from_slice(raw).context("parse tekken.json")?;
         let num_special = parsed.config.default_num_special_tokens;
         let max_bpe = parsed.config.default_vocab_size.saturating_sub(num_special);
         let pattern = Regex::new(&parsed.config.pattern).context("compile tekken regex")?;
 
         let mut encoder = HashMap::with_capacity(max_bpe);
-        let mut decoder = vec![Vec::new(); max_bpe];
+        let mut decoder_data = Vec::with_capacity(max_bpe.saturating_mul(6));
+        let mut decoder_spans = vec![(0u32, 0u32); max_bpe];
+        let mut scratch = Vec::with_capacity(64);
         for entry in parsed.vocab {
             let r = entry.rank as usize;
             if r >= max_bpe {
                 continue;
             }
-            let bytes = STANDARD
-                .decode(&entry.token_bytes)
+            scratch.clear();
+            STANDARD
+                .decode_vec(entry.token_bytes.as_bytes(), &mut scratch)
                 .with_context(|| format!("base64 decode rank {r}"))?;
-            encoder.insert(bytes.clone(), entry.rank);
-            decoder[r] = bytes;
+            let off = u32::try_from(decoder_data.len()).context("tokenizer decoder arena overflow")?;
+            let len = u32::try_from(scratch.len()).context("tokenizer token length overflow")?;
+            decoder_data.extend_from_slice(&scratch);
+            decoder_spans[r] = (off, len);
+            encoder.insert(Box::<[u8]>::from(scratch.as_slice()), entry.rank);
         }
 
         let mut special_by_id = vec![None; num_special];
@@ -77,8 +95,9 @@ impl TekkenTokenizer {
         for st in parsed.special_tokens {
             let id = st.rank as usize;
             if id < num_special {
-                special_by_str.insert(st.token_str.clone(), st.rank);
-                special_by_id[id] = Some((st.token_str, st.is_control));
+                let s = st.token_str.into_owned();
+                special_by_str.insert(s.clone(), st.rank);
+                special_by_id[id] = Some((s, st.is_control));
             }
         }
 
@@ -87,7 +106,8 @@ impl TekkenTokenizer {
             num_special_tokens: num_special as u32,
             vocab_size: parsed.config.default_vocab_size,
             encoder,
-            decoder,
+            decoder_data,
+            decoder_spans,
             special_by_id,
             special_by_str,
         })
@@ -96,10 +116,12 @@ impl TekkenTokenizer {
     pub fn synthetic_for_test() -> Self {
         let num_special = 1000usize;
         let mut encoder = HashMap::with_capacity(256);
-        let mut decoder = vec![Vec::new(); 256];
+        let mut decoder_data = Vec::with_capacity(256);
+        let mut decoder_spans = vec![(0u32, 0u32); 256];
         for b in 0u8..=255u8 {
-            encoder.insert(vec![b], u32::from(b));
-            decoder[b as usize] = vec![b];
+            encoder.insert(Box::<[u8]>::from(&[b][..]), u32::from(b));
+            decoder_spans[b as usize] = (decoder_data.len() as u32, 1);
+            decoder_data.push(b);
         }
         let mut special_by_id = vec![None; num_special];
         let mut special_by_str = HashMap::new();
@@ -132,7 +154,8 @@ impl TekkenTokenizer {
             num_special_tokens: num_special as u32,
             vocab_size: 262_144,
             encoder,
-            decoder,
+            decoder_data,
+            decoder_spans,
             special_by_id,
             special_by_str,
         }
@@ -159,9 +182,17 @@ impl TekkenTokenizer {
 
     pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
+        self.encode_ordinary_into(text, &mut out);
+        out
+    }
+
+    pub fn encode_ordinary_into(&self, text: &str, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
         if text.len() <= 4096 {
-            self.encode_ordinary_chunk(text, &mut out);
-            return out;
+            self.encode_ordinary_chunk(text, out);
+            return;
         }
         let bytes = text.as_bytes();
         let mut start = 0usize;
@@ -190,10 +221,9 @@ impl TekkenTokenizer {
                     }
                 };
             }
-            self.encode_ordinary_chunk(&text[start..end], &mut out);
+            self.encode_ordinary_chunk(&text[start..end], out);
             start = end;
         }
-        out
     }
 
     fn encode_ordinary_chunk(&self, text: &str, out: &mut Vec<u32>) {
@@ -286,18 +316,7 @@ impl TekkenTokenizer {
     pub fn decode(&self, ids: &[u32], skip_control: bool) -> String {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
-            if id < self.num_special_tokens {
-                if let Some((s, is_ctrl)) = self.special_str(id)
-                    && (!skip_control || !is_ctrl)
-                {
-                    bytes.extend_from_slice(s.as_bytes());
-                }
-            } else {
-                let rank = (id - self.num_special_tokens) as usize;
-                if let Some(b) = self.decoder.get(rank) {
-                    bytes.extend_from_slice(b);
-                }
-            }
+            self.push_token_bytes(id, skip_control, &mut bytes);
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
@@ -311,8 +330,12 @@ impl TekkenTokenizer {
             }
         } else {
             let rank = (id - self.num_special_tokens) as usize;
-            if let Some(b) = self.decoder.get(rank) {
-                buf.extend_from_slice(b);
+            if let Some(&(off, len)) = self.decoder_spans.get(rank)
+                && len > 0
+            {
+                let start = off as usize;
+                let end = start + len as usize;
+                buf.extend_from_slice(&self.decoder_data[start..end]);
             }
         }
     }
@@ -325,40 +348,60 @@ pub struct StreamingUtf8Decoder {
 
 impl StreamingUtf8Decoder {
     pub fn push(&mut self, bytes: &[u8]) -> String {
+        let mut out = String::new();
+        self.push_into(bytes, &mut out);
+        out
+    }
+
+    pub fn push_into(&mut self, bytes: &[u8], out: &mut String) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.pending.is_empty()
+            && let Ok(s) = std::str::from_utf8(bytes)
+        {
+            out.push_str(s);
+            return;
+        }
         self.pending.extend_from_slice(bytes);
-        self.drain_valid()
+        self.drain_valid_into(out);
     }
 
     pub fn flush(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
-        let s = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        s
+        let mut out = String::new();
+        self.flush_into(&mut out);
+        out
     }
 
-    fn drain_valid(&mut self) -> String {
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let out = s.to_string();
-                self.pending.clear();
-                out
-            }
-            Err(e) => {
-                let valid_up_to = e.valid_up_to();
-                let mut out = String::new();
-                if valid_up_to > 0 {
-                    out.push_str(std::str::from_utf8(&self.pending[..valid_up_to]).unwrap());
+    pub fn flush_into(&mut self, out: &mut String) {
+        if self.pending.is_empty() {
+            return;
+        }
+        out.push_str(&String::from_utf8_lossy(&self.pending));
+        self.pending.clear();
+    }
+
+    fn drain_valid_into(&mut self, out: &mut String) {
+        while !self.pending.is_empty() {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    return;
                 }
-                if let Some(err_len) = e.error_len() {
-                    out.push('\u{FFFD}');
-                    self.pending.drain(..valid_up_to + err_len);
-                    out.push_str(&self.drain_valid());
-                } else {
-                    self.pending.drain(..valid_up_to);
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.push_str(std::str::from_utf8(&self.pending[..valid_up_to]).unwrap());
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..valid_up_to + err_len);
+                    } else {
+                        self.pending.drain(..valid_up_to);
+                        return;
+                    }
                 }
-                out
             }
         }
     }
@@ -397,5 +440,57 @@ mod tests {
         let mut unchunked = Vec::new();
         tok.encode_ordinary_chunk(&s, &mut unchunked);
         assert_eq!(chunked, unchunked);
+    }
+
+    #[test]
+    fn from_json_str_uses_flat_arena_and_roundtrips_sparse_ranks() {
+        let json = r#"{
+            "config": {
+                "pattern": "\\s+|\\S+",
+                "default_vocab_size": 1008,
+                "default_num_special_tokens": 1000
+            },
+            "vocab": [
+                {"rank": 0, "token_bytes": "aGk="},
+                {"rank": 3, "token_bytes": "IPCfmoA="},
+                {"rank": 10, "token_bytes": "b3Zlcg=="}
+            ],
+            "special_tokens": [
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 34, "token_str": "[THINK]", "is_control": false}
+            ]
+        }"#;
+        let tok = TekkenTokenizer::from_json_str(json).unwrap();
+        assert_eq!(tok.vocab_size(), 1008);
+        assert_eq!(tok.special_str(1), Some(("<s>", true)));
+        assert_eq!(tok.special_str(34), Some(("[THINK]", false)));
+        let mut ids = Vec::new();
+        tok.encode_ordinary_into("hi", &mut ids);
+        assert_eq!(ids, vec![1000]);
+        assert_eq!(tok.decode(&[1000, 1003, 1001, 1010], true), "hi 🚀");
+        let mut raw = Vec::new();
+        tok.push_token_bytes(1003, true, &mut raw);
+        assert_eq!(raw, " 🚀".as_bytes());
+    }
+
+    #[test]
+    fn streaming_utf8_push_into_handles_ascii_split_and_invalid_bytes() {
+        let mut dec = StreamingUtf8Decoder::default();
+        let mut out = String::new();
+        dec.push_into(b"hello ", &mut out);
+        assert_eq!(out, "hello ");
+
+        let rocket = "🚀".as_bytes();
+        dec.push_into(&[b'A', rocket[0], rocket[1]], &mut out);
+        assert_eq!(out, "hello A");
+        dec.push_into(&rocket[2..], &mut out);
+        assert_eq!(out, "hello A🚀");
+
+        dec.push_into(&[0xFF, b'Z'], &mut out);
+        assert_eq!(out, "hello A🚀\u{FFFD}Z");
+
+        dec.push_into(&rocket[..2], &mut out);
+        dec.flush_into(&mut out);
+        assert_eq!(out, "hello A🚀\u{FFFD}Z\u{FFFD}");
     }
 }

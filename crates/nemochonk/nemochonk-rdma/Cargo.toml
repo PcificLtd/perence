@@ -1,0 +1,20 @@
+[package]
+name = "nemochonk-rdma"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Graph-safe TP=2 all-reduce over RoCEv2 (libibverbs via dlopen), pinned mapped host rings, Blackwell sm_121a kernel, and TCP fallback."
+build = "build.rs"
+
+[lib]
+name = "nemochonk_rdma"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tp_allreduce_bench"
+path = "src/bin/tp_allreduce_bench.rs"
+
+[dependencies]
+thiserror.workspace = true
+libc.workspace = true

@@ -8,13 +8,20 @@ description = "Exact 40-block NemoChonk-Nano-95B-A7B forward pass (CPU reference
 
 [features]
 default = []
-cuda = []
+cuda = [
+    "dep:nemochonk-weights",
+    "dep:anyhow",
+    "dep:libc",
+    "dep:tracing",
+]
+tp2 = ["dep:nemochonk-rdma"]
 
 [dependencies]
-anyhow.workspace = true
+anyhow = { workspace = true, optional = true }
 bytemuck.workspace = true
 half.workspace = true
-libc.workspace = true
+libc = { workspace = true, optional = true }
 nemochonk-core.workspace = true
-nemochonk-weights.workspace = true
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
+nemochonk-weights = { workspace = true, optional = true }
+nemochonk-rdma = { workspace = true, optional = true }

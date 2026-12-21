@@ -52,7 +52,10 @@ pub const AVAILABLE_TOOLS_END_ID: u32 = 6;
 pub const TOOL_RESULTS_START_ID: u32 = 7;
 pub const TOOL_RESULTS_END_ID: u32 = 8;
 pub const TOOL_CALLS_TOKEN_ID: u32 = 9;
+pub const IMG_TOKEN_ID: u32 = 10;
 pub const PAD_TOKEN_ID: u32 = 11;
+pub const IMG_BREAK_TOKEN_ID: u32 = 12;
+pub const IMG_END_TOKEN_ID: u32 = 13;
 pub const SYSTEM_PROMPT_START_ID: u32 = 17;
 pub const SYSTEM_PROMPT_END_ID: u32 = 18;
 pub const ARGS_TOKEN_ID: u32 = 32;
@@ -62,6 +65,96 @@ pub const THINK_END_TOKEN_ID: u32 = 35;
 pub const MODEL_SETTINGS_START_ID: u32 = 36;
 pub const MODEL_SETTINGS_END_ID: u32 = 37;
 pub const NUM_SPECIAL_TOKENS: u32 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisionImageSpan {
+    pub merged_h: usize,
+    pub merged_w: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkImageEmbeds {
+    /// Token positions relative to the start of a prefill chunk (`0..chunk_len`).
+    pub positions: Vec<u32>,
+    /// Contiguous BF16 rows as raw `u16`, length == `positions.len() * HIDDEN_SIZE`.
+    pub rows_bf16: Vec<u16>,
+}
+
+impl ChunkImageEmbeds {
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.positions.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptImageEmbeds {
+    /// Sorted absolute prompt token indices holding `IMG_TOKEN_ID`.
+    positions: Vec<usize>,
+    /// Contiguous BF16 rows as raw `u16`, length == `positions.len() * HIDDEN_SIZE`.
+    rows_bf16: Vec<u16>,
+}
+
+impl PromptImageEmbeds {
+    pub fn new(positions: Vec<usize>, rows_bf16: Vec<u16>) -> Result<Self, ConfigError> {
+        let expected = positions
+            .len()
+            .checked_mul(HIDDEN_SIZE)
+            .ok_or_else(|| ConfigError::Mismatch("image embedding buffer size overflow".into()))?;
+        if rows_bf16.len() != expected {
+            return Err(ConfigError::Mismatch(format!(
+                "image embedding rows_bf16 len {} != positions {} * HIDDEN_SIZE {}",
+                rows_bf16.len(),
+                positions.len(),
+                HIDDEN_SIZE
+            )));
+        }
+        if positions.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(ConfigError::Mismatch(
+                "image embedding positions must be strictly ascending".into(),
+            ));
+        }
+        Ok(Self {
+            positions,
+            rows_bf16,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub fn first_pos(&self) -> Option<usize> {
+        self.positions.first().copied()
+    }
+
+    pub fn slice_range(&self, start: usize, end: usize) -> Option<ChunkImageEmbeds> {
+        if start >= end || self.positions.is_empty() {
+            return None;
+        }
+        let lo = self.positions.partition_point(|&p| p < start);
+        let hi = self.positions.partition_point(|&p| p < end);
+        if lo == hi {
+            return None;
+        }
+        let positions = self.positions[lo..hi]
+            .iter()
+            .map(|&p| (p - start) as u32)
+            .collect();
+        let rows_bf16 = self.rows_bf16[lo * HIDDEN_SIZE..hi * HIDDEN_SIZE].to_vec();
+        Some(ChunkImageEmbeds {
+            positions,
+            rows_bf16,
+        })
+    }
+}
 
 pub const HYBRID_LAYER_PATTERN: &str =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
@@ -242,6 +335,219 @@ pub fn parse_hybrid_layer_pattern(
     Ok((blocks, sublayer_to_block))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TpConfig {
+    pub tp_size: u32,
+    pub tp_rank: u32,
+}
+
+impl TpConfig {
+    pub const fn tp1() -> Self {
+        Self {
+            tp_size: 1,
+            tp_rank: 0,
+        }
+    }
+
+    pub fn new(tp_size: u32, tp_rank: u32) -> Result<Self, ConfigError> {
+        if tp_size != 1 && tp_size != 2 {
+            return Err(ConfigError::Mismatch(format!(
+                "unsupported tp_size {tp_size} (supported: 1, 2)"
+            )));
+        }
+        if tp_rank >= tp_size {
+            return Err(ConfigError::Mismatch(format!(
+                "tp_rank {tp_rank} out of range for tp_size {tp_size}"
+            )));
+        }
+        Ok(Self { tp_size, tp_rank })
+    }
+
+    pub const fn is_tp(&self) -> bool {
+        self.tp_size > 1
+    }
+}
+
+impl Default for TpConfig {
+    fn default() -> Self {
+        Self::tp1()
+    }
+}
+
+/// Exact per-rank local geometry for a tensor-parallel deployment.
+///
+/// All fields are the dimensions of the tensors stored in this rank's
+/// `.ncbin` manifest. `for_tp(1)` reproduces the unsharded model; `for_tp(2)`
+/// is the frozen TP=2 contract (12 GDP qk/v heads, 8 DSA heads, dense inter
+/// 6144, MoE/shared inter 2048; KV heads and latent dim stay full).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTpGeo {
+    pub tp_size: u32,
+    pub hidden_size: usize,
+    pub gdp_n_qk_heads: usize,
+    pub gdp_n_v_heads: usize,
+    pub gdp_qk_head_dim: usize,
+    pub gdp_v_head_dim: usize,
+    pub gdp_num_householder: usize,
+    pub gdp_qdim: usize,
+    pub gdp_kdim: usize,
+    pub gdp_vdim: usize,
+    pub gdp_conv_dim: usize,
+    pub gdp_out_dim: usize,
+    pub gdp_qkv_gate_dim: usize,
+    pub gdp_db_dim: usize,
+    pub dsa_n_heads: usize,
+    pub dsa_n_kv_heads: usize,
+    pub dsa_head_dim: usize,
+    pub dsa_qdim: usize,
+    pub dsa_qkv_rows: usize,
+    pub dsa_wo_cols: usize,
+    pub dense_ffn_hidden_dim: usize,
+    pub moe_expert_hidden_dim: usize,
+    pub moe_expert_latent_dim: usize,
+}
+
+impl LocalTpGeo {
+    pub fn for_tp(tp_size: u32) -> Result<Self, ConfigError> {
+        if tp_size != 1 && tp_size != 2 {
+            return Err(ConfigError::Mismatch(format!(
+                "unsupported tp_size {tp_size} (supported: 1, 2)"
+            )));
+        }
+        let tp = tp_size as usize;
+        let gdp_n_qk_heads = GDP_N_QK_HEADS / tp;
+        let gdp_n_v_heads = GDP_N_V_HEADS / tp;
+        let gdp_qdim = gdp_n_qk_heads * GDP_QK_HEAD_DIM;
+        let gdp_kdim = GDP_NUM_HOUSEHOLDER * gdp_n_qk_heads * GDP_QK_HEAD_DIM;
+        let gdp_vdim = GDP_NUM_HOUSEHOLDER * gdp_n_v_heads * GDP_V_HEAD_DIM;
+        let gdp_out_dim = gdp_n_v_heads * GDP_V_HEAD_DIM;
+        let gdp_conv_dim = gdp_qdim + gdp_kdim + gdp_vdim;
+        let gdp_qkv_gate_dim = gdp_conv_dim + gdp_out_dim;
+        let gdp_db_dim = gdp_n_v_heads * (1 + GDP_NUM_HOUSEHOLDER);
+        let dsa_n_heads = DSA_N_HEADS / tp;
+        let dsa_qdim = dsa_n_heads * DSA_HEAD_DIM;
+        let dsa_qkv_rows = dsa_qdim + 2 * (DSA_N_KV_HEADS * DSA_HEAD_DIM);
+        Ok(Self {
+            tp_size,
+            hidden_size: HIDDEN_SIZE,
+            gdp_n_qk_heads,
+            gdp_n_v_heads,
+            gdp_qk_head_dim: GDP_QK_HEAD_DIM,
+            gdp_v_head_dim: GDP_V_HEAD_DIM,
+            gdp_num_householder: GDP_NUM_HOUSEHOLDER,
+            gdp_qdim,
+            gdp_kdim,
+            gdp_vdim,
+            gdp_conv_dim,
+            gdp_out_dim,
+            gdp_qkv_gate_dim,
+            gdp_db_dim,
+            dsa_n_heads,
+            dsa_n_kv_heads: DSA_N_KV_HEADS,
+            dsa_head_dim: DSA_HEAD_DIM,
+            dsa_qdim,
+            dsa_qkv_rows,
+            dsa_wo_cols: dsa_qdim,
+            dense_ffn_hidden_dim: DENSE_FFN_HIDDEN_DIM / tp,
+            moe_expert_hidden_dim: MOE_EXPERT_HIDDEN_DIM / tp,
+            moe_expert_latent_dim: MOE_EXPERT_LATENT_DIM,
+        })
+    }
+
+    /// Rebuild local geometry from an already-local `NemoChonkConfig`.
+    pub fn from_config(cfg: &NemoChonkConfig, tp_size: u32) -> Result<Self, ConfigError> {
+        let mut geo = Self::for_tp(tp_size)?;
+        geo.hidden_size = cfg.hidden_size;
+        geo.gdp_n_qk_heads = cfg.gdp_n_qk_heads;
+        geo.gdp_n_v_heads = cfg.gdp_n_v_heads;
+        geo.gdp_conv_dim = cfg.gdp_conv_dim();
+        geo.gdp_out_dim = cfg.gdp_output_dim();
+        geo.gdp_qkv_gate_dim = geo.gdp_conv_dim + geo.gdp_out_dim;
+        geo.gdp_db_dim = cfg.gdp_n_v_heads * (1 + cfg.gdp_num_householder);
+        geo.dsa_n_heads = cfg.dsa_n_heads;
+        geo.dsa_n_kv_heads = cfg.dsa_n_kv_heads;
+        geo.dsa_qdim = cfg.dsa_n_heads * cfg.dsa_head_dim;
+        geo.dsa_qkv_rows = geo.dsa_qdim + 2 * (cfg.dsa_n_kv_heads * cfg.dsa_head_dim);
+        geo.dsa_wo_cols = geo.dsa_qdim;
+        geo.dense_ffn_hidden_dim = cfg.dense_ffn_hidden_dim;
+        geo.moe_expert_hidden_dim = cfg.moe_expert_hidden_dim;
+        geo.moe_expert_latent_dim = cfg.moe_expert_latent_dim;
+        Ok(geo)
+    }
+
+    /// Local LM head vocabulary rows stored on each rank.
+    pub const fn local_lm_head_vocab(&self, vocab_sharded: bool) -> usize {
+        if vocab_sharded && self.tp_size > 1 {
+            VOCAB_SIZE / (self.tp_size as usize)
+        } else {
+            VOCAB_SIZE
+        }
+    }
+
+    /// Local `moe.latent_up` input columns stored on each rank.
+    pub const fn local_latent_up_cols(&self, latent_up_sharded: bool) -> usize {
+        if latent_up_sharded && self.tp_size > 1 {
+            self.moe_expert_latent_dim / (self.tp_size as usize)
+        } else {
+            self.moe_expert_latent_dim
+        }
+    }
+
+    /// Reject a manifest config whose local geometry does not match this rank.
+    pub fn validate_config(&self, cfg: &NemoChonkConfig) -> Result<(), ConfigError> {
+        let mut errs: Vec<String> = Vec::new();
+        let mut check = |name: &str, actual: usize, expected: usize| {
+            if actual != expected {
+                errs.push(format!("{name}: manifest={actual} expected={expected}"));
+            }
+        };
+        check("hidden_size", cfg.hidden_size, HIDDEN_SIZE);
+        check("gdp_n_qk_heads", cfg.gdp_n_qk_heads, self.gdp_n_qk_heads);
+        check("gdp_n_v_heads", cfg.gdp_n_v_heads, self.gdp_n_v_heads);
+        check("gdp_qk_head_dim", cfg.gdp_qk_head_dim, GDP_QK_HEAD_DIM);
+        check("gdp_v_head_dim", cfg.gdp_v_head_dim, GDP_V_HEAD_DIM);
+        check("gdp_conv_kernel", cfg.gdp_conv_kernel, GDP_CONV_KERNEL);
+        check("gdp_num_householder", cfg.gdp_num_householder, self.gdp_num_householder);
+        check("gdp_conv_dim", cfg.gdp_conv_dim(), self.gdp_conv_dim);
+        check("gdp_output_dim", cfg.gdp_output_dim(), self.gdp_out_dim);
+        check("dsa_n_heads", cfg.dsa_n_heads, self.dsa_n_heads);
+        check("dsa_n_kv_heads", cfg.dsa_n_kv_heads, self.dsa_n_kv_heads);
+        check("dsa_head_dim", cfg.dsa_head_dim, DSA_HEAD_DIM);
+        check("dsa_topk", cfg.dsa_topk, DSA_INDEXER_TOPK);
+        check("dsa_indexer_n_heads", cfg.dsa_indexer_n_heads, DSA_INDEXER_N_HEADS);
+        check("dsa_indexer_head_dim", cfg.dsa_indexer_head_dim, DSA_INDEXER_HEAD_DIM);
+        check("dense_ffn_hidden_dim", cfg.dense_ffn_hidden_dim, self.dense_ffn_hidden_dim);
+        check("moe_num_experts", cfg.moe_num_experts, MOE_NUM_EXPERTS);
+        check("moe_top_k", cfg.moe_top_k, MOE_TOP_K);
+        check("moe_expert_hidden_dim", cfg.moe_expert_hidden_dim, self.moe_expert_hidden_dim);
+        check("moe_expert_latent_dim", cfg.moe_expert_latent_dim, self.moe_expert_latent_dim);
+        check("moe_num_shared_experts", cfg.moe_num_shared_experts, MOE_NUM_SHARED_EXPERTS);
+        check("vocab_size", cfg.vocab_size, VOCAB_SIZE);
+        check("num_sublayers", cfg.num_sublayers, NUM_SUBLAYERS);
+        check("blocks_len", cfg.blocks.len(), NUM_BLOCKS);
+        check("num_gdp_blocks", cfg.num_gdp_blocks(), NUM_GDP_BLOCKS);
+        check("num_dsa_blocks", cfg.num_dsa_blocks(), NUM_DSA_BLOCKS);
+        check("num_dense_ffn_blocks", cfg.num_dense_ffn_blocks(), NUM_DENSE_FFN_BLOCKS);
+        check("num_moe_blocks", cfg.num_moe_blocks(), NUM_MOE_BLOCKS);
+        if cfg.hybrid_layer_pattern != HYBRID_LAYER_PATTERN {
+            errs.push(format!(
+                "hybrid_layer_pattern: manifest={:?} expected={:?}",
+                cfg.hybrid_layer_pattern, HYBRID_LAYER_PATTERN
+            ));
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Mismatch(format!(
+                "manifest local geometry does not match tp_size={} ({}): {}",
+                self.tp_size,
+                if self.tp_size == 2 { "TP2" } else { "TP1" },
+                errs.join("; ")
+            )))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NemoChonkConfig {
     pub hidden_size: usize,
@@ -337,6 +643,32 @@ impl NemoChonkConfig {
             hybrid_layer_pattern: HYBRID_LAYER_PATTERN.to_string(),
             blocks,
             sublayer_to_block,
+        }
+    }
+
+    /// Return a copy of this config with geometry adjusted for `tp_size`
+    /// tensor parallelism. `tp_size == 1` returns `self` unchanged. Blocks,
+    /// pattern, vocab, KV heads and indexer dims are always preserved.
+    pub fn with_tp_size(mut self, tp_size: u32) -> Self {
+        match tp_size {
+            1 => self,
+            2 => {
+                assert!(
+                    self.gdp_n_qk_heads.is_multiple_of(2)
+                        && self.gdp_n_v_heads.is_multiple_of(2)
+                        && self.dsa_n_heads.is_multiple_of(2)
+                        && self.dense_ffn_hidden_dim.is_multiple_of(2)
+                        && self.moe_expert_hidden_dim.is_multiple_of(2),
+                    "NemoChonkConfig::with_tp_size(2) requires even shardable dims"
+                );
+                self.gdp_n_qk_heads /= 2;
+                self.gdp_n_v_heads /= 2;
+                self.dsa_n_heads /= 2;
+                self.dense_ffn_hidden_dim /= 2;
+                self.moe_expert_hidden_dim /= 2;
+                self
+            }
+            other => panic!("NemoChonkConfig::with_tp_size: unsupported tp_size {other} (supported: 1, 2)"),
         }
     }
 
@@ -609,5 +941,117 @@ mod tests {
         assert!(parse_hybrid_layer_pattern("-M", None).is_err());
         assert!(parse_hybrid_layer_pattern("M--", None).is_err());
         assert!(parse_hybrid_layer_pattern("MX", None).is_err());
+    }
+
+    #[test]
+    fn tp2_local_geometry_matches_frozen_contract_and_tp1_is_unchanged() {
+        let tp1 = LocalTpGeo::for_tp(1).unwrap();
+        assert_eq!(tp1.gdp_n_qk_heads, 24);
+        assert_eq!(tp1.gdp_n_v_heads, 24);
+        assert_eq!(tp1.gdp_qdim, 3072);
+        assert_eq!(tp1.gdp_kdim, 9216);
+        assert_eq!(tp1.gdp_vdim, 4608);
+        assert_eq!(tp1.gdp_conv_dim, 16_896);
+        assert_eq!(tp1.gdp_out_dim, 1536);
+        assert_eq!(tp1.gdp_qkv_gate_dim, 18_432);
+        assert_eq!(tp1.gdp_db_dim, 96);
+        assert_eq!(tp1.dsa_n_heads, 16);
+        assert_eq!(tp1.dsa_qdim, 4096);
+        assert_eq!(tp1.dsa_qkv_rows, 4608);
+        assert_eq!(tp1.dsa_wo_cols, 4096);
+        assert_eq!(tp1.dense_ffn_hidden_dim, 12_288);
+        assert_eq!(tp1.moe_expert_hidden_dim, 4096);
+        assert_eq!(tp1.moe_expert_latent_dim, 768);
+        tp1.validate_config(&NemoChonkConfig::nano_95b_a7b()).unwrap();
+
+        let tp2 = LocalTpGeo::for_tp(2).unwrap();
+        assert_eq!(tp2.gdp_n_qk_heads, 12);
+        assert_eq!(tp2.gdp_n_v_heads, 12);
+        assert_eq!(tp2.gdp_qdim, 1536);
+        assert_eq!(tp2.gdp_kdim, 4608);
+        assert_eq!(tp2.gdp_vdim, 2304);
+        assert_eq!(tp2.gdp_conv_dim, 8448);
+        assert_eq!(tp2.gdp_out_dim, 768);
+        assert_eq!(tp2.gdp_qkv_gate_dim, 9216);
+        assert_eq!(tp2.gdp_db_dim, 48);
+        assert_eq!(tp2.dsa_n_heads, 8);
+        assert_eq!(tp2.dsa_n_kv_heads, 1);
+        assert_eq!(tp2.dsa_qdim, 2048);
+        assert_eq!(tp2.dsa_qkv_rows, 2560);
+        assert_eq!(tp2.dsa_wo_cols, 2048);
+        assert_eq!(tp2.dense_ffn_hidden_dim, 6144);
+        assert_eq!(tp2.moe_expert_hidden_dim, 2048);
+        assert_eq!(tp2.moe_expert_latent_dim, 768);
+
+        assert!(LocalTpGeo::for_tp(3).is_err());
+        assert!(TpConfig::new(2, 2).is_err());
+        assert!(TpConfig::new(1, 0).unwrap().tp_size == 1);
+        assert!(TpConfig::new(2, 1).unwrap().is_tp());
+    }
+
+    #[test]
+    fn with_tp_size_adjusts_five_fields_and_validation_rejects_mismatch() {
+        let base = NemoChonkConfig::nano_95b_a7b();
+        let tp1 = base.clone().with_tp_size(1);
+        assert_eq!(tp1.gdp_n_qk_heads, 24);
+        assert_eq!(tp1.blocks.len(), base.blocks.len());
+
+        let tp2 = base.clone().with_tp_size(2);
+        assert_eq!(tp2.gdp_n_qk_heads, 12);
+        assert_eq!(tp2.gdp_n_v_heads, 12);
+        assert_eq!(tp2.dsa_n_heads, 8);
+        assert_eq!(tp2.dense_ffn_hidden_dim, 6144);
+        assert_eq!(tp2.moe_expert_hidden_dim, 2048);
+        assert_eq!(tp2.blocks.len(), 40);
+        assert_eq!(tp2.gdp_conv_dim(), 8448);
+        assert_eq!(tp2.gdp_output_dim(), 768);
+        let geo2 = LocalTpGeo::for_tp(2).unwrap();
+        geo2.validate_config(&tp2).unwrap();
+        assert!(geo2.validate_config(&base).is_err());
+        assert!(LocalTpGeo::for_tp(1).unwrap().validate_config(&tp2).is_err());
+
+        let mut bad = tp2.clone();
+        bad.gdp_n_qk_heads = 16;
+        assert!(geo2.validate_config(&bad).is_err());
+    }
+
+    #[test]
+    fn local_tp_geo_vocab_and_latent_up_helpers_scale_cleanly() {
+        let tp1 = LocalTpGeo::for_tp(1).unwrap();
+        assert_eq!(tp1.local_lm_head_vocab(false), VOCAB_SIZE);
+        assert_eq!(tp1.local_lm_head_vocab(true), VOCAB_SIZE);
+        assert_eq!(tp1.local_latent_up_cols(false), MOE_EXPERT_LATENT_DIM);
+        assert_eq!(tp1.local_latent_up_cols(true), MOE_EXPERT_LATENT_DIM);
+
+        let tp2 = LocalTpGeo::for_tp(2).unwrap();
+        assert_eq!(tp2.local_lm_head_vocab(false), VOCAB_SIZE);
+        assert_eq!(tp2.local_lm_head_vocab(true), VOCAB_SIZE / 2);
+        assert_eq!(tp2.local_latent_up_cols(false), MOE_EXPERT_LATENT_DIM);
+        assert_eq!(tp2.local_latent_up_cols(true), MOE_EXPERT_LATENT_DIM / 2);
+    }
+
+    #[test]
+    fn vision_token_ids_and_prompt_image_slice_range_work() {
+        assert_eq!(IMG_TOKEN_ID, 10);
+        assert_eq!(IMG_BREAK_TOKEN_ID, 12);
+        assert_eq!(IMG_END_TOKEN_ID, 13);
+
+        let mut rows = vec![0u16; 3 * HIDDEN_SIZE];
+        rows[0] = 11;
+        rows[HIDDEN_SIZE] = 22;
+        rows[2 * HIDDEN_SIZE] = 33;
+        let embeds = PromptImageEmbeds::new(vec![5, 6, 10], rows).unwrap();
+        assert_eq!(embeds.first_pos(), Some(5));
+        assert!(embeds.slice_range(0, 5).is_none());
+        let mid = embeds.slice_range(5, 8).unwrap();
+        assert_eq!(mid.positions, vec![0, 1]);
+        assert_eq!(mid.rows_bf16.len(), 2 * HIDDEN_SIZE);
+        assert_eq!(mid.rows_bf16[0], 11);
+        assert_eq!(mid.rows_bf16[HIDDEN_SIZE], 22);
+        let tail = embeds.slice_range(8, 12).unwrap();
+        assert_eq!(tail.positions, vec![2]);
+        assert_eq!(tail.rows_bf16[0], 33);
+        assert!(PromptImageEmbeds::new(vec![1], vec![0u16; 4]).is_err());
+        assert!(PromptImageEmbeds::new(vec![7, 5], vec![0u16; 2 * HIDDEN_SIZE]).is_err());
     }
 }

@@ -1,4 +1,4 @@
-pub const MAX_CACHED_PREFIX_TOKENS: usize = 32_768;
+pub const MAX_CACHED_PREFIX_TOKENS: usize = 1_048_576;
 
 #[inline]
 pub fn fnv1a_tokens(tokens: &[u32]) -> u64 {
@@ -50,6 +50,14 @@ impl<M: Copy> PrefixIndex<M> {
         self.page_tokens
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(|e| e.is_none())
+    }
+
     pub fn find_longest_match(&mut self, prompt_tokens: &[u32]) -> Option<PrefixMatch<M>> {
         if prompt_tokens.len() <= 1 {
             return None;
@@ -62,7 +70,12 @@ impl<M: Copy> PrefixIndex<M> {
                 && entry.prefix_len > best_len
             {
                 let cand = &prompt_tokens[..entry.prefix_len];
-                if fnv1a_tokens(cand) == entry.hash && cand == entry.tokens.as_slice() {
+                if cand.first() == entry.tokens.first()
+                    && cand.last() == entry.tokens.last()
+                    && cand[cand.len() / 2] == entry.tokens[entry.tokens.len() / 2]
+                    && cand == entry.tokens.as_slice()
+                    && fnv1a_tokens(cand) == entry.hash
+                {
                     best_len = entry.prefix_len;
                     best_idx = Some(idx);
                 }
@@ -132,6 +145,35 @@ impl<M: Copy> PrefixIndex<M> {
         Some((victim, evicted))
     }
 
+    pub fn state_digest_with(&self, mut hash_meta: impl FnMut(M) -> u64) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, self.page_tokens as u64);
+        mix(&mut h, self.clock);
+        mix(&mut h, self.entries.len() as u64);
+        for (idx, entry_opt) in self.entries.iter().enumerate() {
+            mix(&mut h, idx as u64);
+            match entry_opt {
+                None => mix(&mut h, 0),
+                Some(entry) => {
+                    mix(&mut h, 1);
+                    mix(&mut h, entry.hash);
+                    mix(&mut h, entry.prefix_len as u64);
+                    mix(&mut h, entry.last_used);
+                    mix(&mut h, hash_meta(entry.meta));
+                    mix(&mut h, entry.pages.len() as u64);
+                    for &p in &entry.pages {
+                        mix(&mut h, p as u32 as u64);
+                    }
+                }
+            }
+        }
+        h
+    }
+
     #[cfg(test)]
     fn force_hash_for_test(&mut self, slot: usize, hash: u64) {
         if let Some(entry) = self.entries[slot].as_mut() {
@@ -182,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn lru_eviction_and_32k_cap_work() {
+    fn lru_eviction_and_1m_cap_work() {
         let mut idx = PrefixIndex::new(2, 64);
         let p1: Vec<u32> = (0..64).collect();
         let p2: Vec<u32> = (100..164).collect();
@@ -198,8 +240,100 @@ mod tests {
         assert_eq!(victim, 1);
         assert_eq!(evicted.unwrap().pages, vec![2]);
 
+        let p64k: Vec<u32> = (0..65_536u32).collect();
+        let p64k_pages = vec![7i32; p64k.len().div_ceil(64)];
+        assert!(
+            idx.save(p64k.len(), &p64k, p64k_pages, |s| s).is_some(),
+            "64K coding-session prefix must be cacheable for 2x1M sessions"
+        );
+        let mut q64k = p64k;
+        q64k.push(999);
+        let m64k = idx.find_longest_match(&q64k).expect("64K prefix must hit");
+        assert_eq!(m64k.prefix_len, 65_536);
+
         let huge: Vec<u32> = (0..MAX_CACHED_PREFIX_TOKENS as u32 + 64).collect();
         let huge_pages = vec![0i32; huge.len().div_ceil(64)];
         assert!(idx.save(huge.len(), &huge, huge_pages, |s| s).is_none());
+    }
+
+    #[test]
+    fn midpoint_mismatch_rejects_shared_ends_prefix() {
+        let mut idx = PrefixIndex::new(2, 64);
+        let p: Vec<u32> = (0..128).collect();
+        idx.save(128, &p, vec![1, 2], |s| s).unwrap();
+        let mut q = p;
+        q[64] = 999_999;
+        q.push(5);
+        assert!(idx.find_longest_match(&q).is_none());
+    }
+
+    #[test]
+    fn find_longest_match_returns_longest_valid_and_skips_corrupted_longer_hash() {
+        let mut idx = PrefixIndex::new(4, 64);
+        let p128: Vec<u32> = (0..128).collect();
+        idx.save(64, &p128[..64], vec![1], |s| s).unwrap();
+        let (slot128, _) = idx.save(128, &p128, vec![1, 2], |s| s).unwrap();
+        idx.force_hash_for_test(slot128, 0xdead_beef);
+
+        let mut query = p128.clone();
+        query.push(999);
+        let m = idx.find_longest_match(&query).expect("64-tok fallback must hit");
+        assert_eq!(m.prefix_len, 64);
+        assert_eq!(m.pages, vec![1]);
+    }
+
+    #[test]
+    fn find_longest_match_distinguishes_shared_prefix_tails() {
+        let mut idx = PrefixIndex::new(8, 64);
+        let base: Vec<u32> = (0..512).collect();
+        let mut variants = Vec::new();
+        for v in 0..4u32 {
+            let mut p = base.clone();
+            p.extend(0..512);
+            p[1023] = 50_000 + v;
+            idx.save(1024, &p, vec![v as i32; 16], |s| s).unwrap();
+            variants.push(p);
+        }
+        for (v, p) in variants.iter().enumerate() {
+            let mut q = p.clone();
+            q.push(7);
+            let m = idx.find_longest_match(&q).expect("variant must hit");
+            assert_eq!(m.prefix_len, 1024);
+            assert_eq!(m.meta, v);
+        }
+        let mut miss = base;
+        miss.extend(0..512);
+        miss[1023] = 99_999;
+        miss.push(7);
+        assert!(idx.find_longest_match(&miss).is_none());
+        assert_eq!(idx.len(), 4);
+    }
+
+    #[test]
+    fn state_digest_tracks_saves_hits_and_evictions() {
+        let mut a = PrefixIndex::new(2, 64);
+        let mut b = PrefixIndex::new(2, 64);
+        assert_eq!(a.state_digest_with(|m| m as u64), b.state_digest_with(|m| m as u64));
+
+        let p1: Vec<u32> = (0..64).collect();
+        let p2: Vec<u32> = (64..128).collect();
+        let p3: Vec<u32> = (128..192).collect();
+        a.save(64, &p1, vec![10], |s| s).unwrap();
+        assert_ne!(a.state_digest_with(|m| m as u64), b.state_digest_with(|m| m as u64));
+        b.save(64, &p1, vec![10], |s| s).unwrap();
+        assert_eq!(a.state_digest_with(|m| m as u64), b.state_digest_with(|m| m as u64));
+
+        let mut q1 = p1.clone();
+        q1.push(9);
+        a.find_longest_match(&q1).unwrap();
+        assert_ne!(a.state_digest_with(|m| m as u64), b.state_digest_with(|m| m as u64));
+        b.find_longest_match(&q1).unwrap();
+        assert_eq!(a.state_digest_with(|m| m as u64), b.state_digest_with(|m| m as u64));
+
+        a.save(64, &p2, vec![11], |s| s).unwrap();
+        b.save(64, &p2, vec![11], |s| s).unwrap();
+        a.save(64, &p3, vec![12], |s| s).unwrap();
+        b.save(64, &p3, vec![12], |s| s).unwrap();
+        assert_eq!(a.state_digest_with(|m| m as u64), b.state_digest_with(|m| m as u64));
     }
 }

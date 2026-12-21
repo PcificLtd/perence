@@ -1,6 +1,7 @@
 pub mod ncbin;
 pub mod quant;
 pub mod safetensors;
+pub mod tp_shard;
 
 use thiserror::Error;
 

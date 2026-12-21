@@ -249,8 +249,17 @@ dependencies = [
  "half",
  "libc",
  "nemochonk-core",
+ "nemochonk-rdma",
  "nemochonk-weights",
  "tracing",
+]
+
+[[package]]
+name = "nemochonk-rdma"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "thiserror",
 ]
 
 [[package]]

@@ -9,14 +9,18 @@
 
 static constexpr int NC_D             = 3072;
 static constexpr int NC_STREAMS       = 3;
-static constexpr int NC_DENSE_INTER   = 12288;
+#ifndef NC_TP
+#define NC_TP 1
+#endif
+static_assert(NC_TP == 1 || NC_TP == 2, "NC_TP must be 1 or 2");
+static constexpr int NC_DENSE_INTER   = 12288 / NC_TP;
 static constexpr int NC_VOCAB         = 262144;
 static constexpr float NC_NORM_EPS    = 1e-5f;
 static constexpr float NC_IDX_EPS     = 1e-6f;
 static constexpr float NC_MAX_FORGET  = 0.1f;
 static constexpr float NC_CLAMP_SCALE = 16.0f;
 
-static constexpr int NC_GDP_NH        = 24;
+static constexpr int NC_GDP_NH        = 24 / NC_TP;
 static constexpr int NC_GDP_HDK       = 128;
 static constexpr int NC_GDP_HDV       = 64;
 static constexpr int NC_GDP_HH        = 3;
@@ -28,7 +32,7 @@ static constexpr int NC_GDP_CONV_DIM  = NC_GDP_QDIM + NC_GDP_KDIM + NC_GDP_VDIM;
 static constexpr int NC_GDP_OUT_DIM   = NC_GDP_NH * NC_GDP_HDV;
 static constexpr int NC_GDP_QKV_GATE  = NC_GDP_CONV_DIM + NC_GDP_OUT_DIM;
 
-static constexpr int NC_DSA_NH        = 16;
+static constexpr int NC_DSA_NH        = 16 / NC_TP;
 static constexpr int NC_DSA_HD        = 256;
 static constexpr int NC_DSA_QDIM      = NC_DSA_NH * NC_DSA_HD;
 static constexpr int NC_DSA_QKVDIM    = NC_DSA_QDIM + 2 * NC_DSA_HD;
@@ -42,7 +46,7 @@ static constexpr int NC_IDX_FP8_ROW   = 132;
 static constexpr int NC_MOE_E         = 512;
 static constexpr int NC_MOE_K         = 10;
 static constexpr int NC_MOE_LAT       = 768;
-static constexpr int NC_MOE_INTER     = 4096;
+static constexpr int NC_MOE_INTER     = 4096 / NC_TP;
 static constexpr float NC_MOE_SCALE   = 3.16f;
 
 __device__ __forceinline__ uint64_t createpolicy_l2_evict_first() {
@@ -53,6 +57,30 @@ __device__ __forceinline__ uint64_t createpolicy_l2_evict_first() {
 #else
     return 0ull;
 #endif
+}
+
+__device__ __forceinline__ uint64_t createpolicy_l2_evict_last() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_hot_u4(const uint4* ptr) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    const uint64_t pol = createpolicy_l2_evict_last();
+    asm volatile(
+        "ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(pol));
+#else
+    v = __ldg(ptr);
+#endif
+    return v;
 }
 
 struct __align__(32) uint4x2_nc {
@@ -76,6 +104,34 @@ __device__ __forceinline__ uint4 ld_cs_u4(const uint4* ptr) {
     return v;
 }
 
+__device__ __forceinline__ uint4 ld_rw_ef_u4(const uint4* ptr, uint64_t pol) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "ld.global.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(pol));
+#else
+    (void)pol;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void st_ef_u4(uint4* ptr, uint4 v, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;"
+        :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol));
+#else
+    (void)pol;
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#endif
+}
+
 __device__ __forceinline__ uint4x2_nc ld_cs_u8_v8(const void* ptr) {
     uint4x2_nc v;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
@@ -93,6 +149,93 @@ __device__ __forceinline__ uint4x2_nc ld_cs_u8_v8(const void* ptr) {
     v.hi = ld_cs_u4(p4 + 1);
 #endif
     return v;
+}
+
+__device__ __forceinline__ uint4x2_nc ld_ca_u8_v8(const void* ptr) {
+    uint4x2_nc v;
+    const uint4* p4 = reinterpret_cast<const uint4*>(ptr);
+    v.lo = __ldg(p4);
+    v.hi = __ldg(p4 + 1);
+    return v;
+}
+
+__device__ __forceinline__ uint2 ld_cs_u2(const uint2* ptr) {
+    uint2 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    const uint64_t pol = createpolicy_l2_evict_first();
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
+        : "=r"(v.x), "=r"(v.y)
+        : "l"(ptr), "l"(pol));
+#else
+    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float ld_cs_f32(const float* ptr) {
+    float v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    const uint64_t pol = createpolicy_l2_evict_first();
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.f32 %0, [%1], %2;"
+                 : "=f"(v) : "l"(ptr), "l"(pol));
+#else
+    asm volatile("ld.global.cs.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ uint32_t h2_to_u32(__half2 h) {
+    const __half2_raw hr = h;
+    return (uint32_t)hr.x | ((uint32_t)hr.y << 16);
+}
+
+__device__ __forceinline__ uint32_t bf16x2_u32_to_fp16x2_scale_u32(uint32_t p, float sc) {
+    const __nv_bfloat162_raw br = { (unsigned short)(p & 0xFFFFu), (unsigned short)(p >> 16) };
+    const float2 f = __bfloat1622float2(__nv_bfloat162(br));
+    const __half2_raw hr = __floats2half2_rn(f.x * sc, f.y * sc);
+    return (uint32_t)hr.x | ((uint32_t)hr.y << 16);
+}
+
+__device__ __forceinline__ void mma_m16n8k32_e4m3_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    asm volatile(
+        "mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
+#endif
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f16_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
+#endif
 }
 
 __device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* ptr) {
@@ -206,6 +349,34 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* s_red) {
     return res;
 }
 
+__device__ __forceinline__ void block_reduce_sum2_256(
+    float v1, float v2, float* s_red16, float& out1, float& out2
+) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarp = (int)blockDim.x >> 5;
+    v1 = warp_reduce_sum_all(v1);
+    v2 = warp_reduce_sum_all(v2);
+    if (lane == 0) {
+        s_red16[warp] = v1;
+        s_red16[8 + warp] = v2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float t1 = (lane < nwarp) ? s_red16[lane] : 0.0f;
+        float t2 = (lane < nwarp) ? s_red16[8 + lane] : 0.0f;
+        t1 = warp_reduce_sum_all(t1);
+        t2 = warp_reduce_sum_all(t2);
+        if (lane == 0) {
+            s_red16[0] = t1;
+            s_red16[8] = t2;
+        }
+    }
+    __syncthreads();
+    out1 = s_red16[0];
+    out2 = s_red16[8];
+}
+
 __device__ __forceinline__ float sigmoid_f(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
@@ -215,7 +386,14 @@ __device__ __forceinline__ float silu_f(float x) {
 }
 
 __device__ __forceinline__ float clamped_relu2_f(float x) {
+    if (!(x > 0.0f)) return 0.0f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x * (1.0f / NC_CLAMP_SCALE)));
+    float c = NC_CLAMP_SCALE * t;
+#else
     float c = NC_CLAMP_SCALE * tanhf(x * (1.0f / NC_CLAMP_SCALE));
+#endif
     float cb = __bfloat162float(__float2bfloat16(c));
     float r = fmaxf(0.0f, cb);
     return r * r;

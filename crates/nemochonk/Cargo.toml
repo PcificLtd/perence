@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "nemochonk-core",
     "nemochonk-weights",
+    "nemochonk-rdma",
     "nemochonk-model",
     "perence-nemochonk",
 ]
@@ -30,6 +31,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 nemochonk-core = { path = "nemochonk-core" }
 nemochonk-weights = { path = "nemochonk-weights" }
+nemochonk-rdma = { path = "nemochonk-rdma" }
 nemochonk-model = { path = "nemochonk-model" }
 
 [profile.release]

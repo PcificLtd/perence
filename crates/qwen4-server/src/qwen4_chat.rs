@@ -976,7 +976,7 @@ fn render_tool_call(segs: &mut Vec<EncodeSegment>, tc: &ToolCall) -> Result<(), 
 }
 
 fn normalize_tool_arguments(args: &ToolArguments) -> Result<Vec<(String, Value)>, String> {
-    let value = match args {
+    let mut value = match args {
         ToolArguments::JsonString(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -988,6 +988,7 @@ fn normalize_tool_arguments(args: &ToolArguments) -> Result<Vec<(String, Value)>
         ToolArguments::Value(v) => v.clone(),
     };
 
+    value.sort_all_objects();
     match value {
         Value::Null => Ok(Vec::new()),
         Value::Object(map) => Ok(map.into_iter().collect()),

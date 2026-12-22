@@ -1,0 +1,52 @@
+[package]
+name = "mistral-5-flash-2x-h200"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hopper sm_90a runtime for NemoChonk Flash on two NVIDIA H200 GPUs"
+build = "build.rs"
+
+[lib]
+name = "mistral_5_flash_2x_h200"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pack_h200"
+path = "src/bin/pack_h200.rs"
+
+[[bin]]
+name = "h200_weight_keeper"
+path = "src/bin/h200_weight_keeper.rs"
+
+[[bin]]
+name = "mistral-5-flash-2x-h200"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = []
+gds = ["cuda"]
+io-uring = []
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+half.workspace = true
+hkdf.workspace = true
+image.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.15"

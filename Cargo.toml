@@ -14,6 +14,7 @@ members = [
     "crates/perence-pro6000",
     "crates/perence-pro6000-v51",
     "crates/NemoChunk-Nano-PB6000",
+    "crates/mistral-5-flash-2x-h200",
 ]
 exclude = ["benchmarks/pcific-bench"]
 
@@ -30,7 +31,7 @@ base64 = "0.22"
 bytemuck = { version = "1.21", features = ["derive"] }
 fancy-regex = "0.14"
 getrandom = "0.2"
-half = { version = "2.4", features = ["bytemuck"] }
+half = { version = "2.4", features = ["bytemuck", "serde"] }
 hkdf = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 libc = "0.2"

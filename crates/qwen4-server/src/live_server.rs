@@ -1325,11 +1325,15 @@ mod protocol {
         let Some(schema) = rf.get("json_schema").and_then(|js| js.get("schema")) else {
             return;
         };
-        let Ok(compact) = serde_json::to_string(schema) else {
+        let mut canonical = schema.clone();
+        canonical.sort_all_objects();
+        let Ok(compact) = serde_json::to_string(&canonical) else {
             return;
         };
         let skeleton_line = if schema.get("properties").is_some() || schema.get("$ref").is_some() {
-            serde_json::to_string(&json_schema_skeleton(schema, schema, 0))
+            let mut skeleton = json_schema_skeleton(schema, schema, 0);
+            skeleton.sort_all_objects();
+            serde_json::to_string(&skeleton)
                 .ok()
                 .map(|skel| format!("Required JSON shape: {skel}\n"))
                 .unwrap_or_default()

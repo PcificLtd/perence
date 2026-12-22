@@ -1344,58 +1344,21 @@ impl UnifiedCachePort {
             slot_refs: 0,
         };
         let attached = (|| -> Result<()> {
-            for page in &manifest.cache_pages {
-                for rank in 0..2 {
-                    let handle = KvPageHandle {
-                        rank: rank as u32,
-                        ..*page
-                    };
-                    let snapshot = cache.kv_pool.page(handle.page_id).context("source page")?;
-                    let pin_acquired = policy.allow_prefix_pin
-                        && !policy.read_only
-                        && !policy.final_turn
-                        && snapshot.full
-                        && snapshot.shared_rows == snapshot.token_count;
-                    cache.kv_pool.attach(
-                        handle,
-                        rank as u32,
-                        PageAccess {
-                            allow_prefix_pin: policy.allow_prefix_pin,
-                            read_only: policy.read_only,
-                            final_turn: policy.final_turn,
-                        },
-                    )?;
-                    attachment.pages.push(AttachedPage {
-                        handle,
-                        pin_acquired,
-                    });
-                }
-                let private = cache.kv_pool.privatize_page(*page)?;
-                for rank in 0..2 {
-                    let handle = KvPageHandle {
-                        rank: rank as u32,
-                        ..private
-                    };
-                    let snapshot = cache.kv_pool.page(handle.page_id).context("private page")?;
-                    let pin_acquired = policy.allow_prefix_pin
-                        && !policy.read_only
-                        && !policy.final_turn
-                        && snapshot.full
-                        && snapshot.shared_rows == snapshot.token_count;
-                    cache.kv_pool.attach(
-                        handle,
-                        rank as u32,
-                        PageAccess {
-                            allow_prefix_pin: policy.allow_prefix_pin,
-                            read_only: policy.read_only,
-                            final_turn: policy.final_turn,
-                        },
-                    )?;
-                    attachment.private_pages.push(AttachedPage {
-                        handle,
-                        pin_acquired,
-                    });
-                }
+            let access = PageAccess {
+                allow_prefix_pin: policy.allow_prefix_pin,
+                read_only: policy.read_only,
+                final_turn: policy.final_turn,
+            };
+            for &page in &manifest.cache_pages {
+                attach_page(cache, page, access, &mut attachment.pages, "source page")?;
+                let private = cache.kv_pool.privatize_page(page)?;
+                attach_page(
+                    cache,
+                    private,
+                    access,
+                    &mut attachment.private_pages,
+                    "private page",
+                )?;
             }
             for rank in 0..2 {
                 cache.gdp_pool.attach(GdpSlotHandle {
@@ -2000,6 +1963,30 @@ fn verify_fenced_share(
     }
     cache.kv_pool.complete_dma(handle, ticket)?;
     Ok(true)
+}
+
+fn attach_page(
+    cache: &mut UnifiedCache,
+    page: KvPageHandle,
+    access: PageAccess,
+    attached: &mut Vec<AttachedPage>,
+    context: &'static str,
+) -> Result<()> {
+    for rank in 0..2 {
+        let handle = KvPageHandle { rank, ..page };
+        let snapshot = cache.kv_pool.page(handle.page_id).context(context)?;
+        let pin_acquired = access.allow_prefix_pin
+            && !access.read_only
+            && !access.final_turn
+            && snapshot.full
+            && snapshot.shared_rows == snapshot.token_count;
+        cache.kv_pool.attach(handle, rank, access)?;
+        attached.push(AttachedPage {
+            handle,
+            pin_acquired,
+        });
+    }
+    Ok(())
 }
 
 fn release_attachment(cache: &mut UnifiedCache, attachment: &LookupAttachment) -> Result<()> {
@@ -3155,7 +3142,6 @@ struct BootLoaderState {
     bounce_pools: Vec<RuntimeBouncePool>,
     activated_imports: Vec<Option<Arc<ActivatedImport>>>,
     ready_states: Vec<ProgressiveReadyState>,
-    group_reports: [BootTimingReport; 3],
     aggregate: Option<BootTimingReport>,
     next_group: usize,
     vision: Option<VisionPlacement>,
@@ -3349,7 +3335,6 @@ impl BootLoaderPort {
                 bounce_pools: Vec::new(),
                 activated_imports: std::iter::repeat_with(|| None).take(sink_count).collect(),
                 ready_states: Vec::new(),
-                group_reports: empty_reports(),
                 aggregate: None,
                 next_group: 0,
                 vision: initial_vision,
@@ -3373,8 +3358,17 @@ fn empty_report() -> BootTimingReport {
     }
 }
 
-fn empty_reports() -> [BootTimingReport; 3] {
-    std::array::from_fn(|_| empty_report())
+fn accumulate_io(target: &mut BootTimingReport, source: &BootTimingReport) {
+    target.io += source.io;
+    target.bytes_read_disk = target
+        .bytes_read_disk
+        .saturating_add(source.bytes_read_disk);
+    target.bytes_h2d = target.bytes_h2d.saturating_add(source.bytes_h2d);
+    if source.cold_or_warm == BootTemperature::Cold {
+        target.cold_or_warm = BootTemperature::Cold;
+    }
+    target.used_keeper |= source.used_keeper;
+    target.used_gds |= source.used_gds;
 }
 
 fn accumulate_sequential(target: &mut BootTimingReport, source: &BootTimingReport) {
@@ -3392,16 +3386,7 @@ fn accumulate_sequential(target: &mut BootTimingReport, source: &BootTimingRepor
     if source.vision_ready_ms.is_some() {
         target.vision_ready_ms = Some(target.total_ready_ms);
     }
-    target.io += source.io;
-    target.bytes_read_disk = target
-        .bytes_read_disk
-        .saturating_add(source.bytes_read_disk);
-    target.bytes_h2d = target.bytes_h2d.saturating_add(source.bytes_h2d);
-    if source.cold_or_warm == BootTemperature::Cold {
-        target.cold_or_warm = BootTemperature::Cold;
-    }
-    target.used_keeper |= source.used_keeper;
-    target.used_gds |= source.used_gds;
+    accumulate_io(target, source);
 }
 
 fn accumulate_parallel(target: &mut BootTimingReport, source: &BootTimingReport) {
@@ -3419,16 +3404,7 @@ fn accumulate_parallel(target: &mut BootTimingReport, source: &BootTimingReport)
         target.vision_ready_ms = Some(target.vision_ready_ms.map_or(value, |cur| cur.max(value)));
     }
     target.total_ready_ms = target.total_ready_ms.max(source.total_ready_ms);
-    target.io += source.io;
-    target.bytes_read_disk = target
-        .bytes_read_disk
-        .saturating_add(source.bytes_read_disk);
-    target.bytes_h2d = target.bytes_h2d.saturating_add(source.bytes_h2d);
-    if source.cold_or_warm == BootTemperature::Cold {
-        target.cold_or_warm = BootTemperature::Cold;
-    }
-    target.used_keeper |= source.used_keeper;
-    target.used_gds |= source.used_gds;
+    accumulate_io(target, source);
 }
 
 fn verify_boot_image(image: &BootImage, options: &BootOptions) -> Result<()> {
@@ -3809,6 +3785,29 @@ fn try_import_keeper_pair(
     Some([activated0, activated1])
 }
 
+fn finish_group(
+    state: &mut BootLoaderState,
+    group: TensorGroup,
+    indices: &[usize],
+    combined: BootTimingReport,
+) -> Result<BootTimingReport> {
+    if !indices.is_empty()
+        && let Some(binder) = &state.config.group_binder
+    {
+        let bindings = indices
+            .iter()
+            .copied()
+            .map(|index| tensor_binding(state, index))
+            .collect::<Result<Vec<_>>>()?;
+        binder.bind_group(group, &bindings)?;
+    }
+    let aggregate = state.aggregate.get_or_insert_with(empty_report);
+    accumulate_sequential(aggregate, &combined);
+    state.ready_states.push(ready_for_group(group));
+    state.next_group += 1;
+    Ok(combined)
+}
+
 impl LoaderPort for BootLoaderPort {
     fn load_group(
         &mut self,
@@ -3841,12 +3840,7 @@ impl LoaderPort for BootLoaderPort {
         let mut combined = empty_report();
         if indices.is_empty() {
             set_group_ready(&mut combined, group, 0.0);
-            state.group_reports[group_index] = combined;
-            let aggregate = state.aggregate.get_or_insert_with(empty_report);
-            accumulate_sequential(aggregate, &combined);
-            state.ready_states.push(ready_for_group(group));
-            state.next_group = group_index + 1;
-            return Ok(combined);
+            return finish_group(&mut state, group, &indices, combined);
         }
         if group == TensorGroup::Core
             && state.modes[0] == ImageBootMode::Undecided
@@ -3878,20 +3872,7 @@ impl LoaderPort for BootLoaderPort {
                 };
                 set_group_ready(&mut report, group, elapsed);
                 accumulate_parallel(&mut combined, &report);
-                if let Some(binder) = state.config.group_binder.clone() {
-                    let bindings = indices
-                        .iter()
-                        .copied()
-                        .map(|index| tensor_binding(&state, index))
-                        .collect::<Result<Vec<_>>>()?;
-                    binder.bind_group(group, &bindings)?;
-                }
-                state.group_reports[group_index] = combined;
-                let aggregate = state.aggregate.get_or_insert_with(empty_report);
-                accumulate_sequential(aggregate, &combined);
-                state.ready_states.push(ready_for_group(group));
-                state.next_group = group_index + 1;
-                return Ok(combined);
+                return finish_group(&mut state, group, &indices, combined);
             }
         }
         let config = state.config.clone();
@@ -4086,20 +4067,7 @@ impl LoaderPort for BootLoaderPort {
             }
             accumulate_parallel(&mut combined, &report);
         }
-        if let Some(binder) = state.config.group_binder.clone() {
-            let bindings = indices
-                .iter()
-                .copied()
-                .map(|index| tensor_binding(&state, index))
-                .collect::<Result<Vec<_>>>()?;
-            binder.bind_group(group, &bindings)?;
-        }
-        state.group_reports[group_index] = combined;
-        let aggregate = state.aggregate.get_or_insert_with(empty_report);
-        accumulate_sequential(aggregate, &combined);
-        state.ready_states.push(ready_for_group(group));
-        state.next_group = group_index + 1;
-        Ok(combined)
+        finish_group(&mut state, group, &indices, combined)
     }
 }
 

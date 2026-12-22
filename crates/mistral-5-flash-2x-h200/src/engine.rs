@@ -2915,47 +2915,18 @@ fn event_confidence(event: &TokenEvent) -> f32 {
 }
 
 fn decode_native_event(
-    event: TokenEvent,
+    mut event: TokenEvent,
     tokenizer: Option<&Tokenizer>,
     pending: &mut Vec<u8>,
 ) -> Result<TokenEvent> {
-    match event {
-        TokenEvent::Token {
-            token_id,
-            text,
-            logprob,
-        } => {
-            let text = if text.is_empty() {
-                match tokenizer {
-                    Some(tok) => {
-                        crate::tokenizer::decode_token_incremental(tok, pending, token_id)?
-                    }
-                    None => text,
-                }
-            } else {
-                text
-            };
-            Ok(TokenEvent::Token {
-                token_id,
-                text,
-                logprob,
-            })
-        }
-        TokenEvent::ReasoningToken { token_id, text } => {
-            let text = if text.is_empty() {
-                match tokenizer {
-                    Some(tok) => {
-                        crate::tokenizer::decode_token_incremental(tok, pending, token_id)?
-                    }
-                    None => text,
-                }
-            } else {
-                text
-            };
-            Ok(TokenEvent::ReasoningToken { token_id, text })
-        }
-        other => Ok(other),
+    if let Some(tok) = tokenizer
+        && let TokenEvent::Token { token_id, text, .. }
+        | TokenEvent::ReasoningToken { token_id, text } = &mut event
+        && text.is_empty()
+    {
+        *text = crate::tokenizer::decode_token_incremental(tok, pending, *token_id)?;
     }
+    Ok(event)
 }
 
 fn flush_utf8_pending(pending: &mut Vec<u8>) -> Option<String> {
@@ -4550,236 +4521,22 @@ fn run_scheduler_loop(
                         }
                     }
                 }
-                if sampled_ready.len() == 1 {
-                    single_ready.append(&mut sampled_ready);
-                }
-                if sampled_ready.len() >= 2 {
-                    for (_, job) in &mut sampled_ready {
-                        if let JobKind::Generate(state) = &mut job.kind {
-                            state.sampling.retire_draft = true;
-                        }
-                        if let Some(prepared) = &mut job.prepared {
-                            prepared.draft_ready = false;
-                        }
-                    }
-                    let round_started = Instant::now();
-                    let batch_step = (|| -> Result<Zeroizing<Vec<TokenEvent>>> {
-                        let mut slots0 = Vec::with_capacity(sampled_ready.len());
-                        let mut slots1 = Vec::with_capacity(sampled_ready.len());
-                        let mut pages0 = Vec::with_capacity(sampled_ready.len());
-                        let mut pages1 = Vec::with_capacity(sampled_ready.len());
-                        let mut tokens = Zeroizing::new(Vec::with_capacity(sampled_ready.len()));
-                        let mut samplings = Vec::with_capacity(sampled_ready.len());
-                        for (_, job) in &sampled_ready {
-                            let prepared = job.prepared.as_ref().ok_or_else(|| {
-                                anyhow::anyhow!("decode job missing prepared state")
-                            })?;
-                            let JobKind::Generate(job_state) = &job.kind else {
-                                bail!("non-generate job in sampled decode batch");
-                            };
-                            slots0.push(slot_for_rank(prepared.slot, 0));
-                            slots1.push(slot_for_rank(prepared.slot, 1));
-                            pages0.push(page_for_rank(
-                                &prepared.rank_pages[0],
-                                0,
-                                prepared.position,
-                            )?);
-                            pages1.push(page_for_rank(
-                                &prepared.rank_pages[0],
-                                1,
-                                prepared.position,
-                            )?);
-                            tokens.push(job_state.last_token);
-                            samplings.push(engine.sampling_with_mask(
-                                &job_state.sampling,
-                                job_state.grammar.as_ref(),
-                            )?);
-                        }
-                        let ranks = engine.backend.decode_batch_sampled_ranks(
-                            [&slots0, &slots1],
-                            [&pages0, &pages1],
-                            &tokens,
-                            &samplings,
-                        )?;
-                        mirrored_rows(ranks, Some(sampled_ready.len()), ensure_token_parity)
-                    })();
-                    let elapsed_ms = round_started.elapsed().as_secs_f64() * 1_000.0;
-                    match batch_step {
-                        Ok(mut events) => {
-                            engine.telemetry.decode_step_ms = elapsed_ms as f32;
-                            let sampled_batch_len = sampled_ready.len().max(1) as f64;
-                            let per_slot_ms = elapsed_ms / sampled_batch_len;
-                            (engine.callback)(EngineEvent::TpBarrier);
-                            for ((request_id, mut job), event) in sampled_ready
-                                .into_iter()
-                                .zip(events.iter_mut().map(take_event))
-                            {
-                                let (slot_id, next_pos, next_seq, slot_num) = {
-                                    let prepared = job.prepared.as_ref().expect("prepared checked");
-                                    let JobKind::Generate(job_state) = &job.kind else {
-                                        unreachable!()
-                                    };
-                                    (
-                                        u64::from(prepared.slot.slot),
-                                        prepared.position.saturating_add(1),
-                                        job_state.sequence + 1,
-                                        prepared.slot.slot,
-                                    )
-                                };
-                                (engine.callback)(EngineEvent::Doorbell {
-                                    slot: slot_num,
-                                    sequence: next_seq,
-                                });
-                                if per_slot_ms > 0.0 {
-                                    let _ = engine.mtp.record_plain(
-                                        slot_id,
-                                        per_slot_ms,
-                                        engine.power_watts,
-                                    );
-                                }
-                                let done = finish_decode_produced(
-                                    &mut engine,
-                                    &mut job,
-                                    vec![event],
-                                    next_pos,
-                                    false,
-                                    next_seq,
-                                );
-                                finalize_decode_job(
-                                    &mut engine,
-                                    &mut scheduler,
-                                    &mut jobs,
-                                    &mut draining_jobs,
-                                    request_id,
-                                    job,
-                                    done,
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            let message = error.to_string();
-                            for (request_id, job) in sampled_ready {
-                                finalize_decode_job(
-                                    &mut engine,
-                                    &mut scheduler,
-                                    &mut jobs,
-                                    &mut draining_jobs,
-                                    request_id,
-                                    job,
-                                    Err(anyhow::anyhow!("{message}")),
-                                );
-                            }
-                        }
-                    }
-                }
-                if greedy_ready.len() == 1 {
-                    single_ready.append(&mut greedy_ready);
-                }
-                if greedy_ready.len() >= 2 {
-                    let round_started = Instant::now();
-                    let batch_step = (|| -> Result<Zeroizing<Vec<TokenEvent>>> {
-                        let mut slots0 = Vec::with_capacity(greedy_ready.len());
-                        let mut slots1 = Vec::with_capacity(greedy_ready.len());
-                        let mut pages0 = Vec::with_capacity(greedy_ready.len());
-                        let mut pages1 = Vec::with_capacity(greedy_ready.len());
-                        let mut tokens = Zeroizing::new(Vec::with_capacity(greedy_ready.len()));
-                        for (_, job) in &greedy_ready {
-                            let prepared = job.prepared.as_ref().ok_or_else(|| {
-                                anyhow::anyhow!("decode job missing prepared state")
-                            })?;
-                            let JobKind::Generate(job_state) = &job.kind else {
-                                bail!("non-generate job in decode batch");
-                            };
-                            slots0.push(slot_for_rank(prepared.slot, 0));
-                            slots1.push(slot_for_rank(prepared.slot, 1));
-                            pages0.push(page_for_rank(
-                                &prepared.rank_pages[0],
-                                0,
-                                prepared.position,
-                            )?);
-                            pages1.push(page_for_rank(
-                                &prepared.rank_pages[0],
-                                1,
-                                prepared.position,
-                            )?);
-                            tokens.push(job_state.last_token);
-                        }
-                        let ranks = engine.backend.decode_batch_ranks(
-                            [&slots0, &slots1],
-                            [&pages0, &pages1],
-                            &tokens,
-                        )?;
-                        mirrored_rows(ranks, Some(greedy_ready.len()), ensure_token_parity)
-                    })();
-                    let elapsed_ms = round_started.elapsed().as_secs_f64() * 1_000.0;
-                    match batch_step {
-                        Ok(mut events) => {
-                            engine.telemetry.decode_step_ms = elapsed_ms as f32;
-                            let greedy_batch_len = greedy_ready.len().max(1) as f64;
-                            let per_slot_ms = elapsed_ms / greedy_batch_len;
-                            (engine.callback)(EngineEvent::TpBarrier);
-                            for ((request_id, mut job), event) in greedy_ready
-                                .into_iter()
-                                .zip(events.iter_mut().map(take_event))
-                            {
-                                let (slot_id, next_pos, next_seq, slot_num) = {
-                                    let prepared = job.prepared.as_ref().expect("prepared checked");
-                                    let JobKind::Generate(job_state) = &job.kind else {
-                                        unreachable!()
-                                    };
-                                    (
-                                        u64::from(prepared.slot.slot),
-                                        prepared.position.saturating_add(1),
-                                        job_state.sequence + 1,
-                                        prepared.slot.slot,
-                                    )
-                                };
-                                (engine.callback)(EngineEvent::Doorbell {
-                                    slot: slot_num,
-                                    sequence: next_seq,
-                                });
-                                if per_slot_ms > 0.0 {
-                                    let _ = engine.mtp.record_plain(
-                                        slot_id,
-                                        per_slot_ms,
-                                        engine.power_watts,
-                                    );
-                                }
-                                let done = finish_decode_produced(
-                                    &mut engine,
-                                    &mut job,
-                                    vec![event],
-                                    next_pos,
-                                    false,
-                                    next_seq,
-                                );
-                                finalize_decode_job(
-                                    &mut engine,
-                                    &mut scheduler,
-                                    &mut jobs,
-                                    &mut draining_jobs,
-                                    request_id,
-                                    job,
-                                    done,
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            let message = error.to_string();
-                            for (request_id, job) in greedy_ready {
-                                finalize_decode_job(
-                                    &mut engine,
-                                    &mut scheduler,
-                                    &mut jobs,
-                                    &mut draining_jobs,
-                                    request_id,
-                                    job,
-                                    Err(anyhow::anyhow!("{message}")),
-                                );
-                            }
-                        }
-                    }
-                }
+                decode_ready_batch::<true>(
+                    &mut engine,
+                    &mut scheduler,
+                    &mut jobs,
+                    &mut draining_jobs,
+                    sampled_ready,
+                    &mut single_ready,
+                );
+                decode_ready_batch::<false>(
+                    &mut engine,
+                    &mut scheduler,
+                    &mut jobs,
+                    &mut draining_jobs,
+                    greedy_ready,
+                    &mut single_ready,
+                );
                 for (request_id, mut job) in single_ready {
                     let done = step_active_decode_job(&mut engine, &mut job);
                     finalize_decode_job(
@@ -4890,6 +4647,148 @@ fn finish_cancelled_job(engine: &mut Engine, job: &mut ActiveJob) {
             itl_ms: (*inter_token_count > 0)
                 .then(|| *inter_token_total_ms / *inter_token_count as f64),
         });
+    }
+}
+
+fn decode_ready_batch<const SAMPLED: bool>(
+    engine: &mut Engine,
+    scheduler: &mut Scheduler,
+    jobs: &mut BTreeMap<u64, ActiveJob>,
+    draining_jobs: &mut Vec<PendingDelivery>,
+    mut ready: Vec<(u64, ActiveJob)>,
+    single_ready: &mut Vec<(u64, ActiveJob)>,
+) {
+    if ready.len() == 1 {
+        single_ready.append(&mut ready);
+    }
+    if ready.len() < 2 {
+        return;
+    }
+    if SAMPLED {
+        for (_, job) in &mut ready {
+            if let JobKind::Generate(state) = &mut job.kind {
+                state.sampling.retire_draft = true;
+            }
+            if let Some(prepared) = &mut job.prepared {
+                prepared.draft_ready = false;
+            }
+        }
+    }
+    let round_started = Instant::now();
+    let batch_step = (|| -> Result<Zeroizing<Vec<TokenEvent>>> {
+        let mut slots0 = Vec::with_capacity(ready.len());
+        let mut slots1 = Vec::with_capacity(ready.len());
+        let mut pages0 = Vec::with_capacity(ready.len());
+        let mut pages1 = Vec::with_capacity(ready.len());
+        let mut tokens = Zeroizing::new(Vec::with_capacity(ready.len()));
+        let mut samplings = Vec::with_capacity(if SAMPLED { ready.len() } else { 0 });
+        for (_, job) in &ready {
+            let prepared = job
+                .prepared
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("decode job missing prepared state"))?;
+            let JobKind::Generate(job_state) = &job.kind else {
+                if SAMPLED {
+                    bail!("non-generate job in sampled decode batch");
+                }
+                bail!("non-generate job in decode batch");
+            };
+            slots0.push(slot_for_rank(prepared.slot, 0));
+            slots1.push(slot_for_rank(prepared.slot, 1));
+            pages0.push(page_for_rank(
+                &prepared.rank_pages[0],
+                0,
+                prepared.position,
+            )?);
+            pages1.push(page_for_rank(
+                &prepared.rank_pages[0],
+                1,
+                prepared.position,
+            )?);
+            tokens.push(job_state.last_token);
+            if SAMPLED {
+                samplings.push(
+                    engine.sampling_with_mask(&job_state.sampling, job_state.grammar.as_ref())?,
+                );
+            }
+        }
+        let ranks = if SAMPLED {
+            engine.backend.decode_batch_sampled_ranks(
+                [&slots0, &slots1],
+                [&pages0, &pages1],
+                &tokens,
+                &samplings,
+            )?
+        } else {
+            engine
+                .backend
+                .decode_batch_ranks([&slots0, &slots1], [&pages0, &pages1], &tokens)?
+        };
+        mirrored_rows(ranks, Some(ready.len()), ensure_token_parity)
+    })();
+    let elapsed_ms = round_started.elapsed().as_secs_f64() * 1_000.0;
+    match batch_step {
+        Ok(mut events) => {
+            engine.telemetry.decode_step_ms = elapsed_ms as f32;
+            let per_slot_ms = elapsed_ms / ready.len() as f64;
+            (engine.callback)(EngineEvent::TpBarrier);
+            for ((request_id, mut job), event) in
+                ready.into_iter().zip(events.iter_mut().map(take_event))
+            {
+                let (slot_id, next_pos, next_seq, slot_num) = {
+                    let prepared = job.prepared.as_ref().expect("prepared checked");
+                    let JobKind::Generate(job_state) = &job.kind else {
+                        unreachable!()
+                    };
+                    (
+                        u64::from(prepared.slot.slot),
+                        prepared.position.saturating_add(1),
+                        job_state.sequence + 1,
+                        prepared.slot.slot,
+                    )
+                };
+                (engine.callback)(EngineEvent::Doorbell {
+                    slot: slot_num,
+                    sequence: next_seq,
+                });
+                if per_slot_ms > 0.0 {
+                    let _ = engine
+                        .mtp
+                        .record_plain(slot_id, per_slot_ms, engine.power_watts);
+                }
+                let done = finish_decode_produced(
+                    engine,
+                    &mut job,
+                    vec![event],
+                    next_pos,
+                    false,
+                    next_seq,
+                );
+                finalize_decode_job(
+                    engine,
+                    scheduler,
+                    jobs,
+                    draining_jobs,
+                    request_id,
+                    job,
+                    done,
+                );
+            }
+        }
+        Err(error) => {
+            let message = error.to_string();
+            for (request_id, job) in ready {
+                finalize_decode_job(
+                    engine,
+                    scheduler,
+                    jobs,
+                    draining_jobs,
+                    request_id,
+                    job,
+                    Err(anyhow::anyhow!("{message}")),
+                );
+            }
+        }
     }
 }
 
@@ -5363,7 +5262,6 @@ struct ArgStreamState {
     is_string: bool,
     offset: usize,
     escaped: bool,
-    unicode_buf: String,
     high_surrogate: Option<u16>,
 }
 
@@ -5445,39 +5343,6 @@ impl ArgStreamState {
         let mut chars = slice.char_indices();
         while let Some((idx, ch)) = chars.next() {
             let next_pos = idx + ch.len_utf8();
-            if !self.unicode_buf.is_empty() {
-                if ch.is_ascii_hexdigit() {
-                    self.unicode_buf.push(ch);
-                    consumed = next_pos;
-                    if self.unicode_buf.len() == 4 {
-                        if let Ok(unit) = u16::from_str_radix(&self.unicode_buf, 16) {
-                            if let Some(high) = self.high_surrogate.take() {
-                                if (0xDC00..=0xDFFF).contains(&unit) {
-                                    let combined = 0x10000
-                                        + ((u32::from(high) - 0xD800) << 10)
-                                        + (u32::from(unit) - 0xDC00);
-                                    if let Some(decoded) = char::from_u32(combined) {
-                                        emitted.push(decoded);
-                                    }
-                                } else {
-                                    emitted.push(char::REPLACEMENT_CHARACTER);
-                                    if let Some(decoded) = char::from_u32(u32::from(unit)) {
-                                        emitted.push(decoded);
-                                    }
-                                }
-                            } else if (0xD800..=0xDBFF).contains(&unit) {
-                                self.high_surrogate = Some(unit);
-                            } else if let Some(decoded) = char::from_u32(u32::from(unit)) {
-                                emitted.push(decoded);
-                            }
-                        }
-                        self.unicode_buf.clear();
-                    }
-                    continue;
-                }
-                self.unicode_buf.clear();
-                self.high_surrogate = None;
-            }
             if self.escaped {
                 self.escaped = false;
                 consumed = next_pos;
@@ -5497,30 +5362,14 @@ impl ArgStreamState {
                     'r' => emitted.push('\r'),
                     't' => emitted.push('\t'),
                     'u' => {
-                        self.unicode_buf.clear();
-                        let mut hex_count = 0usize;
-                        let mut hex_chars = ['\0'; 4];
-                        let mut peek = chars.clone();
-                        while hex_count < 4 {
-                            let Some((_, hx)) = peek.next() else {
-                                break;
-                            };
-                            if !hx.is_ascii_hexdigit() {
-                                break;
-                            }
-                            hex_chars[hex_count] = hx;
-                            hex_count += 1;
-                        }
-                        if hex_count == 4 {
-                            for hx in hex_chars {
-                                self.unicode_buf.push(hx);
-                            }
-                            for _ in 0..4 {
-                                if let Some((hidx, hch)) = chars.next() {
-                                    consumed = hidx + hch.len_utf8();
-                                }
-                            }
-                            if let Ok(unit) = u16::from_str_radix(&self.unicode_buf, 16) {
+                        let digits = chars
+                            .as_str()
+                            .get(..4)
+                            .filter(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                        if let Some(hex) = digits {
+                            chars.nth(3);
+                            consumed = next_pos + 4;
+                            if let Ok(unit) = u16::from_str_radix(hex, 16) {
                                 if let Some(high) = self.high_surrogate.take() {
                                     if (0xDC00..=0xDFFF).contains(&unit) {
                                         let combined = 0x10000
@@ -5541,7 +5390,6 @@ impl ArgStreamState {
                                     emitted.push(decoded);
                                 }
                             }
-                            self.unicode_buf.clear();
                         } else if !complete {
                             self.escaped = true;
                             consumed = idx;
@@ -5602,7 +5450,6 @@ impl Drop for ToolCallFramer {
         self.buffer.zeroize();
         self.json.zeroize();
         self.streamed_name.zeroize();
-        self.arg_stream.unicode_buf.zeroize();
     }
 }
 

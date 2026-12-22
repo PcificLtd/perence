@@ -974,6 +974,16 @@ fn pack_tensor(
         spec.group,
     );
     let data_len = expected_byte_len(target, &output_shape)?;
+    let mut read_shard = |source: &SourceTensor, sharding| {
+        RawShardReader::new(
+            fd_cache,
+            source,
+            sharding,
+            context.rank,
+            context.world_size,
+            context.full,
+        )
+    };
     match target {
         TargetDtype::Fp8E4M3 => {
             let mode = fp8_scale_mode(spec.family, context.precision);
@@ -1015,22 +1025,8 @@ fn pack_tensor(
                 fp8_scale_mode(spec.family, context.precision),
             )?
             .unwrap_or(0);
-            let (mut data, source_data_len) = RawShardReader::new(
-                fd_cache,
-                source,
-                spec.sharding,
-                context.rank,
-                context.world_size,
-                context.full,
-            )?;
-            let (mut scales, source_scale_len) = RawShardReader::new(
-                fd_cache,
-                scale_source,
-                scale_spec.sharding,
-                context.rank,
-                context.world_size,
-                context.full,
-            )?;
+            let (mut data, source_data_len) = read_shard(source, spec.sharding)?;
+            let (mut scales, source_scale_len) = read_shard(scale_source, scale_spec.sharding)?;
             ensure!(
                 source_data_len == data_len && source_scale_len == scale_len,
                 "sharded MXFP4 length mismatch for {}",
@@ -1046,14 +1042,7 @@ fn pack_tensor(
                 "source/target dtype mismatch for {}",
                 source.name
             );
-            let (mut data, source_data_len) = RawShardReader::new(
-                fd_cache,
-                source,
-                spec.sharding,
-                context.rank,
-                context.world_size,
-                context.full,
-            )?;
+            let (mut data, source_data_len) = read_shard(source, spec.sharding)?;
             ensure!(
                 source_data_len == data_len,
                 "sharded length mismatch for {}",

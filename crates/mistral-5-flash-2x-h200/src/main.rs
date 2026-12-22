@@ -967,47 +967,27 @@ fn build_runtime_engine(
     } else {
         let mut sinks: Vec<Arc<dyn DmaSink>> = Vec::new();
         let mut direct_mapped: Vec<Option<Arc<dyn DirectMappedSink>>> = Vec::new();
-        #[cfg(feature = "gds")]
-        let mut gds_sinks: Vec<Arc<dyn DmaSink>> = Vec::new();
-        for image in images.ranks.iter() {
+        let vision = images.vision.iter().filter(|_| vision_resident);
+        for image in images.ranks.iter().chain(vision) {
             let sink = Arc::new(CudaDmaSink::new_on_device(
                 i32::try_from(image.manifest.rank)?,
                 usize::try_from(image.manifest.payload_byte_len)?,
             )?);
-            #[cfg(feature = "gds")]
-            gds_sinks.push(sink.clone());
-            direct_mapped.push(Some(sink.clone()));
-            sinks.push(sink);
-        }
-        if vision_resident {
-            let vision_img = images.vision.as_ref().expect("vision image present");
-            let sink = Arc::new(CudaDmaSink::new_on_device(
-                i32::try_from(vision_img.manifest.rank)?,
-                usize::try_from(vision_img.manifest.payload_byte_len)?,
-            )?);
-            #[cfg(feature = "gds")]
-            gds_sinks.push(sink.clone());
             direct_mapped.push(Some(sink.clone()));
             sinks.push(sink);
         }
         loader_config.direct_mapped_sinks = direct_mapped;
         #[cfg(feature = "gds")]
-        let (gds, gds_sinks) = match CuFileGdsReader::new() {
-            Ok(reader) => (Some(Arc::new(reader)), gds_sinks),
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "cuFile GDS unavailable, falling back to O_DIRECT/io_uring boot"
-                );
-                (None, Vec::new())
+        match CuFileGdsReader::new() {
+            Ok(reader) => {
+                loader_config.gds = Some(Arc::new(reader));
+                loader_config.gds_sinks = sinks.clone();
             }
-        };
-        #[cfg(feature = "gds")]
-        let loader_config = BootLoaderConfig {
-            gds,
-            gds_sinks,
-            ..loader_config
-        };
+            Err(error) => tracing::warn!(
+                %error,
+                "cuFile GDS unavailable, falling back to O_DIRECT/io_uring boot"
+            ),
+        }
         BootLoaderPort::new(images, loader_config, registrar, sinks)?
     };
     let engine = make_engine(

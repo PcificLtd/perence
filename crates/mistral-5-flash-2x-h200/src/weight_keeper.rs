@@ -670,13 +670,7 @@ impl ClientSession {
             self.write_queue.len() < MAX_CONNECTION_IMPORTS,
             "weight keeper outbound queue limit reached"
         );
-        let mut data = serde_json::to_vec(message)?;
-        ensure!(
-            data.len() < MAX_MESSAGE_BYTES,
-            "weight keeper message exceeds {} bytes",
-            MAX_MESSAGE_BYTES
-        );
-        data.push(b'\n');
+        let data = encode_message(message)?;
         let owned_fd = match fd {
             Some(fd) => Some(fd.try_clone().context("clone SCM_RIGHTS fd")?),
             None => None,
@@ -977,7 +971,7 @@ impl UnixKeeperClient {
     #[cfg(target_os = "linux")]
     fn ping(&self) -> Result<()> {
         let mut stream = self.connect_stream()?;
-        send_message(&mut stream, &KeeperRequest::Ping, None)?;
+        send_message(&mut stream, &KeeperRequest::Ping)?;
         match read_message(&mut stream)?.context("weight keeper closed during ping")? {
             (bytes, None) => match serde_json::from_slice(&bytes)? {
                 KeeperResponse::Pong => Ok(()),
@@ -1005,7 +999,6 @@ impl UnixKeeperClient {
             &KeeperRequest::Import {
                 manifest: manifest.clone(),
             },
-            None,
         )?;
         let (bytes, fd) =
             read_message(&mut stream)?.context("weight keeper closed during import")?;
@@ -1076,7 +1069,6 @@ impl RemoteLease {
                 rank: self.rank,
                 generation: self.generation,
             },
-            None,
         )?;
         let (bytes, fd) =
             read_message(&mut stream)?.context("weight keeper closed during status")?;
@@ -1119,7 +1111,7 @@ impl Drop for RemoteLease {
 
 #[cfg(target_os = "linux")]
 fn release_remote(stream: &mut UnixStream, rank: u32, generation: u64) -> Result<()> {
-    send_message(stream, &KeeperRequest::Release { rank, generation }, None)?;
+    send_message(stream, &KeeperRequest::Release { rank, generation })?;
     let (bytes, fd) = read_message(stream)?.context("weight keeper closed during release")?;
     ensure!(
         fd.is_none(),
@@ -1139,7 +1131,6 @@ fn send_error(stream: &mut UnixStream, message: &str) -> Result<()> {
         &KeeperResponse::Error {
             message: message.to_owned(),
         },
-        None,
     )
 }
 
@@ -1175,57 +1166,20 @@ fn drain_scm_rights(header: &libc::msghdr, out: &mut Vec<OwnedFd>) -> Result<()>
 }
 
 #[cfg(target_os = "linux")]
-fn send_message<T: Serialize>(
-    stream: &mut UnixStream,
-    message: &T,
-    fd: Option<&OwnedFd>,
-) -> Result<()> {
-    let mut bytes = serde_json::to_vec(message)?;
+fn encode_message<T: Serialize>(message: &T) -> Result<Vec<u8>> {
+    let mut data = serde_json::to_vec(message)?;
     ensure!(
-        bytes.len() < MAX_MESSAGE_BYTES,
+        data.len() < MAX_MESSAGE_BYTES,
         "weight keeper message exceeds {} bytes",
         MAX_MESSAGE_BYTES
     );
-    bytes.push(b'\n');
-    let Some(fd) = fd else {
-        stream.write_all(&bytes)?;
-        return Ok(());
-    };
+    data.push(b'\n');
+    Ok(data)
+}
 
-    let mut byte = bytes[0];
-    let mut iov = libc::iovec {
-        iov_base: (&mut byte as *mut u8).cast(),
-        iov_len: 1,
-    };
-    let mut control = [0usize; 8];
-    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-    header.msg_iov = &mut iov;
-    header.msg_iovlen = 1;
-    header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&header);
-        ensure!(!cmsg.is_null(), "failed to allocate SCM_RIGHTS header");
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as _;
-        libc::CMSG_DATA(cmsg)
-            .cast::<libc::c_int>()
-            .write(fd.as_raw_fd());
-    }
-    let sent = loop {
-        let result = unsafe { libc::sendmsg(stream.as_raw_fd(), &header, libc::MSG_NOSIGNAL) };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).context("SCM_RIGHTS send failed");
-        }
-        break result;
-    };
-    ensure!(sent == 1, "partial SCM_RIGHTS header send");
-    stream.write_all(&bytes[1..])?;
+#[cfg(target_os = "linux")]
+fn send_message<T: Serialize>(stream: &mut UnixStream, message: &T) -> Result<()> {
+    stream.write_all(&encode_message(message)?)?;
     Ok(())
 }
 

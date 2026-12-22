@@ -27,6 +27,15 @@ struct ProtectedKey {
     mapping_bytes: usize,
 }
 
+impl ProtectedKey {
+    fn random() -> Result<Self> {
+        let mut key = Self::zeroed()?;
+        getrandom::getrandom(key.as_mut_slice())
+            .map_err(|_| anyhow!("operating system randomness unavailable"))?;
+        Ok(key)
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl ProtectedKey {
     fn zeroed() -> Result<Self> {
@@ -71,13 +80,6 @@ impl ProtectedKey {
         })
     }
 
-    fn random() -> Result<Self> {
-        let mut key = Self::zeroed()?;
-        getrandom::getrandom(key.as_mut_slice())
-            .map_err(|_| anyhow!("operating system randomness unavailable"))?;
-        Ok(key)
-    }
-
     fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.address as *const u8, KEY_BYTES) }
     }
@@ -109,13 +111,6 @@ impl ProtectedKey {
         Ok(Self {
             bytes: Zeroizing::new([0; KEY_BYTES]),
         })
-    }
-
-    fn random() -> Result<Self> {
-        let mut key = Self::zeroed()?;
-        getrandom::getrandom(key.as_mut_slice())
-            .map_err(|_| anyhow!("operating system randomness unavailable"))?;
-        Ok(key)
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -463,6 +458,54 @@ enum BlindDelta {
 }
 
 impl State {
+    fn reserve_seal(
+        &mut self,
+        key: ObjectKey,
+        pending: usize,
+        created: Option<SessionKey>,
+    ) -> Result<SealSession> {
+        let next_session_pending = pending
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("blind RAM pending seal count exhausted"))?;
+        let next_obj_pending = self
+            .pending_object_keys
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("blind RAM pending seal count exhausted"))?;
+        self.record_session(&key.lease);
+        self.record_pending(&key);
+        let session = match created {
+            Some(new) => self.session_keys.entry(key.lease.clone()).or_insert(new),
+            None => self
+                .session_keys
+                .get_mut(&key.lease)
+                .expect("locked session key missing"),
+        };
+        session.pending = next_session_pending;
+        let out = (session.id, Arc::clone(&session.wrapped), session.nonce);
+        self.pending_object_keys.insert(key, next_obj_pending);
+        self.bump_epoch();
+        Ok(out)
+    }
+
+    fn live_object(&self, key: &ObjectKey, plan: &OpenPlan) -> Result<&Entry> {
+        let entry = self
+            .objects
+            .get(key)
+            .ok_or_else(|| anyhow!("blind RAM object not found"))?;
+        ensure!(
+            entry.version == plan.version && entry.generation == plan.generation,
+            "stale blind RAM object version"
+        );
+        ensure!(
+            Instant::now() < entry.expires_at,
+            "blind RAM object expired"
+        );
+        Ok(entry)
+    }
+
     fn counters(&self) -> BlindCounters {
         BlindCounters {
             bytes: self.bytes,
@@ -784,29 +827,9 @@ impl BlindRamCache {
         let obj_key = ObjectKey::new(lease, object);
         let candidate_id = {
             let mut state = self.lock()?;
-            if state.session_keys.contains_key(lease) {
-                let next_session_pending = state.session_keys[lease]
-                    .pending
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("blind RAM pending seal count exhausted"))?;
-                let next_obj_pending = state
-                    .pending_object_keys
-                    .get(&obj_key)
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("blind RAM pending seal count exhausted"))?;
-                state.record_session(lease);
-                state.record_pending(&obj_key);
-                let session = state
-                    .session_keys
-                    .get_mut(lease)
-                    .expect("locked session key missing");
-                session.pending = next_session_pending;
-                let out = (session.id, Arc::clone(&session.wrapped), session.nonce);
-                state.pending_object_keys.insert(obj_key, next_obj_pending);
-                state.bump_epoch();
-                return Ok(out);
+            if let Some(session) = state.session_keys.get(lease) {
+                let pending = session.pending;
+                return state.reserve_seal(obj_key, pending, None);
             }
             let id = state
                 .next_session_id
@@ -821,50 +844,13 @@ impl BlindRamCache {
             .fence
             .with_live_lease(lease, || -> Result<SealSession> {
                 let mut state = self.lock()?;
-                if let Some(existing) = state.session_keys.get(lease) {
-                    let next_session_pending = existing
-                        .pending
-                        .checked_add(1)
-                        .ok_or_else(|| anyhow!("blind RAM pending seal count exhausted"))?;
-                    let next_obj_pending = state
-                        .pending_object_keys
-                        .get(&obj_key)
-                        .copied()
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .ok_or_else(|| anyhow!("blind RAM pending seal count exhausted"))?;
-                    state.record_session(lease);
-                    state.record_pending(&obj_key);
-                    let session = state
-                        .session_keys
-                        .get_mut(lease)
-                        .expect("locked session key missing");
-                    session.pending = next_session_pending;
-                    let out = (session.id, Arc::clone(&session.wrapped), session.nonce);
-                    state.pending_object_keys.insert(obj_key, next_obj_pending);
-                    state.bump_epoch();
-                    return Ok(out);
+                match state.session_keys.get(lease) {
+                    Some(existing) => {
+                        let pending = existing.pending;
+                        state.reserve_seal(obj_key, pending, None)
+                    }
+                    None => state.reserve_seal(obj_key, created.pending, Some(created)),
                 }
-                let next_session_pending = created
-                    .pending
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("blind RAM pending seal count exhausted"))?;
-                let next_obj_pending = state
-                    .pending_object_keys
-                    .get(&obj_key)
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("blind RAM pending seal count exhausted"))?;
-                state.record_session(lease);
-                state.record_pending(&obj_key);
-                let mut session = created;
-                session.pending = next_session_pending;
-                let out = (session.id, Arc::clone(&session.wrapped), session.nonce);
-                state.session_keys.insert(lease.clone(), session);
-                state.pending_object_keys.insert(obj_key, next_obj_pending);
-                state.bump_epoch();
-                Ok(out)
             })?
     }
 
@@ -1103,18 +1089,7 @@ impl BlindRamCache {
         let key = ObjectKey::new(&plan.lease, &plan.object);
         let (ttl, wrapped, wrapping_nonce) = {
             let state = self.lock()?;
-            let entry = state
-                .objects
-                .get(&key)
-                .ok_or_else(|| anyhow!("blind RAM object not found"))?;
-            ensure!(
-                entry.version == plan.version && entry.generation == plan.generation,
-                "stale blind RAM object version"
-            );
-            ensure!(
-                Instant::now() < entry.expires_at,
-                "blind RAM object expired"
-            );
+            let entry = state.live_object(&key, &plan)?;
             let session = state
                 .session_keys
                 .get(&plan.lease)
@@ -1144,20 +1119,7 @@ impl BlindRamCache {
                 let expires_at = Instant::now()
                     .checked_add(ttl)
                     .ok_or_else(|| anyhow!("blind RAM expiry is too large"))?;
-                {
-                    let entry = state
-                        .objects
-                        .get(&key)
-                        .ok_or_else(|| anyhow!("blind RAM object not found"))?;
-                    ensure!(
-                        entry.version == plan.version && entry.generation == plan.generation,
-                        "stale blind RAM object version"
-                    );
-                    ensure!(
-                        Instant::now() < entry.expires_at,
-                        "blind RAM object expired"
-                    );
-                }
+                state.live_object(&key, &plan)?;
                 state.record_object(&key);
                 let entry = state
                     .objects
@@ -1180,49 +1142,20 @@ impl BlindRamCache {
             RunAdmission::Live(_) => bail!("run deletion returned a live lease"),
         };
         let mut state = self.lock()?;
-        let predicate = |key: &ObjectKey| {
-            key.lease.scope.same_run(&scope)
-                && (key.lease.scope.deletion_generation < generation
-                    || (key.lease.scope.deletion_generation == generation
-                        && key.lease.run_sequence <= run_sequence))
-        };
-        purge_selected_locked(&mut state, predicate);
-        let floor_keys: Vec<ObjectKey> = state
-            .generation_floors
-            .keys()
-            .filter(|key| predicate(key))
-            .cloned()
-            .collect();
-        for key in floor_keys {
-            state.record_floor(&key);
-            state.generation_floors.remove(&key);
-        }
-        destroy_sessions_locked(&mut state, |lease| {
+        purge_leases_locked(&mut state, |lease| {
             lease.scope.same_run(&scope)
                 && (lease.scope.deletion_generation < generation
                     || (lease.scope.deletion_generation == generation
                         && lease.run_sequence <= run_sequence))
         });
-        state.bump_epoch();
         Ok(admission)
     }
 
     pub fn purge_run(&self, scope: &CacheScope) -> Result<usize> {
         let mut state = self.lock()?;
-        let removed = purge_selected_locked(&mut state, |key| key.lease.scope.same_run(scope));
-        let floor_keys: Vec<ObjectKey> = state
-            .generation_floors
-            .keys()
-            .filter(|key| key.lease.scope.same_run(scope))
-            .cloned()
-            .collect();
-        for key in floor_keys {
-            state.record_floor(&key);
-            state.generation_floors.remove(&key);
-        }
-        destroy_sessions_locked(&mut state, |lease| lease.scope.same_run(scope));
-        state.bump_epoch();
-        Ok(removed)
+        Ok(purge_leases_locked(&mut state, |lease| {
+            lease.scope.same_run(scope)
+        }))
     }
 
     pub fn destroy_run_keys(&self, scope: &CacheScope) -> Result<usize> {
@@ -1234,17 +1167,7 @@ impl BlindRamCache {
             .cloned()
             .collect::<Vec<_>>();
         let destroyed = sessions.len();
-        purge_selected_locked(&mut state, |key| key.lease.scope.same_run(scope));
-        let floor_keys: Vec<ObjectKey> = state
-            .generation_floors
-            .keys()
-            .filter(|key| key.lease.scope.same_run(scope))
-            .cloned()
-            .collect();
-        for key in floor_keys {
-            state.record_floor(&key);
-            state.generation_floors.remove(&key);
-        }
+        purge_objects_locked(&mut state, |lease| lease.scope.same_run(scope));
         for lease in sessions {
             state.record_session(&lease);
             state.session_keys.remove(&lease);
@@ -1340,32 +1263,43 @@ fn ensure_blind_tier(lease: &RunLease) -> Result<()> {
     Ok(())
 }
 
-fn purge_selected_locked(state: &mut State, selected: impl Fn(&ObjectKey) -> bool) -> usize {
+fn purge_objects_locked(state: &mut State, selected: impl Fn(&RunLease) -> bool) -> usize {
     let keys: Vec<ObjectKey> = state
         .objects
         .keys()
-        .filter(|key| selected(key))
+        .filter(|key| selected(&key.lease))
         .cloned()
         .collect();
     for key in &keys {
         remove_locked(state, key);
     }
+    let floor_keys: Vec<ObjectKey> = state
+        .generation_floors
+        .keys()
+        .filter(|key| selected(&key.lease))
+        .cloned()
+        .collect();
+    for key in floor_keys {
+        state.record_floor(&key);
+        state.generation_floors.remove(&key);
+    }
     keys.len()
 }
 
-fn destroy_sessions_locked(state: &mut State, selected: impl Fn(&RunLease) -> bool) -> usize {
+fn purge_leases_locked(state: &mut State, selected: impl Fn(&RunLease) -> bool) -> usize {
+    let removed = purge_objects_locked(state, &selected);
     let sessions = state
         .session_keys
         .keys()
         .filter(|lease| selected(lease))
         .cloned()
         .collect::<Vec<_>>();
-    let destroyed = sessions.len();
     for lease in sessions {
         state.record_session(&lease);
         state.session_keys.remove(&lease);
     }
-    destroyed
+    state.bump_epoch();
+    removed
 }
 
 fn remove_locked(state: &mut State, key: &ObjectKey) {

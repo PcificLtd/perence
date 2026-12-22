@@ -151,22 +151,14 @@ fn fadvise_sequential(file: &File) {
 #[cfg(not(target_os = "linux"))]
 fn fadvise_sequential(_file: &File) {}
 
-#[cfg(target_os = "linux")]
 fn populate_arena_pages(ptr: *mut u8, len: usize) {
-    const MADV_POPULATE_WRITE: libc::c_int = 23;
-    if unsafe { libc::madvise(ptr.cast(), len, MADV_POPULATE_WRITE) } == 0 {
-        return;
+    #[cfg(target_os = "linux")]
+    {
+        const MADV_POPULATE_WRITE: libc::c_int = 23;
+        if unsafe { libc::madvise(ptr.cast(), len, MADV_POPULATE_WRITE) } == 0 {
+            return;
+        }
     }
-    for offset in (0..len).step_by(DIRECT_ALIGNMENT as usize) {
-        unsafe { ptr.add(offset).write(0) };
-    }
-    if len > 1 {
-        unsafe { ptr.add(len - 1).write(0) };
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn populate_arena_pages(ptr: *mut u8, len: usize) {
     for offset in (0..len).step_by(DIRECT_ALIGNMENT as usize) {
         unsafe { ptr.add(offset).write(0) };
     }

@@ -491,7 +491,12 @@ async fn handle_connection(
                     }
                 }
             }
-            ("POST", "/v1/chat/completions") => {
+            ("POST", "/v1/chat/completions" | "/v1/completions" | "/v1/responses") => {
+                let shape = match path {
+                    "/v1/chat/completions" => ResponseShape::Chat,
+                    "/v1/completions" => ResponseShape::Completions,
+                    _ => ResponseShape::Responses,
+                };
                 match handle_generation(
                     stream,
                     &mut leftover,
@@ -502,47 +507,7 @@ async fn handle_connection(
                         tokenizer: Arc::clone(&tokenizer),
                         next_request: Arc::clone(&next_request),
                     },
-                    ResponseShape::Chat,
-                    keep_alive,
-                )
-                .await?
-                {
-                    Some(returned) if keep_alive => stream = returned,
-                    _ => return Ok(()),
-                }
-            }
-            ("POST", "/v1/completions") => {
-                match handle_generation(
-                    stream,
-                    &mut leftover,
-                    request,
-                    GenCtx {
-                        engine: engine.clone(),
-                        config: config.clone(),
-                        tokenizer: Arc::clone(&tokenizer),
-                        next_request: Arc::clone(&next_request),
-                    },
-                    ResponseShape::Completions,
-                    keep_alive,
-                )
-                .await?
-                {
-                    Some(returned) if keep_alive => stream = returned,
-                    _ => return Ok(()),
-                }
-            }
-            ("POST", "/v1/responses") => {
-                match handle_generation(
-                    stream,
-                    &mut leftover,
-                    request,
-                    GenCtx {
-                        engine: engine.clone(),
-                        config: config.clone(),
-                        tokenizer: Arc::clone(&tokenizer),
-                        next_request: Arc::clone(&next_request),
-                    },
-                    ResponseShape::Responses,
+                    shape,
                     keep_alive,
                 )
                 .await?

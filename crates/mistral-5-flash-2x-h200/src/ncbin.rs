@@ -780,33 +780,33 @@ impl NcbinWriter {
         Ok(())
     }
 
-    fn add_impl(
+    fn begin_tensor(
         &mut self,
-        entry: NewTensorEntry,
-        data: &mut dyn Read,
-        mut scales: Option<(&mut dyn Read, u64)>,
-    ) -> Result<()> {
-        let byte_len = expected_byte_len(entry.dtype, &entry.shape)?;
-        let scale_len = scales.as_ref().map(|(_, len)| *len);
+        group: TensorGroup,
+        byte_len: u64,
+        scale_len: u64,
+    ) -> Result<(u64, u64)> {
         let additional = byte_len
-            .checked_add(scale_len.unwrap_or(0))
+            .checked_add(scale_len)
             .context("tensor byte total overflow")?;
         let new_total = self
             .total_payload_bytes
             .checked_add(additional)
             .context("payload total overflow")?;
-        self.align_group_boundary(entry.tensor_group)?;
+        self.align_group_boundary(group)?;
         self.pad_to(TENSOR_ALIGNMENT)?;
-        let offset = self.position;
-        self.copy_hashed(data, byte_len, false)?;
-        let (scale_offset, scale_byte_len) = if let Some((reader, len)) = scales.take() {
-            self.pad_to(TENSOR_ALIGNMENT)?;
-            let offset = self.position;
-            self.copy_hashed(reader, len, entry.dtype == TargetDtype::Mxfp4E2M1)?;
-            (Some(offset), Some(len))
-        } else {
-            (None, None)
-        };
+        Ok((self.position, new_total))
+    }
+
+    fn finish_tensor(
+        &mut self,
+        entry: NewTensorEntry,
+        offset: u64,
+        byte_len: u64,
+        scale_range: Option<(u64, u64)>,
+        new_total: u64,
+    ) {
+        let (scale_offset, scale_byte_len) = scale_range.unzip();
         self.entries.push(NcbinEntry {
             name: entry.name.clone(),
             family: entry.family,
@@ -820,6 +820,28 @@ impl NcbinWriter {
         });
         self.names.insert(entry.name);
         self.total_payload_bytes = new_total;
+    }
+
+    fn add_impl(
+        &mut self,
+        entry: NewTensorEntry,
+        data: &mut dyn Read,
+        scales: Option<(&mut dyn Read, u64)>,
+    ) -> Result<()> {
+        let byte_len = expected_byte_len(entry.dtype, &entry.shape)?;
+        let scale_len = scales.as_ref().map(|(_, len)| *len);
+        let (offset, new_total) =
+            self.begin_tensor(entry.tensor_group, byte_len, scale_len.unwrap_or(0))?;
+        self.copy_hashed(data, byte_len, false)?;
+        let scale_range = if let Some((reader, len)) = scales {
+            self.pad_to(TENSOR_ALIGNMENT)?;
+            let offset = self.position;
+            self.copy_hashed(reader, len, entry.dtype == TargetDtype::Mxfp4E2M1)?;
+            Some((offset, len))
+        } else {
+            None
+        };
+        self.finish_tensor(entry, offset, byte_len, scale_range, new_total);
         Ok(())
     }
 
@@ -884,16 +906,7 @@ impl NcbinWriter {
         let columns = usize::try_from(columns)?;
         let byte_len = expected_byte_len(entry.dtype, &entry.shape)?;
         let scale_len = expected_scale_len_for(entry.dtype, &entry.shape, mode)?.unwrap_or(0);
-        let additional = byte_len
-            .checked_add(scale_len)
-            .context("tensor byte total overflow")?;
-        let new_total = self
-            .total_payload_bytes
-            .checked_add(additional)
-            .context("payload total overflow")?;
-        self.align_group_boundary(entry.tensor_group)?;
-        self.pad_to(TENSOR_ALIGNMENT)?;
-        let offset = self.position;
+        let (offset, new_total) = self.begin_tensor(entry.tensor_group, byte_len, scale_len)?;
         let mut scales = Vec::with_capacity(usize::try_from(scale_len)?);
         let mut accumulator = ConversionAccumulator::default();
         let mut row_count = 0u64;
@@ -973,19 +986,13 @@ impl NcbinWriter {
         self.pad_to(TENSOR_ALIGNMENT)?;
         let scale_offset = self.position;
         self.write_hashed(&scales)?;
-        self.entries.push(NcbinEntry {
-            name: entry.name.clone(),
-            family: entry.family,
-            dtype: entry.dtype,
-            shape: entry.shape,
+        self.finish_tensor(
+            entry,
             offset,
             byte_len,
-            scale_offset: Some(scale_offset),
-            scale_byte_len: Some(scale_len),
-            tensor_group: entry.tensor_group,
-        });
-        self.names.insert(entry.name);
-        self.total_payload_bytes = new_total;
+            Some((scale_offset, scale_len)),
+            new_total,
+        );
         Ok(accumulator)
     }
 

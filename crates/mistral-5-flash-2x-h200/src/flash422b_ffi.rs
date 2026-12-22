@@ -2361,24 +2361,42 @@ impl Flash422bRuntime {
         self.config.mode
     }
 
-    pub fn decode_batch(
+    #[inline(always)]
+    fn decode_batch_inner(
         &mut self,
         slots: &[GdpSlotHandle],
         pages: &[KvPageHandle],
         tokens: &[u32],
+        samplings: Option<&[SamplingRequest]>,
     ) -> Result<Vec<TokenEvent>> {
         ensure!(!slots.is_empty(), "decode batch must be nonempty");
         ensure!(
-            slots.len() == pages.len() && slots.len() == tokens.len(),
+            slots.len() == pages.len()
+                && slots.len() == tokens.len()
+                && samplings.is_none_or(|batch| slots.len() == batch.len()),
             "decode batch length mismatch"
         );
         for (slot, page) in slots.iter().zip(pages) {
             self.validate_slot(*slot)?;
             self.validate_pages(*slot, &[*page])?;
         }
+        let native_samplings = samplings
+            .map(|samplings| {
+                let mut native_samplings = samplings
+                    .iter()
+                    .map(native_sampling)
+                    .collect::<Result<Vec<_>>>()?;
+                if samplings.iter().all(|s| s.retire_draft) {
+                    for sampling in &mut native_samplings {
+                        sampling.retire_draft = 1;
+                    }
+                }
+                Ok::<_, anyhow::Error>(native_samplings)
+            })
+            .transpose()?;
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = tokens;
+            let _ = (tokens, native_samplings);
             self.unsupported()
         }
         #[cfg(feature = "cuda")]
@@ -2389,16 +2407,29 @@ impl Flash422bRuntime {
             let mut next_tokens = Zeroizing::new(vec![0u32; slots.len()]);
             let mut logprobs = Zeroizing::new(vec![0.0f32; slots.len()]);
             check(unsafe {
-                flash422b_decode_batch(
-                    self.engine.0,
-                    slot_ids.as_ptr(),
-                    page_ids.as_ptr(),
-                    generations.as_ptr(),
-                    tokens.as_ptr(),
-                    slots.len(),
-                    next_tokens.as_mut_ptr(),
-                    logprobs.as_mut_ptr(),
-                )
+                match &native_samplings {
+                    Some(native_samplings) => flash422b_decode_batch_sampled(
+                        self.engine.0,
+                        slot_ids.as_ptr(),
+                        page_ids.as_ptr(),
+                        generations.as_ptr(),
+                        tokens.as_ptr(),
+                        native_samplings.as_ptr(),
+                        slots.len(),
+                        next_tokens.as_mut_ptr(),
+                        logprobs.as_mut_ptr(),
+                    ),
+                    None => flash422b_decode_batch(
+                        self.engine.0,
+                        slot_ids.as_ptr(),
+                        page_ids.as_ptr(),
+                        generations.as_ptr(),
+                        tokens.as_ptr(),
+                        slots.len(),
+                        next_tokens.as_mut_ptr(),
+                        logprobs.as_mut_ptr(),
+                    ),
+                }
             })?;
             ensure!(
                 next_tokens.iter().all(|token| (*token as usize) < VOCAB),
@@ -2421,6 +2452,151 @@ impl Flash422bRuntime {
         }
     }
 
+    #[inline(always)]
+    fn sample_logits_inner(
+        &mut self,
+        slot: GdpSlotHandle,
+        native: Option<&Flash422bSampling>,
+    ) -> Result<TokenEvent> {
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (slot, native);
+            self.unsupported()
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let mut next_token = 0;
+            let mut logprob = 0.0;
+            check(unsafe {
+                match native {
+                    Some(native) => flash422b_sample_current_with(
+                        self.engine.0,
+                        slot.slot,
+                        slot.generation,
+                        native,
+                        &mut next_token,
+                        &mut logprob,
+                    ),
+                    None => flash422b_sample_current(
+                        self.engine.0,
+                        slot.slot,
+                        slot.generation,
+                        &mut next_token,
+                        &mut logprob,
+                    ),
+                }
+            })?;
+            ensure!(
+                (next_token as usize) < VOCAB,
+                "native token is outside the vocabulary"
+            );
+            ensure!(logprob.is_finite(), "invalid native token logprob");
+            Ok(TokenEvent::Token {
+                token_id: next_token,
+                text: String::new(),
+                logprob: Some(logprob),
+            })
+        }
+    }
+
+    #[inline(always)]
+    fn validate_partial_slot(&self, slot: GdpSlotHandle) -> Result<()> {
+        self.validate_slot(slot)?;
+        ensure!(
+            self.config.mode == ParallelMode::Dcp2,
+            "partial sampling requires DCP=2"
+        );
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn sample_partial_inner(
+        &mut self,
+        slot: GdpSlotHandle,
+        native: Option<&Flash422bSampling>,
+    ) -> Result<DcpPartial> {
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (slot, native);
+            self.unsupported()
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let mut indices = vec![0; VOCAB];
+            let mut scores = vec![0.0; VOCAB];
+            let mut partial = Flash422bPartialView {
+                indices: indices.as_mut_ptr(),
+                scores: scores.as_mut_ptr(),
+                output: std::ptr::null_mut(),
+                max_logits: std::ptr::null_mut(),
+                log_sum_exps: std::ptr::null_mut(),
+                count: 0,
+                capacity: VOCAB as u32,
+                heads: 0,
+                dim: 0,
+                sequence_lse: 0.0,
+                token: 0,
+                logprob: 0.0,
+                has_token: 0,
+                reserved: 0,
+            };
+            check(unsafe {
+                match native {
+                    Some(native) => flash422b_sample_current_partial_with(
+                        self.engine.0,
+                        slot.slot,
+                        slot.generation,
+                        native,
+                        &mut partial,
+                    ),
+                    None => flash422b_sample_current_partial(
+                        self.engine.0,
+                        slot.slot,
+                        slot.generation,
+                        &mut partial,
+                    ),
+                }
+            })?;
+            ensure!(
+                partial.count as usize == VOCAB && partial.has_token == 0 && partial.reserved == 0,
+                "invalid native partial-logits result"
+            );
+            if native.is_some() {
+                ensure!(
+                    partial.sequence_lse.is_finite(),
+                    "invalid native partial LSE"
+                );
+                ensure!(
+                    scores
+                        .iter()
+                        .all(|score| !score.is_nan() && *score != f32::INFINITY),
+                    "invalid native partial logits"
+                );
+            } else {
+                ensure!(
+                    partial.sequence_lse.is_finite()
+                        && scores.iter().all(|score| score.is_finite()),
+                    "non-finite native partial logits"
+                );
+            }
+            Ok(DcpPartial {
+                rank: slot.rank,
+                topk_indices: indices,
+                topk_scores: scores,
+                log_sum_exp: partial.sequence_lse,
+            })
+        }
+    }
+
+    pub fn decode_batch(
+        &mut self,
+        slots: &[GdpSlotHandle],
+        pages: &[KvPageHandle],
+        tokens: &[u32],
+    ) -> Result<Vec<TokenEvent>> {
+        self.decode_batch_inner(slots, pages, tokens, None)
+    }
+
     pub fn decode_batch_sampled(
         &mut self,
         slots: &[GdpSlotHandle],
@@ -2428,70 +2604,7 @@ impl Flash422bRuntime {
         tokens: &[u32],
         samplings: &[SamplingRequest],
     ) -> Result<Vec<TokenEvent>> {
-        ensure!(!slots.is_empty(), "decode batch must be nonempty");
-        ensure!(
-            slots.len() == pages.len()
-                && slots.len() == tokens.len()
-                && slots.len() == samplings.len(),
-            "decode batch length mismatch"
-        );
-        for (slot, page) in slots.iter().zip(pages) {
-            self.validate_slot(*slot)?;
-            self.validate_pages(*slot, &[*page])?;
-        }
-        let mut native_samplings = samplings
-            .iter()
-            .map(native_sampling)
-            .collect::<Result<Vec<_>>>()?;
-        if samplings.iter().all(|s| s.retire_draft) {
-            for sampling in &mut native_samplings {
-                sampling.retire_draft = 1;
-            }
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (tokens, native_samplings);
-            self.unsupported()
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let slot_ids = slots.iter().map(|slot| slot.slot).collect::<Vec<_>>();
-            let page_ids = pages.iter().map(|page| page.page_id.0).collect::<Vec<_>>();
-            let generations = slots.iter().map(|slot| slot.generation).collect::<Vec<_>>();
-            let mut next_tokens = Zeroizing::new(vec![0u32; slots.len()]);
-            let mut logprobs = Zeroizing::new(vec![0.0f32; slots.len()]);
-            check(unsafe {
-                flash422b_decode_batch_sampled(
-                    self.engine.0,
-                    slot_ids.as_ptr(),
-                    page_ids.as_ptr(),
-                    generations.as_ptr(),
-                    tokens.as_ptr(),
-                    native_samplings.as_ptr(),
-                    slots.len(),
-                    next_tokens.as_mut_ptr(),
-                    logprobs.as_mut_ptr(),
-                )
-            })?;
-            ensure!(
-                next_tokens.iter().all(|token| (*token as usize) < VOCAB),
-                "native batch token is outside the vocabulary"
-            );
-            ensure!(
-                logprobs.iter().all(|logprob| logprob.is_finite()),
-                "invalid native batch logprob"
-            );
-            Ok(next_tokens
-                .iter()
-                .copied()
-                .zip(logprobs.iter().copied())
-                .map(|(token_id, logprob)| TokenEvent::Token {
-                    token_id,
-                    text: String::new(),
-                    logprob: Some(logprob),
-                })
-                .collect())
-        }
+        self.decode_batch_inner(slots, pages, tokens, Some(samplings))
     }
 
     pub fn mtp_batch_with(
@@ -2927,34 +3040,7 @@ impl ForwardBackend for Flash422bRuntime {
 
     fn sample_current_logits(&mut self, slot: GdpSlotHandle) -> Result<TokenEvent> {
         self.validate_slot(slot)?;
-        #[cfg(not(feature = "cuda"))]
-        {
-            self.unsupported()
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let mut next_token = 0;
-            let mut logprob = 0.0;
-            check(unsafe {
-                flash422b_sample_current(
-                    self.engine.0,
-                    slot.slot,
-                    slot.generation,
-                    &mut next_token,
-                    &mut logprob,
-                )
-            })?;
-            ensure!(
-                (next_token as usize) < VOCAB,
-                "native token is outside the vocabulary"
-            );
-            ensure!(logprob.is_finite(), "invalid native token logprob");
-            Ok(TokenEvent::Token {
-                token_id: next_token,
-                text: String::new(),
-                logprob: Some(logprob),
-            })
-        }
+        self.sample_logits_inner(slot, None)
     }
 
     fn sample_current_logits_with(
@@ -2966,92 +3052,12 @@ impl ForwardBackend for Flash422bRuntime {
             return self.sample_current_logits(slot);
         }
         self.validate_slot(slot)?;
-        let native = native_sampling(request)?;
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = native;
-            self.unsupported()
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let mut next_token = 0;
-            let mut logprob = 0.0;
-            check(unsafe {
-                flash422b_sample_current_with(
-                    self.engine.0,
-                    slot.slot,
-                    slot.generation,
-                    &native,
-                    &mut next_token,
-                    &mut logprob,
-                )
-            })?;
-            ensure!(
-                (next_token as usize) < VOCAB,
-                "native token is outside the vocabulary"
-            );
-            ensure!(logprob.is_finite(), "invalid native token logprob");
-            Ok(TokenEvent::Token {
-                token_id: next_token,
-                text: String::new(),
-                logprob: Some(logprob),
-            })
-        }
+        self.sample_logits_inner(slot, Some(&native_sampling(request)?))
     }
 
     fn sample_current_partial(&mut self, slot: GdpSlotHandle) -> Result<DcpPartial> {
-        self.validate_slot(slot)?;
-        ensure!(
-            self.config.mode == ParallelMode::Dcp2,
-            "partial sampling requires DCP=2"
-        );
-        #[cfg(not(feature = "cuda"))]
-        {
-            self.unsupported()
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let mut indices = vec![0; VOCAB];
-            let mut scores = vec![0.0; VOCAB];
-            let mut partial = Flash422bPartialView {
-                indices: indices.as_mut_ptr(),
-                scores: scores.as_mut_ptr(),
-                output: std::ptr::null_mut(),
-                max_logits: std::ptr::null_mut(),
-                log_sum_exps: std::ptr::null_mut(),
-                count: 0,
-                capacity: VOCAB as u32,
-                heads: 0,
-                dim: 0,
-                sequence_lse: 0.0,
-                token: 0,
-                logprob: 0.0,
-                has_token: 0,
-                reserved: 0,
-            };
-            check(unsafe {
-                flash422b_sample_current_partial(
-                    self.engine.0,
-                    slot.slot,
-                    slot.generation,
-                    &mut partial,
-                )
-            })?;
-            ensure!(
-                partial.count as usize == VOCAB && partial.has_token == 0 && partial.reserved == 0,
-                "invalid native partial-logits result"
-            );
-            ensure!(
-                partial.sequence_lse.is_finite() && scores.iter().all(|score| score.is_finite()),
-                "non-finite native partial logits"
-            );
-            Ok(DcpPartial {
-                rank: slot.rank,
-                topk_indices: indices,
-                topk_scores: scores,
-                log_sum_exp: partial.sequence_lse,
-            })
-        }
+        self.validate_partial_slot(slot)?;
+        self.sample_partial_inner(slot, None)
     }
 
     fn sample_current_partial_with(
@@ -3062,67 +3068,8 @@ impl ForwardBackend for Flash422bRuntime {
         if request.greedy && request.mask.is_none() {
             return self.sample_current_partial(slot);
         }
-        self.validate_slot(slot)?;
-        ensure!(
-            self.config.mode == ParallelMode::Dcp2,
-            "partial sampling requires DCP=2"
-        );
-        let native = native_sampling(request)?;
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = native;
-            self.unsupported()
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let mut indices = vec![0; VOCAB];
-            let mut scores = vec![0.0; VOCAB];
-            let mut partial = Flash422bPartialView {
-                indices: indices.as_mut_ptr(),
-                scores: scores.as_mut_ptr(),
-                output: std::ptr::null_mut(),
-                max_logits: std::ptr::null_mut(),
-                log_sum_exps: std::ptr::null_mut(),
-                count: 0,
-                capacity: VOCAB as u32,
-                heads: 0,
-                dim: 0,
-                sequence_lse: 0.0,
-                token: 0,
-                logprob: 0.0,
-                has_token: 0,
-                reserved: 0,
-            };
-            check(unsafe {
-                flash422b_sample_current_partial_with(
-                    self.engine.0,
-                    slot.slot,
-                    slot.generation,
-                    &native,
-                    &mut partial,
-                )
-            })?;
-            ensure!(
-                partial.count as usize == VOCAB && partial.has_token == 0 && partial.reserved == 0,
-                "invalid native partial-logits result"
-            );
-            ensure!(
-                partial.sequence_lse.is_finite(),
-                "invalid native partial LSE"
-            );
-            ensure!(
-                scores
-                    .iter()
-                    .all(|score| !score.is_nan() && *score != f32::INFINITY),
-                "invalid native partial logits"
-            );
-            Ok(DcpPartial {
-                rank: slot.rank,
-                topk_indices: indices,
-                topk_scores: scores,
-                log_sum_exp: partial.sequence_lse,
-            })
-        }
+        self.validate_partial_slot(slot)?;
+        self.sample_partial_inner(slot, Some(&native_sampling(request)?))
     }
 
     fn supports_configured_mtp(&self) -> bool {

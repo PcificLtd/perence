@@ -76,18 +76,9 @@ impl ScrubPlan {
 
     pub const fn gpu() -> Self {
         Self {
-            kv: true,
-            scales: true,
-            gdp_recurrent: true,
-            gdp_conv: true,
-            mtp_rollback: true,
-            vision_slabs: true,
-            vision_scratch: true,
-            request_image_buffers: true,
-            host_temporaries: true,
             blind_ram: false,
             cold_ssd: false,
-            stream_ordered: true,
+            ..Self::full()
         }
     }
 

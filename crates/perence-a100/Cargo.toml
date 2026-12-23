@@ -1,0 +1,44 @@
+[package]
+name = "perence-a100"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+ampere = []
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytemuck.workspace = true
+memmap2.workspace = true
+sha2.workspace = true
+libc.workspace = true
+qwen4-weights.workspace = true
+qwen4-core.workspace = true
+qwen4-server = { path = "../qwen4-server" }
+tokio.workspace = true
+zeroize.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+base64.workspace = true
+image.workspace = true
+qwen4-cache.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.26"
+
+[[bin]]
+name = "a100-eval"
+path = "src/bin/a100-eval.rs"
+required-features = ["ampere"]
+
+[[bin]]
+name = "perence-a100"
+path = "src/bin/perence-a100.rs"
+required-features = ["ampere"]

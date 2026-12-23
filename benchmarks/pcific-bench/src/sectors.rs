@@ -26,6 +26,7 @@ const STALL_GAP_MS: f64 = 250.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum GpuProfile {
+    A100,
     Pro6000,
     #[value(name = "rtx5090", alias = "5090")]
     Rtx5090,
@@ -35,6 +36,7 @@ pub enum GpuProfile {
 impl GpuProfile {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::A100 => "a100",
             Self::Pro6000 => "pro6000",
             Self::Rtx5090 => "rtx5090",
             Self::Spark => "spark",
@@ -43,7 +45,7 @@ impl GpuProfile {
 
     pub fn concurrency_ladder(&self) -> Vec<usize> {
         match self {
-            Self::Pro6000 => vec![1, 2, 4, 8, 16, 32, 64],
+            Self::A100 | Self::Pro6000 => vec![1, 2, 4, 8, 16, 32, 64],
             Self::Rtx5090 => vec![1, 2, 4, 8, 16, 32],
             Self::Spark => vec![1, 2, 4, 8, 16, 32],
         }
@@ -51,7 +53,7 @@ impl GpuProfile {
 
     pub fn long_context_ladder(&self) -> Vec<usize> {
         match self {
-            Self::Pro6000 => vec![32_768, 131_072, 262_144, 524_288, 1_048_576],
+            Self::A100 | Self::Pro6000 => vec![32_768, 131_072, 262_144, 524_288, 1_048_576],
             Self::Rtx5090 => vec![32_768, 131_072, 262_144],
             Self::Spark => vec![32_768, 131_072],
         }
@@ -59,6 +61,7 @@ impl GpuProfile {
 
     pub fn peak_bw_range_gb_s(&self) -> (f64, f64) {
         match self {
+            Self::A100 => (2039.0, 2039.0),
             Self::Pro6000 => (1600.0, 1792.0),
             Self::Rtx5090 => (1792.0, 1792.0),
             Self::Spark => (273.0, 273.0),
@@ -71,6 +74,7 @@ impl GpuProfile {
 
     pub fn vram_gib(&self) -> u32 {
         match self {
+            Self::A100 => 80,
             Self::Pro6000 => 96,
             Self::Rtx5090 => 32,
             Self::Spark => 128,
@@ -79,6 +83,7 @@ impl GpuProfile {
 
     pub fn default_active_weight_gb(&self) -> f64 {
         match self {
+            Self::A100 => 3.734163992,
             Self::Pro6000 | Self::Rtx5090 | Self::Spark => 2.4,
         }
     }
@@ -86,7 +91,9 @@ impl GpuProfile {
 
 pub fn default_active_weight_gb_for(gpu: GpuProfile, model: &str) -> (f64, &'static str) {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("qwen4") {
+    if lower.contains("qwen4") && lower.contains("int8") {
+        (3.734163992, "model_default")
+    } else if lower.contains("qwen4") {
         (2.4, "model_default")
     } else if lower.contains("nemochonk") || lower.contains("nano-95b") || lower.contains("nano-5") {
         (4.6, "model_default")
@@ -342,7 +349,7 @@ pub fn build_sector_plan(
         SectorPlanStep {
             sector: SectorId::Concurrency.as_str().to_string(),
             estimated_secs: match gpu {
-                GpuProfile::Pro6000 => 150,
+                GpuProfile::A100 | GpuProfile::Pro6000 => 150,
                 GpuProfile::Rtx5090 | GpuProfile::Spark => 120,
             },
             detail: format!("Concurrency sweep {:?} plus mixed prefill/decode starvation", conc),
@@ -350,7 +357,7 @@ pub fn build_sector_plan(
         SectorPlanStep {
             sector: SectorId::LongContext.as_str().to_string(),
             estimated_secs: match gpu {
-                GpuProfile::Pro6000 => 210,
+                GpuProfile::A100 | GpuProfile::Pro6000 => 210,
                 GpuProfile::Rtx5090 => 150,
                 GpuProfile::Spark => 120,
             },

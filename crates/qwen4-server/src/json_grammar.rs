@@ -429,6 +429,7 @@ pub struct GrammarVocab {
     pub structural_candidates: Vec<usize>,
     pub string_boundary_candidates: Vec<usize>,
     by_first_byte: Vec<Vec<usize>>,
+    indexed: bool,
 }
 
 impl GrammarVocab {
@@ -565,7 +566,22 @@ impl GrammarVocab {
             structural_candidates,
             string_boundary_candidates,
             by_first_byte,
+            indexed: false,
         }
+    }
+
+    pub fn index_prefixes(mut self) -> Self {
+        let pieces = &self.raw_pieces;
+        for ids in self.by_first_byte.iter_mut().chain([
+            &mut self.structural_candidates,
+            &mut self.string_boundary_candidates,
+            &mut self.escape_candidates,
+            &mut self.hex_candidates,
+        ]) {
+            ids.sort_unstable_by(|&i, &j| pieces[i].cmp(&pieces[j]));
+        }
+        self.indexed = true;
+        self
     }
 
     #[inline]
@@ -1080,6 +1096,51 @@ impl JsonGrammarState {
             .get_or_compute(self.trailing_ws_bytes, &self.branches, || self.compute_token_mask(vocab))
     }
 
+    fn check_candidates(&self, vocab: &GrammarVocab, mut ids: &[usize], mask: &mut [u32]) {
+        if !vocab.indexed || ids.len() <= 32 {
+            for &id in ids {
+                if !mask_is_allowed(mask, id)
+                    && self.allows_bytes(id as i32, &vocab.raw_pieces[id], false)
+                {
+                    mask_set(mask, id);
+                }
+            }
+            return;
+        }
+        let mut trail = vec![
+            self.branches
+                .iter()
+                .cloned()
+                .map(|s| (s, self.trailing_ws_bytes))
+                .collect::<Vec<_>>(),
+        ];
+        let mut previous: &[u8] = &[];
+        while let Some((&id, rest)) = ids.split_first() {
+            ids = rest;
+            let bytes = &vocab.raw_pieces[id];
+            let common = previous
+                .iter()
+                .zip(bytes)
+                .take_while(|(x, y)| x == y)
+                .count();
+            previous = bytes;
+            trail.truncate(common + 1);
+            for &b in &bytes[trail.len() - 1..] {
+                let next = Self::step_all(trail.last().unwrap(), b);
+                if next.is_empty() {
+                    let prefix = &bytes[..trail.len()];
+                    let n = ids.partition_point(|&j| vocab.raw_pieces[j].starts_with(prefix));
+                    ids = &ids[n..];
+                    break;
+                }
+                trail.push(next);
+            }
+            if trail.len() == bytes.len() + 1 {
+                mask_set(mask, id);
+            }
+        }
+    }
+
     fn compute_token_mask(&self, vocab: &GrammarVocab) -> Vec<u32> {
         if self.in_thinking {
             return vocab.non_eos_mask.to_vec();
@@ -1109,11 +1170,7 @@ impl JsonGrammarState {
             });
         if all_free_string {
             let mut mask = vocab.plain_string_mask.clone();
-            for &id in &vocab.string_boundary_candidates {
-                if self.allows_bytes(id as i32, &vocab.raw_pieces[id], false) {
-                    mask_set(&mut mask, id);
-                }
-            }
+            self.check_candidates(vocab, &vocab.string_boundary_candidates, &mut mask);
             return mask;
         }
         let mut mask = if self.is_complete() {
@@ -1166,11 +1223,6 @@ impl JsonGrammarState {
                 *w |= ps;
             }
         }
-        let check = |id: usize, mask: &mut Vec<u32>| {
-            if !mask_is_allowed(mask, id) && self.allows_bytes(id as i32, &vocab.raw_pieces[id], false) {
-                mask_set(mask, id);
-            }
-        };
         for (enabled, ids) in [
             (structural, &vocab.structural_candidates),
             (boundary, &vocab.string_boundary_candidates),
@@ -1178,15 +1230,11 @@ impl JsonGrammarState {
             (hex, &vocab.hex_candidates),
         ] {
             if enabled {
-                for &id in ids {
-                    check(id, &mut mask);
-                }
+                self.check_candidates(vocab, ids, &mut mask);
             }
         }
         for (b0, _) in first_bytes.iter().enumerate().filter(|(_, ok)| **ok) {
-            for &id in &vocab.by_first_byte[b0] {
-                check(id, &mut mask);
-            }
+            self.check_candidates(vocab, &vocab.by_first_byte[b0], &mut mask);
         }
         if mask.iter().all(|&w| w == 0) {
             for (id, raw) in vocab.raw_pieces.iter().enumerate() {

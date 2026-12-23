@@ -77,6 +77,8 @@ struct RunArgs {
     /// Served model name.
     #[arg(long)]
     model: Option<String>,
+    #[arg(long, default_value = "NVFP4")]
+    quantization: String,
     /// Start an in-process deterministic mock engine on 127.0.0.1.
     #[arg(long, default_value_t = false)]
     mock_engine: bool,
@@ -265,6 +267,7 @@ async fn main() -> Result<()> {
             let RunArgs {
                 base_url,
                 model,
+                quantization,
                 mock_engine,
                 mock_prefill_ms,
                 mock_itl_ms,
@@ -331,6 +334,7 @@ async fn main() -> Result<()> {
             let parity_opts = ParityCaptureOptions {
                 host_label,
                 seed,
+                quantization,
                 weights_dir,
                 reasoning_effort: Some(effort.as_str().to_string()),
                 idle_baseline_secs: idle_secs,
@@ -441,4 +445,17 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[test]
+fn run_logs_requested_quantization_without_changing_the_default() {
+    for (flags, expected) in [(vec![], "NVFP4"), (vec!["--quantization", "INT8"], "INT8")] {
+        let args = ["scenario-bench", "run", "--out", "sample"]
+            .into_iter()
+            .chain(flags);
+        let Commands::Run(run) = Cli::try_parse_from(args).unwrap().command else {
+            panic!("missing run command")
+        };
+        assert_eq!(run.quantization, expected);
+    }
 }

@@ -3,9 +3,8 @@ mod common;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-const EXPECTED_V31_ABI: [(&str, usize, &str); 1] = [
-    ("lmhead_nvfp4_w4a4_topk32_masked_v31_sm120", 13, "128,2"),
-];
+const EXPECTED_V31_ABI: [(&str, usize, &str); 1] =
+    [("lmhead_nvfp4_w4a4_topk32_masked_v31_sm120", 13, "128,2")];
 
 fn kernel_source(filename: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -112,7 +111,10 @@ fn v31_abi_names_arg_counts_launch_bounds_and_include_order() {
     let pos_lmhead = cu
         .find("#include \"sm120/lmhead.cuh\"")
         .expect("sm120/lmhead.cuh include in qwen4_sm120.cu");
-    assert!(pos_lmhead > pos_common, "sm120/lmhead.cuh must be included after sm120/common.cuh");
+    assert!(
+        pos_lmhead > pos_common,
+        "sm120/lmhead.cuh must be included after sm120/common.cuh"
+    );
 
     let all_kernels = parse_kernels(&common::load_all_sm120_sources());
     let mut seen = HashSet::new();
@@ -124,8 +126,17 @@ fn v31_abi_names_arg_counts_launch_bounds_and_include_order() {
             .iter()
             .find(|k| k.name == want_name)
             .unwrap_or_else(|| panic!("missing expected V31 kernel {want_name}"));
-        assert_eq!(k.params.len(), want_args, "arg count mismatch for {}", k.name);
-        assert_eq!(k.launch_bounds, want_bounds, "launch bounds mismatch for {}", k.name);
+        assert_eq!(
+            k.params.len(),
+            want_args,
+            "arg count mismatch for {}",
+            k.name
+        );
+        assert_eq!(
+            k.launch_bounds, want_bounds,
+            "launch bounds mismatch for {}",
+            k.name
+        );
         assert_eq!(
             k.body.matches("pdl_wait_primary()").count(),
             1,
@@ -187,7 +198,10 @@ fn v31_moe_m64_planner_and_8warp_tile_coverage_are_exact() {
     }
     for (r, row) in visited.iter().enumerate() {
         for (c, &cnt) in row.iter().enumerate() {
-            assert_eq!(cnt, 1, "64x64 epilogue element ({r}, {c}) written {cnt} times");
+            assert_eq!(
+                cnt, 1,
+                "64x64 epilogue element ({r}, {c}) written {cnt} times"
+            );
         }
     }
 }
@@ -228,6 +242,9 @@ mod cuda_numerical {
 
     fn compile_sm120_cubin(backend: &CudaBackend) -> &'static [u8] {
         V31_CUBIN.get_or_init(|| {
+            if let Some(path) = std::env::var_os("QWEN4_TEST_CUBIN") {
+                return std::fs::read(path).expect("read QWEN4_TEST_CUBIN");
+            }
             let props = backend.device_properties();
             let arch = if props.sm_major == 12 && props.sm_minor >= 1 {
                 "sm_121a"
@@ -237,13 +254,14 @@ mod cuda_numerical {
             let cu_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("kernels")
                 .join("qwen4_sm120.cu");
-            let out_path = std::env::temp_dir().join(format!(
-                "qwen4_v31_tdd_{arch}_{}.cubin",
-                std::process::id()
-            ));
+            let out_path = std::env::temp_dir()
+                .join(format!("qwen4_v31_tdd_{arch}_{}.cubin", std::process::id()));
             let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "/usr/local/cuda/bin/nvcc".into());
             let status = Command::new(&nvcc)
-                .args(qwen4_kernels::nvcc_cubin_args(props.sm_major, props.sm_minor))
+                .args(qwen4_kernels::nvcc_cubin_args(
+                    props.sm_major,
+                    props.sm_minor,
+                ))
                 .arg(&cu_path)
                 .arg("-o")
                 .arg(&out_path)
@@ -261,114 +279,121 @@ mod cuda_numerical {
         })
     }
 
+    macro_rules! grid {
+        ($f:expr, $backend:expr, $grid:expr, $threads:expr, $($arg:expr),+ $(,)?) => {
+            unsafe {
+                $f.launch($grid, ($threads, 1, 1), 0, $backend.raw_stream(),
+                    &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast()),+]).unwrap()
+            }
+        }
+    }
+
+    fn upload<T: bytemuck::Pod>(backend: &CudaBackend, data: &[T]) -> qwen4_kernels::DeviceBuffer {
+        let mut dst = backend.alloc_device_bytes_raw(size_of_val(data)).unwrap();
+        dst.copy_from_host(bytemuck::cast_slice(data)).unwrap();
+        dst
+    }
+
+    fn read<T: bytemuck::Pod>(buf: &qwen4_kernels::DeviceBuffer) -> Vec<T> {
+        let mut v = vec![T::zeroed(); buf.bytes() / size_of::<T>()];
+        buf.copy_to_host(bytemuck::cast_slice_mut(&mut v)).unwrap();
+        v
+    }
+
     #[test]
-    fn gpu_apply_vocab_bitmask_f32_v31_matches_cpu_exact() {
-        let backend = CudaBackend::new(0).expect("cuda device 0");
+    fn gpu_moe_plan_tiles_m64_matches_cpu_exact() {
+        let backend = CudaBackend::new(0).unwrap();
         let module = backend
             .load_cubin_module(compile_sm120_cubin(&backend))
-            .expect("load cubin");
-        let func = module
-            .get_function("apply_vocab_bitmask_f32_v31_sm120")
-            .expect("get apply_vocab_bitmask_f32_v31_sm120");
-
-        let b = 4usize;
-        let v = 4096usize;
-        let mask_words = v.div_ceil(32);
-        let mut logits: Vec<f32> = (0..b * v).map(|i| ((i % 97) as f32) * 0.25 - 10.0).collect();
-        let mut mask = vec![0u32; b * mask_words];
-        for row in 0..b {
-            for col in [0usize, 7, 31, 32, 1023, 3777 + row] {
-                mask[row * mask_words + (col >> 5)] |= 1u32 << (col & 31);
-            }
-        }
-        let mut expected = logits.clone();
-        for row in 0..b {
-            for col in 0..v {
-                let ok = ((mask[row * mask_words + (col >> 5)] >> (col & 31)) & 1) != 0;
-                if !ok {
-                    expected[row * v + col] = f32::NEG_INFINITY;
-                }
-            }
-        }
-
-        let mut d_logits = backend.alloc_device_bytes_raw(logits.len() * 4).unwrap();
-        let mut d_mask = backend.alloc_device_bytes_raw(mask.len() * 4).unwrap();
-        d_logits.copy_from_host(bytemuck::cast_slice(&logits)).unwrap();
-        d_mask.copy_from_host(bytemuck::cast_slice(&mask)).unwrap();
-
-        let mut p_logits = d_logits.device_ptr();
-        let mut p_mask = d_mask.device_ptr();
-        let mut b_arg = b as i32;
-        let mut v_arg = v as i32;
-        let mut mw_arg = mask_words as i32;
-        let mut args: [*mut c_void; 5] = [
-            (&mut p_logits as *mut u64).cast(),
-            (&mut p_mask as *mut u64).cast(),
-            (&mut b_arg as *mut i32).cast(),
-            (&mut v_arg as *mut i32).cast(),
-            (&mut mw_arg as *mut i32).cast(),
-        ];
-        unsafe {
-            func.launch(
-                ((v as u32).div_ceil(256), b as u32, 1),
-                (256, 1, 1),
-                0,
-                backend.raw_stream(),
-                &mut args,
-            )
             .unwrap();
-        }
-        backend.synchronize().unwrap();
-        d_logits.copy_to_host(bytemuck::cast_slice_mut(&mut logits)).unwrap();
-        for (i, (&got, &want)) in logits.iter().zip(expected.iter()).enumerate() {
-            assert_eq!(got.to_bits(), want.to_bits(), "bit mismatch at idx {i}");
+        let (f, blocks) = match module.get_function("moe_plan_two_widths_pro6000_sm120a") {
+            Ok(f) => (f, 32),
+            Err(_) => (
+                module
+                    .get_function("moe_group_and_plan_tiles_v34_sm120")
+                    .unwrap(),
+                1,
+            ),
+        };
+        let dual = blocks == 32;
+        for rows in [447, 448, 1952, 1953, 2048, 2049, 12288] {
+            let ids: Vec<i32> = (0..256i32)
+                .flat_map(|e| std::iter::repeat_n(e, (e as usize * 37) % 195))
+                .cycle()
+                .take(rows * 8)
+                .collect();
+            let mut counts = vec![0i32; 256];
+            for &id in &ids {
+                counts[id as usize] += 1;
+            }
+            let d_ids = upload(&backend, &ids);
+            let d_counts = backend.alloc_device_bytes_raw(256 * 4).unwrap();
+            let offsets = backend.alloc_device_bytes_raw(256 * 4).unwrap();
+            let slots = backend.alloc_device_bytes_raw(ids.len() * 4).unwrap();
+            let active = backend.alloc_device_bytes_raw(257 * 4).unwrap();
+            let tiles = backend.alloc_device_bytes_raw(260 * 4).unwrap();
+            grid!(
+                f,
+                backend,
+                (blocks, 1, 1),
+                256,
+                d_ids.device_ptr(),
+                d_counts.device_ptr(),
+                offsets.device_ptr(),
+                slots.device_ptr(),
+                active.device_ptr(),
+                tiles.device_ptr(),
+                (ids.len() / 8) as i32
+            );
+            backend.synchronize().unwrap();
+            assert_eq!(read::<i32>(&d_counts), counts);
+            let off = read::<i32>(&offsets);
+            let got = read::<i32>(&tiles);
+            let mut sorted = read::<i32>(&slots);
+            let experts = read::<i32>(&active);
+            let mut start = 0;
+            let mut tile = 0;
+            let mut short = 0;
+            for (e, &n) in counts.iter().enumerate() {
+                assert_eq!(off[e], start);
+                if dual {
+                    assert_eq!(experts[e], tile);
+                    if rows <= 2048 {
+                        assert_eq!(got[e], short);
+                    }
+                } else {
+                    assert_eq!(got[e], tile);
+                    assert_eq!(experts[e], if n > 0 { e as i32 } else { -1 });
+                }
+                for &tok in &sorted[start as usize..(start + n) as usize] {
+                    assert_eq!(ids[tok as usize], e as i32);
+                }
+                tile += (n + 63) / 64;
+                short += (n + 15) / 16;
+                start += n;
+            }
+            if dual {
+                assert_eq!(experts[256], tile);
+                if rows <= 2048 {
+                    assert_eq!(got[256], short);
+                }
+            } else {
+                assert_eq!(got[256], tile);
+            }
+            sorted.sort_unstable();
+            assert!(sorted.iter().enumerate().all(|(i, &v)| v == i as i32));
         }
     }
 
     #[test]
-    fn gpu_moe_plan_tiles_m64_v31_matches_cpu_exact() {
+    fn gpu_nvfp4_gemm_bf16_tc_v28_matches_cpu_ref_for_b9_b12_b15() {
         let backend = CudaBackend::new(0).expect("cuda device 0");
         let module = backend
             .load_cubin_module(compile_sm120_cubin(&backend))
             .expect("load cubin");
         let func = module
-            .get_function("moe_plan_tiles_m64_v31_sm120")
-            .expect("get moe_plan_tiles_m64_v31_sm120");
-
-        let counts: Vec<i32> = (0..256i32).map(|e| (e * 37) % 195).collect();
-        let mut want = vec![0i32; 257];
-        for e in 0..256 {
-            want[e + 1] = want[e] + (counts[e] + 63) / 64;
-        }
-        let mut d_counts = backend.alloc_device_bytes_raw(256 * 4).unwrap();
-        let d_offsets = backend.alloc_device_bytes_raw(257 * 4).unwrap();
-        d_counts.copy_from_host(bytemuck::cast_slice(&counts)).unwrap();
-
-        let mut p_cnt = d_counts.device_ptr();
-        let mut p_off = d_offsets.device_ptr();
-        let mut args: [*mut c_void; 2] = [
-            (&mut p_cnt as *mut u64).cast(),
-            (&mut p_off as *mut u64).cast(),
-        ];
-        unsafe {
-            func.launch((1, 1, 1), (256, 1, 1), 0, backend.raw_stream(), &mut args)
-                .unwrap();
-        }
-        backend.synchronize().unwrap();
-        let mut got = vec![0i32; 257];
-        d_offsets.copy_to_host(bytemuck::cast_slice_mut(&mut got)).unwrap();
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn gpu_nvfp4_gemv_batched_b16_v31_matches_cpu_ref_for_b9_b12_b15() {
-        let backend = CudaBackend::new(0).expect("cuda device 0");
-        let module = backend
-            .load_cubin_module(compile_sm120_cubin(&backend))
-            .expect("load cubin");
-        let func = module
-            .get_function("nvfp4_gemv_batched_b16_v31_sm120")
-            .expect("get nvfp4_gemv_batched_b16_v31_sm120");
+            .get_function("nvfp4_gemm_bf16_tc_v28_sm120")
+            .expect("get nvfp4_gemm_bf16_tc_v28_sm120");
 
         let n = 128usize;
         let k = 512usize;
@@ -390,7 +415,7 @@ mod cuda_numerical {
         d_wp.copy_from_host(&w_packed).unwrap();
         d_ws.copy_from_host(&w_scales).unwrap();
 
-        for b in [9usize, 12, 15] {
+        for b in [9usize, 12, 15, 16, 17, 31, 32, 33] {
             let x: Vec<f32> = (0..b * k)
                 .map(|i| (((i * 13) % 29) as f32 - 14.0) * 0.05)
                 .collect();
@@ -404,8 +429,11 @@ mod cuda_numerical {
                             let byte = w_packed[col * (k / 2) + blk * 8 + j];
                             let w0 = decode_nvfp4_e2m1(byte & 0x0f) * sc;
                             let w1 = decode_nvfp4_e2m1(byte >> 4) * sc;
-                            acc += w0 * x[row * k + blk * 16 + 2 * j]
-                                + w1 * x[row * k + blk * 16 + 2 * j + 1];
+                            let x_at = |offset| {
+                                half::bf16::from_f32(x[row * k + blk * 16 + 2 * j + offset])
+                                    .to_f32()
+                            };
+                            acc += w0 * x_at(0usize) + w1 * x_at(1usize);
                         }
                     }
                     want[row * n + col] = acc * tensor_scale;
@@ -436,7 +464,7 @@ mod cuda_numerical {
             ];
             unsafe {
                 func.launch(
-                    ((n as u32).div_ceil(4), 1, 1),
+                    ((n as u32).div_ceil(64), (b as u32).div_ceil(32), 1),
                     (128, 1, 1),
                     0,
                     backend.raw_stream(),
@@ -446,21 +474,21 @@ mod cuda_numerical {
             }
             backend.synchronize().unwrap();
             let mut got = vec![0.0f32; b * n];
-            d_y.copy_to_host(bytemuck::cast_slice_mut(&mut got)).unwrap();
+            d_y.copy_to_host(bytemuck::cast_slice_mut(&mut got))
+                .unwrap();
             let max_err = got
                 .iter()
                 .zip(want.iter())
                 .map(|(a, e)| (a - e).abs())
                 .fold(0.0f32, f32::max);
             assert!(
-                max_err < 1e-3,
-                "nvfp4_gemv_batched_b16_v31 B={b} max_err={max_err}"
+                got.iter().all(|v| v.is_finite()) && max_err < 1e-3,
+                "nvfp4_gemm_bf16_tc_v28 B={b} max_err={max_err}"
             );
         }
     }
 
-    #[test]
-    fn gpu_lmhead_masked_v31_matches_unmasked_and_rescues_low_ranked_legal_token() {
+    fn check_vocab_mask(allowed: &[Vec<usize>]) {
         let backend = CudaBackend::new(0).expect("cuda device 0");
         let module = backend
             .load_cubin_module(compile_sm120_cubin(&backend))
@@ -472,7 +500,7 @@ mod cuda_numerical {
             .get_function("lmhead_nvfp4_w4a4_topk32_masked_v31_sm120")
             .expect("lmhead_nvfp4_w4a4_topk32_masked_v31_sm120");
 
-        let b = 2usize;
+        let b = allowed.len();
         let v = 4096usize;
         let k = 2048usize;
         let nvb = 4usize;
@@ -480,7 +508,9 @@ mod cuda_numerical {
 
         let act_f32 = vec![1.0f32; b * k];
         let mut d_act_f32 = backend.alloc_device_bytes_raw(act_f32.len() * 4).unwrap();
-        d_act_f32.copy_from_host(bytemuck::cast_slice(&act_f32)).unwrap();
+        d_act_f32
+            .copy_from_host(bytemuck::cast_slice(&act_f32))
+            .unwrap();
         let d_act_pk = backend.alloc_device_bytes_raw(b * (k / 2)).unwrap();
         let d_act_sc = backend.alloc_device_bytes_raw(b * (k / 16)).unwrap();
         let d_act_gs = backend.alloc_device_bytes_raw(b * 4).unwrap();
@@ -503,7 +533,13 @@ mod cuda_numerical {
         ];
         unsafe {
             quant
-                .launch((b as u32, 1, 1), (128, 1, 1), 0, backend.raw_stream(), &mut qargs)
+                .launch(
+                    (b as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    backend.raw_stream(),
+                    &mut qargs,
+                )
                 .unwrap();
         }
 
@@ -522,8 +558,10 @@ mod cuda_numerical {
 
         let mask_words = v.div_ceil(32);
         let mut mask = vec![0u32; b * mask_words];
-        for row in 0..b {
-            mask[row * mask_words + (legal_id >> 5)] |= 1u32 << (legal_id & 31);
+        for (row, ids) in allowed.iter().enumerate() {
+            for &id in ids {
+                mask[row * mask_words + (id >> 5)] |= 1u32 << (id & 31);
+            }
         }
         let mut d_mask = backend.alloc_device_bytes_raw(mask.len() * 4).unwrap();
         d_mask.copy_from_host(bytemuck::cast_slice(&mask)).unwrap();
@@ -571,8 +609,12 @@ mod cuda_numerical {
 
         let mut h_vals = vec![0.0f32; b * nvb * 32];
         let mut h_ids = vec![0i32; b * nvb * 32];
-        d_ovals.copy_to_host(bytemuck::cast_slice_mut(&mut h_vals)).unwrap();
-        d_oids.copy_to_host(bytemuck::cast_slice_mut(&mut h_ids)).unwrap();
+        d_ovals
+            .copy_to_host(bytemuck::cast_slice_mut(&mut h_vals))
+            .unwrap();
+        d_oids
+            .copy_to_host(bytemuck::cast_slice_mut(&mut h_ids))
+            .unwrap();
         for row in 0..b {
             let mut found = Vec::new();
             for j in 0..nvb * 32 {
@@ -581,240 +623,282 @@ mod cuda_numerical {
                     found.push((id, h_vals[row * nvb * 32 + j]));
                 }
             }
-            assert_eq!(
-                found.len(),
-                1,
-                "row {row}: only legal_id {legal_id} should survive bitmask, got {found:?}"
-            );
-            assert_eq!(found[0].0, legal_id as i32);
-            assert!(found[0].1 < 0.0, "expected negative logit for legal_id, got {}", found[0].1);
+            found.sort_by_key(|(id, _)| *id);
+            assert_eq!(found.len(), allowed[row].len());
+            for ((id, score), &want) in found.into_iter().zip(&allowed[row]) {
+                assert_eq!(id as usize, want, "wrong id for row {row}");
+                assert!(score.is_finite() && score != 0.0);
+                assert_eq!(score.is_sign_negative(), want == legal_id);
+            }
         }
     }
 
     #[test]
-    fn gpu_moe_m64_v31_matches_v26_on_64_routed_rows() {
-        let backend = CudaBackend::new(0).expect("cuda device 0");
+    fn gpu_fused_vocab_bitmask_v31_matches_cpu_exact() {
+        let allowed = (0..4)
+            .map(|r| vec![0, 7, 31, 32, 1023, 3777 + r])
+            .collect::<Vec<_>>();
+        check_vocab_mask(&allowed);
+        check_vocab_mask(&[vec![], vec![32], vec![63, 64], vec![4095]]);
+    }
+
+    #[test]
+    fn gpu_lmhead_masked_v31_rescues_low_ranked_legal_token() {
+        check_vocab_mask(&[vec![3777], vec![3777]]);
+    }
+
+    fn exact_experts(prefill: bool, counts: &[i32]) {
+        let backend = CudaBackend::new(0).unwrap();
         let module = backend
             .load_cubin_module(compile_sm120_cubin(&backend))
-            .expect("load cubin");
-        let plan_v26 = module.get_function("moe_plan_tiles_v26_sm120").unwrap();
-        let gu_v26 = module
-            .get_function("moe_nvfp4_w4a4_gate_up_swiglu_tc_v26_sm120")
             .unwrap();
-        let dn_v26 = module
-            .get_function("moe_nvfp4_w4a4_down_tc_v26_sm120")
-            .unwrap();
-        let plan_v31 = module.get_function("moe_plan_tiles_m64_v31_sm120").unwrap();
-        let gu_v31 = module.get_function("moe_nvfp4_w4a4_gate_up_swiglu_m64_v31_sm120").unwrap();
-        let dn_v31 = module.get_function("moe_nvfp4_w4a4_down_m64_v31_sm120").unwrap();
-        let quant = module.get_function("nvfp4_quantize_rows_v26_sm120").unwrap();
-
-        let b = 16usize;
-        let rows8 = b * 8;
-        let mut counts = vec![0i32; 256];
-        counts[0] = 70;
-        counts[1] = 58;
-        let mut offsets = vec![0i32; 257];
+        let slots = counts.iter().sum::<i32>() as usize;
+        let rows = slots / 8;
+        let n = counts.len();
+        let mut sorted = vec![];
+        let mut by_slot = vec![usize::MAX; slots];
+        let mut starts = vec![0i32; 256];
+        let mut tiles = vec![0i32; 260];
+        let mut groups = vec![-1i32; 128];
+        let mut offsets = vec![slots as i32; 129];
+        let mut active = 0;
         for e in 0..256 {
-            offsets[e + 1] = offsets[e] + counts[e];
+            starts[e] = sorted.len() as i32;
+            let count = counts.get(e).copied().unwrap_or_default();
+            tiles[e + 1] = tiles[e] + (count + 63) / 64;
+            if count > 0 {
+                groups[active] = e as i32;
+                offsets[active] = sorted.len() as i32;
+                active += 1;
+            }
+            for _ in 0..count {
+                let slot = (sorted.len() * 13 + 5) % slots;
+                assert_eq!(by_slot[slot], usize::MAX);
+                by_slot[slot] = e;
+                sorted.push(slot as i32);
+            }
         }
-        let sorted_tok_slot: Vec<i32> = (0..rows8 as i32).collect();
-        let topk_weights: Vec<f32> = (0..rows8).map(|i| 0.125 + ((i % 5) as f32) * 0.05).collect();
-
-        let num_e = 2usize;
-        let mut gate_u8 = vec![0u8; num_e * 512 * 1024];
-        let mut up_u8 = vec![0u8; num_e * 512 * 1024];
-        let mut down_u8 = vec![0u8; num_e * 2048 * 256];
-        for (i, v) in gate_u8.iter_mut().enumerate() {
-            *v = (((i * 3 + 1) % 16) as u8) | ((((i * 5 + 2) % 16) as u8) << 4);
-        }
-        for (i, v) in up_u8.iter_mut().enumerate() {
-            *v = (((i * 7 + 3) % 16) as u8) | ((((i * 11 + 1) % 16) as u8) << 4);
-        }
-        for (i, v) in down_u8.iter_mut().enumerate() {
-            *v = (((i * 5 + 4) % 16) as u8) | ((((i * 9 + 3) % 16) as u8) << 4);
-        }
-        let gate_sc = vec![encode_fp8_e4m3(0.5); num_e * 512 * 128];
-        let up_sc = vec![encode_fp8_e4m3(0.5); num_e * 512 * 128];
-        let down_sc = vec![encode_fp8_e4m3(0.5); num_e * 2048 * 32];
-        let ts = [0.25f32, 0.35f32];
-        let act_f32: Vec<f32> = (0..b * 2048)
-            .map(|i| (((i * 17) % 31) as f32 - 15.0) * 0.05)
-            .collect();
-
-        let alloc_copy = |bytes: &[u8]| {
-            let mut buf = backend.alloc_device_bytes_raw(bytes.len()).unwrap();
-            buf.copy_from_host(bytes).unwrap();
-            buf
+        sorted.resize(128, -1);
+        let gate = upload(&backend, &vec![0x22u8; n * 512 * 1024]);
+        let up = upload(
+            &backend,
+            &(0..n)
+                .flat_map(|e| {
+                    std::iter::repeat_n(if e % 2 == 0 { 0x22u8 } else { 0xaau8 }, 512 * 1024)
+                })
+                .collect::<Vec<_>>(),
+        );
+        let down = upload(
+            &backend,
+            &(0..n * 2048)
+                .flat_map(|j| std::iter::repeat_n(if j % 2 == 0 { 0x22u8 } else { 0xaau8 }, 256))
+                .collect::<Vec<_>>(),
+        );
+        let sc = upload(&backend, &vec![encode_fp8_e4m3(1.0); n * 512 * 128]);
+        let gs = upload(&backend, &vec![1.0f32 / 32.0; n]);
+        let us = upload(
+            &backend,
+            &(1..=n)
+                .map(|i| (3 * i) as f32 / 65536.0)
+                .collect::<Vec<_>>(),
+        );
+        let ds = upload(&backend, &vec![1.0f32 / 512.0; n]);
+        let weight: Vec<f32> = (0..slots).map(|i| (1 + i % 8) as f32 / 64.0).collect();
+        let dw = upload(&backend, &weight);
+        let perm = upload(&backend, &sorted);
+        let out = upload(&backend, &vec![0.0f32; rows * 2048]);
+        let x = |row: usize| (1 << (row % 3)) as f32;
+        let oracle = |slot: usize| {
+            let e = by_slot[slot];
+            let sign = if e % 2 == 0 { 1.0 } else { -1.0 };
+            sign * 6.0 * (e + 1) as f32 * x(slot / 8).powi(2)
         };
-        let d_gu8 = alloc_copy(&gate_u8);
-        let d_gsc = alloc_copy(&gate_sc);
-        let d_gts = alloc_copy(bytemuck::cast_slice(&ts));
-        let d_uu8 = alloc_copy(&up_u8);
-        let d_usc = alloc_copy(&up_sc);
-        let d_uts = alloc_copy(bytemuck::cast_slice(&ts));
-        let d_du8 = alloc_copy(&down_u8);
-        let d_dsc = alloc_copy(&down_sc);
-        let d_dts = alloc_copy(bytemuck::cast_slice(&ts));
-        let d_cnt = alloc_copy(bytemuck::cast_slice(&counts));
-        let d_off = alloc_copy(bytemuck::cast_slice(&offsets));
-        let d_srt = alloc_copy(bytemuck::cast_slice(&sorted_tok_slot));
-        let d_w = alloc_copy(bytemuck::cast_slice(&topk_weights));
-        let d_act_f32 = alloc_copy(bytemuck::cast_slice(&act_f32));
-
-        let d_xpk = backend.alloc_device_bytes_raw(b * 1024).unwrap();
-        let d_xsc = backend.alloc_device_bytes_raw(b * 128).unwrap();
-        let d_xgs = backend.alloc_device_bytes_raw(b * 4).unwrap();
-        let d_tiles = backend.alloc_device_bytes_raw(257 * 4).unwrap();
-        let d_mid_v26 = backend.alloc_device_bytes_raw(rows8 * 512 * 2).unwrap();
-        let d_mid_v31 = backend.alloc_device_bytes_raw(rows8 * 512 * 2).unwrap();
-        let d_mpk = backend.alloc_device_bytes_raw(rows8 * 256).unwrap();
-        let d_msc = backend.alloc_device_bytes_raw(rows8 * 32).unwrap();
-        let d_mgs = backend.alloc_device_bytes_raw(rows8 * 4).unwrap();
-        let d_out_v26 = backend.alloc_device_bytes_raw(rows8 * 2048 * 2).unwrap();
-        let d_out_v31 = backend.alloc_device_bytes_raw(rows8 * 2048 * 2).unwrap();
-
-        let mut p_f32 = d_act_f32.device_ptr();
-        let mut p_zero = 0u64;
-        let mut p_xpk = d_xpk.device_ptr();
-        let mut p_xsc = d_xsc.device_ptr();
-        let mut p_xgs = d_xgs.device_ptr();
-        let mut nr = b as i32;
-        let mut ka = 2048i32;
-        let mut qargs: [*mut c_void; 7] = [
-            (&mut p_f32 as *mut u64).cast(),
-            (&mut p_zero as *mut u64).cast(),
-            (&mut p_xpk as *mut u64).cast(),
-            (&mut p_xsc as *mut u64).cast(),
-            (&mut p_xgs as *mut u64).cast(),
-            (&mut nr as *mut i32).cast(),
-            (&mut ka as *mut i32).cast(),
-        ];
-        unsafe {
-            quant.launch((b as u32, 1, 1), (128, 1, 1), 0, backend.raw_stream(), &mut qargs).unwrap();
+        if prefill {
+            let gu = module
+                .get_function("moe_w4a4_tma_gate_up_swiglu_quant_v34_sm120")
+                .unwrap();
+            let dn = module
+                .get_function("moe_w4a4_tma_down_reduce_v34_sm120")
+                .unwrap();
+            let mut padded = [0i32; 256];
+            padded[..n].copy_from_slice(counts);
+            let cnt = upload(&backend, &padded);
+            let off = upload(&backend, &starts);
+            let tile = upload(&backend, &tiles);
+            let packed = upload(&backend, &vec![0x22u8; rows * 1024]);
+            let scales = upload(
+                &backend,
+                &(0..rows * 128)
+                    .map(|i| encode_fp8_e4m3(x(i / 128)))
+                    .collect::<Vec<_>>(),
+            );
+            let global = upload(&backend, &vec![1.0f32; rows]);
+            let mid = backend.alloc_device_bytes_raw(slots * 256).unwrap();
+            let ms = backend.alloc_device_bytes_raw(slots * 32).unwrap();
+            let mg = backend.alloc_device_bytes_raw(slots * 4).unwrap();
+            let sms = backend.device_properties().sm_count as u32;
+            grid!(
+                gu,
+                backend,
+                (2 * sms, 1, 1),
+                256,
+                gate.device_ptr(),
+                sc.device_ptr(),
+                gs.device_ptr(),
+                up.device_ptr(),
+                sc.device_ptr(),
+                us.device_ptr(),
+                cnt.device_ptr(),
+                off.device_ptr(),
+                tile.device_ptr(),
+                perm.device_ptr(),
+                packed.device_ptr(),
+                scales.device_ptr(),
+                global.device_ptr(),
+                mid.device_ptr(),
+                ms.device_ptr(),
+                mg.device_ptr(),
+                0u64,
+                0u64,
+                out.device_ptr(),
+                rows as i32
+            );
+            grid!(
+                dn,
+                backend,
+                (3 * sms, 1, 1),
+                256,
+                down.device_ptr(),
+                sc.device_ptr(),
+                ds.device_ptr(),
+                cnt.device_ptr(),
+                off.device_ptr(),
+                tile.device_ptr(),
+                perm.device_ptr(),
+                dw.device_ptr(),
+                mid.device_ptr(),
+                ms.device_ptr(),
+                mg.device_ptr(),
+                out.device_ptr()
+            );
+            backend.synchronize().unwrap();
+            let mids = read::<u8>(&mid);
+            let scales = read::<u8>(&ms);
+            assert_eq!(read::<f32>(&mg), vec![1.0; slots]);
+            for i in 0..slots {
+                let expected = oracle(i);
+                let code = if expected < 0.0 { 0xff } else { 0x77 };
+                assert_eq!(
+                    &mids[i * 256..(i + 1) * 256],
+                    &[code; 256],
+                    "packed slot {i}"
+                );
+                assert_eq!(
+                    &scales[i * 32..(i + 1) * 32],
+                    &[encode_fp8_e4m3(expected.abs() / 6.0); 32],
+                    "scale {i}"
+                );
+            }
+        } else {
+            let gu = module
+                .get_function("moe_nvfp4_gate_up_swiglu_v33_sm120")
+                .unwrap();
+            let (dn, cols) = match module.get_function("moe_nvfp4_down_atomic_pair_pro6000_sm120a")
+            {
+                Ok(f) => (f, 64),
+                Err(_) => (
+                    module
+                        .get_function("moe_nvfp4_down_atomic_v32_sm120")
+                        .unwrap(),
+                    32,
+                ),
+            };
+            let cnt = upload(&backend, &[active as i32]);
+            let grp = upload(&backend, &groups);
+            let off = upload(&backend, &offsets);
+            let input = upload(
+                &backend,
+                &(0..rows * 2048)
+                    .map(|i| half::f16::from_f32(x(i / 2048)).to_bits())
+                    .collect::<Vec<_>>(),
+            );
+            let mid = backend.alloc_device_bytes_raw(slots * 512 * 2).unwrap();
+            grid!(
+                gu,
+                backend,
+                (64, slots as u32, 1),
+                256,
+                gate.device_ptr(),
+                sc.device_ptr(),
+                gs.device_ptr(),
+                up.device_ptr(),
+                sc.device_ptr(),
+                us.device_ptr(),
+                cnt.device_ptr(),
+                grp.device_ptr(),
+                off.device_ptr(),
+                perm.device_ptr(),
+                input.device_ptr(),
+                mid.device_ptr()
+            );
+            grid!(
+                dn,
+                backend,
+                (cols, slots as u32, 1),
+                256,
+                down.device_ptr(),
+                sc.device_ptr(),
+                ds.device_ptr(),
+                cnt.device_ptr(),
+                grp.device_ptr(),
+                off.device_ptr(),
+                perm.device_ptr(),
+                dw.device_ptr(),
+                mid.device_ptr(),
+                out.device_ptr()
+            );
+            backend.synchronize().unwrap();
+            for (i, &word) in read::<u16>(&mid).iter().enumerate() {
+                assert_eq!(
+                    word,
+                    half::bf16::from_f32(oracle(i / 512)).to_bits(),
+                    "middle output {i}"
+                );
+            }
         }
-
-        let mut run_pair = |is_v31: bool, d_mid_ptr: u64, d_out_ptr: u64| {
-            let mut p_cnt = d_cnt.device_ptr();
-            let mut p_tiles = d_tiles.device_ptr();
-            let mut pargs: [*mut c_void; 2] = [
-                (&mut p_cnt as *mut u64).cast(),
-                (&mut p_tiles as *mut u64).cast(),
-            ];
-            let plan_fn = if is_v31 { &plan_v31 } else { &plan_v26 };
-            let gu_fn = if is_v31 { &gu_v31 } else { &gu_v26 };
-            let dn_fn = if is_v31 { &dn_v31 } else { &dn_v26 };
-            let block_x = if is_v31 { 256u32 } else { 128u32 };
-            let tiles_y = if is_v31 { 8u32 } else { 16u32 };
-            unsafe {
-                plan_fn.launch((1, 1, 1), (256, 1, 1), 0, backend.raw_stream(), &mut pargs).unwrap();
+        for (row, values) in read::<f32>(&out).chunks_exact(2048).enumerate() {
+            let sum: f32 = (row * 8..row * 8 + 8).map(|i| oracle(i) * weight[i]).sum();
+            for (col, &actual) in values.iter().enumerate() {
+                assert_eq!(
+                    actual,
+                    if col % 2 == 0 { sum } else { -sum },
+                    "row {row} col {col}"
+                );
             }
-            let mut p_gu8 = d_gu8.device_ptr();
-            let mut p_gsc = d_gsc.device_ptr();
-            let mut p_gts = d_gts.device_ptr();
-            let mut p_uu8 = d_uu8.device_ptr();
-            let mut p_usc = d_usc.device_ptr();
-            let mut p_uts = d_uts.device_ptr();
-            let mut p_off = d_off.device_ptr();
-            let mut p_srt = d_srt.device_ptr();
-            let mut p_mid = d_mid_ptr;
-            let mut gargs: [*mut c_void; 14] = [
-                (&mut p_gu8 as *mut u64).cast(),
-                (&mut p_gsc as *mut u64).cast(),
-                (&mut p_gts as *mut u64).cast(),
-                (&mut p_uu8 as *mut u64).cast(),
-                (&mut p_usc as *mut u64).cast(),
-                (&mut p_uts as *mut u64).cast(),
-                (&mut p_cnt as *mut u64).cast(),
-                (&mut p_off as *mut u64).cast(),
-                (&mut p_tiles as *mut u64).cast(),
-                (&mut p_srt as *mut u64).cast(),
-                (&mut p_xpk as *mut u64).cast(),
-                (&mut p_xsc as *mut u64).cast(),
-                (&mut p_xgs as *mut u64).cast(),
-                (&mut p_mid as *mut u64).cast(),
-            ];
-            unsafe {
-                gu_fn.launch((8, tiles_y, 1), (block_x, 1, 1), 0, backend.raw_stream(), &mut gargs).unwrap();
-            }
-            let mut z = 0u64;
-            let mut p_mpk = d_mpk.device_ptr();
-            let mut p_msc = d_msc.device_ptr();
-            let mut p_mgs = d_mgs.device_ptr();
-            let mut nr_m = rows8 as i32;
-            let mut k_m = 512i32;
-            let mut qm: [*mut c_void; 7] = [
-                (&mut z as *mut u64).cast(),
-                (&mut p_mid as *mut u64).cast(),
-                (&mut p_mpk as *mut u64).cast(),
-                (&mut p_msc as *mut u64).cast(),
-                (&mut p_mgs as *mut u64).cast(),
-                (&mut nr_m as *mut i32).cast(),
-                (&mut k_m as *mut i32).cast(),
-            ];
-            unsafe {
-                quant.launch((rows8 as u32, 1, 1), (128, 1, 1), 0, backend.raw_stream(), &mut qm).unwrap();
-            }
-            let mut p_du8 = d_du8.device_ptr();
-            let mut p_dsc = d_dsc.device_ptr();
-            let mut p_dts = d_dts.device_ptr();
-            let mut p_w = d_w.device_ptr();
-            let mut p_out = d_out_ptr;
-            let mut dargs: [*mut c_void; 12] = [
-                (&mut p_du8 as *mut u64).cast(),
-                (&mut p_dsc as *mut u64).cast(),
-                (&mut p_dts as *mut u64).cast(),
-                (&mut p_cnt as *mut u64).cast(),
-                (&mut p_off as *mut u64).cast(),
-                (&mut p_tiles as *mut u64).cast(),
-                (&mut p_srt as *mut u64).cast(),
-                (&mut p_w as *mut u64).cast(),
-                (&mut p_mpk as *mut u64).cast(),
-                (&mut p_msc as *mut u64).cast(),
-                (&mut p_mgs as *mut u64).cast(),
-                (&mut p_out as *mut u64).cast(),
-            ];
-            unsafe {
-                dn_fn.launch((32, tiles_y, 1), (block_x, 1, 1), 0, backend.raw_stream(), &mut dargs).unwrap();
-            }
-        };
-
-        run_pair(false, d_mid_v26.device_ptr(), d_out_v26.device_ptr());
-        run_pair(true, d_mid_v31.device_ptr(), d_out_v31.device_ptr());
-        backend.synchronize().unwrap();
-
-        let mut h_mid_v26 = vec![0u16; rows8 * 512];
-        let mut h_mid_v31 = vec![0u16; rows8 * 512];
-        d_mid_v26.copy_to_host(bytemuck::cast_slice_mut(&mut h_mid_v26)).unwrap();
-        d_mid_v31.copy_to_host(bytemuck::cast_slice_mut(&mut h_mid_v31)).unwrap();
-        let max_mid_err = h_mid_v26
-            .iter()
-            .zip(h_mid_v31.iter())
-            .map(|(&a, &b)| (half::bf16::from_bits(a).to_f32() - half::bf16::from_bits(b).to_f32()).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_mid_err < 1e-2, "V31 vs V26 gate_up max_err={max_mid_err}");
-
-        let mut h_out_v26 = vec![0u16; rows8 * 2048];
-        let mut h_out_v31 = vec![0u16; rows8 * 2048];
-        d_out_v26.copy_to_host(bytemuck::cast_slice_mut(&mut h_out_v26)).unwrap();
-        d_out_v31.copy_to_host(bytemuck::cast_slice_mut(&mut h_out_v31)).unwrap();
-        let max_out_err = h_out_v26
-            .iter()
-            .zip(h_out_v31.iter())
-            .map(|(&a, &b)| (half::bf16::from_bits(a).to_f32() - half::bf16::from_bits(b).to_f32()).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_out_err < 1e-2, "V31 vs V26 down max_err={max_out_err}");
+        }
     }
 
     #[test]
-    fn gpu_dflash2_attn_partial_v31_clamps_ctx_from_and_ignores_poisoned_prefix() {
+    fn gpu_moe_m64_live_quantization_and_reduction_are_exact_for_64_routed_rows() {
+        exact_experts(true, &[64, 64]);
+        exact_experts(true, &[0, 7, 25, 73, 7]);
+    }
+
+    #[test]
+    fn gpu_moe_w4a16_live_matches_cpu_exactly_across_small_medium_and_hot_experts() {
+        exact_experts(false, &[0, 7, 25, 73, 7]);
+        exact_experts(false, &[1, 2, 3, 4, 5, 6, 7, 36]);
+    }
+
+    #[test]
+    fn gpu_dflash2_attn_partial_v34_clamps_ctx_from_and_ignores_poisoned_prefix() {
         let backend = CudaBackend::new(0).expect("cuda device 0");
         let module = backend
             .load_cubin_module(compile_sm120_cubin(&backend))
             .expect("load cubin");
         let attn = module
-            .get_function("dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120")
-            .expect("dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120");
+            .get_function("dflash2_attn_sliding_1x_qkt_v34_sm120")
+            .expect("dflash2_attn_sliding_1x_qkt_v34_sm120");
         let reduce = module
             .get_function("dflash2_attn_splitkv_reduce_v15_sm120")
             .expect("dflash2_attn_splitkv_reduce_v15_sm120");
@@ -860,7 +944,9 @@ mod cuda_numerical {
         let d_sids = alloc_copy(bytemuck::cast_slice(&slot_ids));
 
         let total_toks = c_slots * block_size;
-        let d_out = backend.alloc_device_bytes_raw(total_toks * 16 * 128 * 2).unwrap();
+        let d_out = backend
+            .alloc_device_bytes_raw(total_toks * 16 * 128 * 2)
+            .unwrap();
         let d_pout = backend
             .alloc_device_bytes_raw(total_toks * 16 * num_splits * 128 * 4)
             .unwrap();
@@ -934,254 +1020,15 @@ mod cuda_numerical {
         backend.synchronize().unwrap();
 
         let mut h_out = vec![0u16; total_toks * 16 * 128];
-        d_out.copy_to_host(bytemuck::cast_slice_mut(&mut h_out)).unwrap();
+        d_out
+            .copy_to_host(bytemuck::cast_slice_mut(&mut h_out))
+            .unwrap();
         assert!(
-            h_out.iter().all(|&bits| half::bf16::from_bits(bits).to_f32().is_finite()),
-            "dflash2_attn_partial_v31 leaked NaN from poisoned [0..ctx_from) ring prefix!"
+            h_out
+                .iter()
+                .all(|&bits| half::bf16::from_bits(bits).to_f32().is_finite()),
+            "dflash2_attn_partial_v34 leaked NaN from poisoned [0..ctx_from) ring prefix!"
         );
-    }
-
-    #[test]
-    fn gpu_moe_w4a16_v31_matches_v28_across_small_medium_and_hot_experts() {
-        let backend = CudaBackend::new(0).expect("cuda device 0");
-        let module = backend
-            .load_cubin_module(compile_sm120_cubin(&backend))
-            .expect("load cubin");
-        let v28_plan = module
-            .get_function("moe_plan_tiles_m16_v28_sm120")
-            .expect("moe_plan_tiles_m16_v28_sm120");
-        let v28_gu = module
-            .get_function("moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120")
-            .expect("moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120");
-        let v28_dn = module
-            .get_function("moe_nvfp4_down_w4a16_v28_sm120")
-            .expect("moe_nvfp4_down_w4a16_v28_sm120");
-        let v31_gu = module
-            .get_function("moe_nvfp4_gate_up_swiglu_w4a16_v31_sm120")
-            .expect("moe_nvfp4_gate_up_swiglu_w4a16_v31_sm120");
-        let v31_dn = module
-            .get_function("moe_nvfp4_down_w4a16_v31_sm120")
-            .expect("moe_nvfp4_down_w4a16_v31_sm120");
-
-        let b = 14usize;
-        let total_slots = b * 8;
-        let mut counts = vec![0i32; 256];
-        counts[1] = 7;
-        counts[2] = 25;
-        counts[3] = 73;
-        counts[4] = 7;
-        let mut offsets = vec![0i32; 257];
-        for e in 0..256 {
-            offsets[e + 1] = offsets[e] + counts[e];
-        }
-        assert_eq!(offsets[256] as usize, total_slots);
-
-        let sorted_tok_slot: Vec<i32> = (0..total_slots as i32)
-            .map(|i| (i * 13 + 5) % (total_slots as i32))
-            .collect();
-        let topk_weights: Vec<f32> = (0..total_slots)
-            .map(|i| 0.08 + ((i % 9) as f32) * 0.02)
-            .collect();
-
-        let num_e = 5usize;
-        let mut gate_u8 = vec![0u8; num_e * 512 * 1024];
-        let mut gate_sc = vec![0u8; num_e * 512 * 128];
-        let mut up_u8 = vec![0u8; num_e * 512 * 1024];
-        let mut up_sc = vec![0u8; num_e * 512 * 128];
-        let mut down_u8 = vec![0u8; num_e * 2048 * 256];
-        let mut down_sc = vec![0u8; num_e * 2048 * 32];
-        for (i, byte) in gate_u8.iter_mut().enumerate() {
-            *byte = ((((i * 3 + 1) % 16) as u8) << 4) | (((i * 7 + 2) % 16) as u8);
-        }
-        for (i, byte) in up_u8.iter_mut().enumerate() {
-            *byte = ((((i * 5 + 4) % 16) as u8) << 4) | (((i * 11 + 1) % 16) as u8);
-        }
-        for (i, byte) in down_u8.iter_mut().enumerate() {
-            *byte = ((((i * 7 + 3) % 16) as u8) << 4) | (((i * 3 + 5) % 16) as u8);
-        }
-        for (i, s) in gate_sc.iter_mut().enumerate() {
-            *s = encode_fp8_e4m3(0.25 + ((i % 5) as f32) * 0.125);
-        }
-        for (i, s) in up_sc.iter_mut().enumerate() {
-            *s = encode_fp8_e4m3(0.1875 + ((i % 7) as f32) * 0.0625);
-        }
-        for (i, s) in down_sc.iter_mut().enumerate() {
-            *s = encode_fp8_e4m3(0.125 + ((i % 6) as f32) * 0.0625);
-        }
-        let gate_ts = vec![0.02f32; 256];
-        let up_ts = vec![0.025f32; 256];
-        let down_ts = vec![0.015f32; 256];
-
-        let x_fp16: Vec<u16> = (0..b * 2048)
-            .map(|i| half::f16::from_f32((((i * 19 + 3) % 23) as f32 - 11.0) * 0.04).to_bits())
-            .collect();
-
-        let mut d_gate_u8 = backend.alloc_device_bytes_raw(gate_u8.len()).unwrap();
-        let mut d_gate_sc = backend.alloc_device_bytes_raw(gate_sc.len()).unwrap();
-        let mut d_gate_ts = backend.alloc_device_bytes_raw(gate_ts.len() * 4).unwrap();
-        let mut d_up_u8 = backend.alloc_device_bytes_raw(up_u8.len()).unwrap();
-        let mut d_up_sc = backend.alloc_device_bytes_raw(up_sc.len()).unwrap();
-        let mut d_up_ts = backend.alloc_device_bytes_raw(up_ts.len() * 4).unwrap();
-        let mut d_down_u8 = backend.alloc_device_bytes_raw(down_u8.len()).unwrap();
-        let mut d_down_sc = backend.alloc_device_bytes_raw(down_sc.len()).unwrap();
-        let mut d_down_ts = backend.alloc_device_bytes_raw(down_ts.len() * 4).unwrap();
-        let mut d_counts = backend.alloc_device_bytes_raw(256 * 4).unwrap();
-        let mut d_offsets = backend.alloc_device_bytes_raw(257 * 4).unwrap();
-        let mut d_sorted = backend.alloc_device_bytes_raw(total_slots * 4).unwrap();
-        let mut d_tw = backend.alloc_device_bytes_raw(total_slots * 4).unwrap();
-        let mut d_x = backend.alloc_device_bytes_raw(x_fp16.len() * 2).unwrap();
-
-        d_gate_u8.copy_from_host(&gate_u8).unwrap();
-        d_gate_sc.copy_from_host(&gate_sc).unwrap();
-        d_gate_ts.copy_from_host(bytemuck::cast_slice(&gate_ts)).unwrap();
-        d_up_u8.copy_from_host(&up_u8).unwrap();
-        d_up_sc.copy_from_host(&up_sc).unwrap();
-        d_up_ts.copy_from_host(bytemuck::cast_slice(&up_ts)).unwrap();
-        d_down_u8.copy_from_host(&down_u8).unwrap();
-        d_down_sc.copy_from_host(&down_sc).unwrap();
-        d_down_ts.copy_from_host(bytemuck::cast_slice(&down_ts)).unwrap();
-        d_counts.copy_from_host(bytemuck::cast_slice(&counts)).unwrap();
-        d_offsets.copy_from_host(bytemuck::cast_slice(&offsets)).unwrap();
-        d_sorted.copy_from_host(bytemuck::cast_slice(&sorted_tok_slot)).unwrap();
-        d_tw.copy_from_host(bytemuck::cast_slice(&topk_weights)).unwrap();
-        d_x.copy_from_host(bytemuck::cast_slice(&x_fp16)).unwrap();
-
-        let max_tiles = 64usize;
-        let d_te = backend.alloc_device_bytes_raw(max_tiles * 4).unwrap();
-        let d_ts = backend.alloc_device_bytes_raw(max_tiles * 4).unwrap();
-        let d_tl = backend.alloc_device_bytes_raw(max_tiles * 4).unwrap();
-        let d_nt = backend.alloc_device_bytes_raw(4).unwrap();
-        let d_mid_v28 = backend.alloc_device_bytes_raw(total_slots * 512 * 2).unwrap();
-        let d_mid_v31 = backend.alloc_device_bytes_raw(total_slots * 512 * 2).unwrap();
-        let d_out_v28 = backend.alloc_device_bytes_raw(total_slots * 2048 * 2).unwrap();
-        let d_out_v31 = backend.alloc_device_bytes_raw(total_slots * 2048 * 2).unwrap();
-
-        let mut p_gu8 = d_gate_u8.device_ptr();
-        let mut p_gsc = d_gate_sc.device_ptr();
-        let mut p_gts = d_gate_ts.device_ptr();
-        let mut p_uu8 = d_up_u8.device_ptr();
-        let mut p_usc = d_up_sc.device_ptr();
-        let mut p_uts = d_up_ts.device_ptr();
-        let mut p_du8 = d_down_u8.device_ptr();
-        let mut p_dsc = d_down_sc.device_ptr();
-        let mut p_dts = d_down_ts.device_ptr();
-        let mut p_cnt = d_counts.device_ptr();
-        let mut p_off = d_offsets.device_ptr();
-        let mut p_te = d_te.device_ptr();
-        let mut p_ts = d_ts.device_ptr();
-        let mut p_tl = d_tl.device_ptr();
-        let mut p_nt = d_nt.device_ptr();
-        let mut p_srt = d_sorted.device_ptr();
-        let mut p_tw = d_tw.device_ptr();
-        let mut p_x = d_x.device_ptr();
-        let mut p_mid28 = d_mid_v28.device_ptr();
-        let mut p_mid31 = d_mid_v31.device_ptr();
-        let mut p_out28 = d_out_v28.device_ptr();
-        let mut p_out31 = d_out_v31.device_ptr();
-
-        let mut plan_args: [*mut c_void; 6] = [
-            (&mut p_cnt as *mut u64).cast(),
-            (&mut p_off as *mut u64).cast(),
-            (&mut p_te as *mut u64).cast(),
-            (&mut p_ts as *mut u64).cast(),
-            (&mut p_tl as *mut u64).cast(),
-            (&mut p_nt as *mut u64).cast(),
-        ];
-        unsafe {
-            v28_plan.launch((1, 1, 1), (256, 1, 1), 0, backend.raw_stream(), &mut plan_args).unwrap();
-        }
-        let mut gu28_args: [*mut c_void; 13] = [
-            (&mut p_gu8 as *mut u64).cast(),
-            (&mut p_gsc as *mut u64).cast(),
-            (&mut p_gts as *mut u64).cast(),
-            (&mut p_uu8 as *mut u64).cast(),
-            (&mut p_usc as *mut u64).cast(),
-            (&mut p_uts as *mut u64).cast(),
-            (&mut p_te as *mut u64).cast(),
-            (&mut p_ts as *mut u64).cast(),
-            (&mut p_tl as *mut u64).cast(),
-            (&mut p_nt as *mut u64).cast(),
-            (&mut p_srt as *mut u64).cast(),
-            (&mut p_x as *mut u64).cast(),
-            (&mut p_mid28 as *mut u64).cast(),
-        ];
-        unsafe {
-            v28_gu.launch((8, max_tiles as u32, 1), (128, 1, 1), 0, backend.raw_stream(), &mut gu28_args).unwrap();
-        }
-        let mut dn28_args: [*mut c_void; 11] = [
-            (&mut p_du8 as *mut u64).cast(),
-            (&mut p_dsc as *mut u64).cast(),
-            (&mut p_dts as *mut u64).cast(),
-            (&mut p_te as *mut u64).cast(),
-            (&mut p_ts as *mut u64).cast(),
-            (&mut p_tl as *mut u64).cast(),
-            (&mut p_nt as *mut u64).cast(),
-            (&mut p_srt as *mut u64).cast(),
-            (&mut p_tw as *mut u64).cast(),
-            (&mut p_mid28 as *mut u64).cast(),
-            (&mut p_out28 as *mut u64).cast(),
-        ];
-        unsafe {
-            v28_dn.launch((32, max_tiles as u32, 1), (128, 1, 1), 0, backend.raw_stream(), &mut dn28_args).unwrap();
-        }
-
-        let mut gu31_args: [*mut c_void; 11] = [
-            (&mut p_gu8 as *mut u64).cast(),
-            (&mut p_gsc as *mut u64).cast(),
-            (&mut p_gts as *mut u64).cast(),
-            (&mut p_uu8 as *mut u64).cast(),
-            (&mut p_usc as *mut u64).cast(),
-            (&mut p_uts as *mut u64).cast(),
-            (&mut p_cnt as *mut u64).cast(),
-            (&mut p_off as *mut u64).cast(),
-            (&mut p_srt as *mut u64).cast(),
-            (&mut p_x as *mut u64).cast(),
-            (&mut p_mid31 as *mut u64).cast(),
-        ];
-        unsafe {
-            v31_gu.launch((8, 256, 1), (128, 1, 1), 0, backend.raw_stream(), &mut gu31_args).unwrap();
-        }
-        let mut dn31_args: [*mut c_void; 9] = [
-            (&mut p_du8 as *mut u64).cast(),
-            (&mut p_dsc as *mut u64).cast(),
-            (&mut p_dts as *mut u64).cast(),
-            (&mut p_cnt as *mut u64).cast(),
-            (&mut p_off as *mut u64).cast(),
-            (&mut p_srt as *mut u64).cast(),
-            (&mut p_tw as *mut u64).cast(),
-            (&mut p_mid31 as *mut u64).cast(),
-            (&mut p_out31 as *mut u64).cast(),
-        ];
-        unsafe {
-            v31_dn.launch((32, 256, 1), (128, 1, 1), 0, backend.raw_stream(), &mut dn31_args).unwrap();
-        }
-        backend.synchronize().unwrap();
-
-        let mut h_mid28 = vec![0u16; total_slots * 512];
-        let mut h_mid31 = vec![0u16; total_slots * 512];
-        d_mid_v28.copy_to_host(bytemuck::cast_slice_mut(&mut h_mid28)).unwrap();
-        d_mid_v31.copy_to_host(bytemuck::cast_slice_mut(&mut h_mid31)).unwrap();
-        let mut max_mid_diff = 0.0f32;
-        for (i, (&a, &b_val)) in h_mid28.iter().zip(h_mid31.iter()).enumerate() {
-            let fa = half::bf16::from_bits(a).to_f32();
-            let fb = half::bf16::from_bits(b_val).to_f32();
-            assert!(fb.is_finite(), "non-finite mid31 at {i}");
-            max_mid_diff = max_mid_diff.max((fa - fb).abs());
-        }
-        assert!(max_mid_diff <= 1e-4, "V31 gate_up max diff {max_mid_diff} > 1e-4");
-
-        let mut h_out28 = vec![0u16; total_slots * 2048];
-        let mut h_out31 = vec![0u16; total_slots * 2048];
-        d_out_v28.copy_to_host(bytemuck::cast_slice_mut(&mut h_out28)).unwrap();
-        d_out_v31.copy_to_host(bytemuck::cast_slice_mut(&mut h_out31)).unwrap();
-        let mut max_out_diff = 0.0f32;
-        for (i, (&a, &b_val)) in h_out28.iter().zip(h_out31.iter()).enumerate() {
-            let fa = half::bf16::from_bits(a).to_f32();
-            let fb = half::bf16::from_bits(b_val).to_f32();
-            assert!(fb.is_finite(), "non-finite out31 at {i}");
-            max_out_diff = max_out_diff.max((fa - fb).abs());
-        }
-        assert!(max_out_diff <= 1e-4, "V31 down max diff {max_out_diff} > 1e-4");
     }
 }
 

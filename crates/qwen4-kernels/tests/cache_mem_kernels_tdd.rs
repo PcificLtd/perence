@@ -135,7 +135,6 @@ mod gpu_cuda_tdd {
     use std::time::Instant;
 
     use half::bf16;
-    use qwen4_core::HardwareProfile;
     use qwen4_kernels::{
         ComputeBackend as _, CudaBackend, L2CachePolicy, L2PersistenceWindow,
     };
@@ -580,31 +579,33 @@ mod gpu_cuda_tdd {
             .get_function("ssm_conv_copy_all_layers_sm120")
             .expect("ssm_conv_copy_all_layers_sm120");
         let stream = backend.raw_stream();
-        let gb10 = HardwareProfile::gb10_spark();
+        let profile = backend.device_properties().hardware_profile();
 
         const REGION_BYTES: usize = 64 * 1024;
         let ssm_bytes = 16 * 1024 * 1024usize;
         let kv_bytes = 16 * 1024 * 1024usize;
         let aux_bytes = 4 * 1024 * 1024usize;
-        let thrash_bytes = 48 * 1024 * 1024usize;
+        let thrash_bytes = (profile.l2_cache_bytes * 3 / 2).max(48 << 20);
 
         let hc_unused = backend.alloc_device_bytes(8 * 1024 * 1024).unwrap();
         let ssm_buf = backend.alloc_device_bytes(ssm_bytes).unwrap();
         let kv_buf = backend.alloc_device_bytes(kv_bytes).unwrap();
         let aux_buf = backend.alloc_device_bytes(aux_bytes).unwrap();
         let thrash_buf = backend.alloc_device_bytes(thrash_bytes).unwrap();
-        let sink = backend.alloc_device_bytes(REGION_BYTES).unwrap();
+        let sink = backend.alloc_device_bytes(thrash_bytes).unwrap();
 
-        let mut mapped = backend.alloc_pinned_mapped_bytes(64 * 1024).unwrap();
         let thrash_regions = thrash_bytes / REGION_BYTES;
-        let thrash_base_off = 32 * 1024usize;
+        let thrash_base_off = (ssm_bytes / REGION_BYTES) * 20;
+        let mut mapped = backend
+            .alloc_pinned_mapped_bytes(thrash_base_off + thrash_regions * 20)
+            .unwrap();
         {
             let buf = mapped.as_mut_slice();
             let dst_off = thrash_base_off + thrash_regions * 8;
             let len_off = dst_off + thrash_regions * 8;
             for r in 0..thrash_regions {
                 let s = thrash_buf.device_ptr() + (r * REGION_BYTES) as u64;
-                let d = sink.device_ptr();
+                let d = sink.device_ptr() + (r * REGION_BYTES) as u64;
                 buf[thrash_base_off + r * 8..thrash_base_off + r * 8 + 8]
                     .copy_from_slice(&s.to_le_bytes());
                 buf[dst_off + r * 8..dst_off + r * 8 + 8].copy_from_slice(&d.to_le_bytes());
@@ -632,7 +633,7 @@ mod gpu_cuda_tdd {
                 let buf = mapped.as_mut_slice();
                 for r in 0..n_reg {
                     let s = src_ptr + (r * REGION_BYTES) as u64;
-                    let d = sink.device_ptr();
+                    let d = sink.device_ptr() + (r * REGION_BYTES) as u64;
                     buf[r * 8..r * 8 + 8].copy_from_slice(&s.to_le_bytes());
                     buf[dst_off + r * 8..dst_off + r * 8 + 8].copy_from_slice(&d.to_le_bytes());
                     buf[len_off + r * 4..len_off + r * 4 + 4]
@@ -689,8 +690,8 @@ mod gpu_cuda_tdd {
                 launch_target();
             }
             backend.synchronize().unwrap();
-            let mut total_ms = 0.0f64;
-            const REPS: usize = 16;
+            const REPS: usize = 51;
+            let mut samples = Vec::with_capacity(REPS);
             for _ in 0..REPS {
                 if do_thrash {
                     launch_thrash();
@@ -704,10 +705,11 @@ mod gpu_cuda_tdd {
                     assert_eq!((raw.event_sync)(ev_end), 0);
                     let mut ms = 0.0f32;
                     assert_eq!((raw.event_elapsed_ms)(&mut ms, ev_start, ev_end), 0);
-                    total_ms += ms as f64;
+                    samples.push(ms as f64);
                 }
             }
-            total_ms / REPS as f64
+            samples.sort_unstable_by(f64::total_cmp);
+            samples[REPS / 2]
         };
 
         backend.reset_stream_l2_persist_window().unwrap();
@@ -738,12 +740,12 @@ mod gpu_cuda_tdd {
         let aux_normal_ms =
             measure_under_thrash(aux_buf.device_ptr(), aux_bytes, false, &mut mapped);
 
-        let ssm_win = L2PersistenceWindow::for_profile(&gb10, ssm_buf.device_ptr(), ssm_bytes, 1.0);
+        let ssm_win = L2PersistenceWindow::for_profile(&profile, ssm_buf.device_ptr(), ssm_bytes, 1.0);
         assert_eq!(ssm_win.miss_prop, L2CachePolicy::Normal);
         backend.set_stream_l2_window(ssm_win).unwrap();
         let ssm_fixed_ms = measure_under_thrash(ssm_buf.device_ptr(), ssm_bytes, true, &mut mapped);
 
-        let kv_win = L2PersistenceWindow::for_profile(&gb10, kv_buf.device_ptr(), kv_bytes, 1.0);
+        let kv_win = L2PersistenceWindow::for_profile(&profile, kv_buf.device_ptr(), kv_bytes, 1.0);
         assert_eq!(kv_win.miss_prop, L2CachePolicy::Normal);
         backend.set_stream_l2_window(kv_win).unwrap();
         let kv_fixed_ms = measure_under_thrash(kv_buf.device_ptr(), kv_bytes, true, &mut mapped);
@@ -754,7 +756,7 @@ mod gpu_cuda_tdd {
             assert_eq!((raw.event_destroy)(ev_end), 0);
         }
         eprintln!(
-            "[BENCH_ITEM_B] 48MiB-thrash 16MiB SSM: unpinned={:.3}ms, pre-fix(8MiB hc EvictFirst)={:.3}ms, post-fix(16MiB SSM Normal)={:.3}ms ({:.2}x vs buggy) | 16MiB KV: unpinned={:.3}ms, pre-fix={:.3}ms, post-fix(16MiB KV Normal)={:.3}ms ({:.2}x vs buggy) | 4MiB non-pinned aux: EvictFirst={:.3}ms vs Normal={:.3}ms ({:.2}x)",
+            "[BENCH_ITEM_B] {thrash_bytes}B-thrash 16MiB SSM: unpinned={:.3}ms, pre-fix(8MiB hc EvictFirst)={:.3}ms, post-fix(16MiB SSM Normal)={:.3}ms ({:.2}x vs buggy) | 16MiB KV: unpinned={:.3}ms, pre-fix={:.3}ms, post-fix(16MiB KV Normal)={:.3}ms ({:.2}x vs buggy) | 4MiB non-pinned aux: EvictFirst={:.3}ms vs Normal={:.3}ms ({:.2}x)",
             ssm_unpinned_ms,
             ssm_buggy_ms,
             ssm_fixed_ms,
@@ -769,11 +771,11 @@ mod gpu_cuda_tdd {
         );
         assert!(
             ssm_fixed_ms < ssm_buggy_ms,
-            "pinned 16 MiB SSM ({ssm_fixed_ms:.3} ms) must beat pre-fix EvictFirst ({ssm_buggy_ms:.3} ms) under 48 MiB L2 thrash"
+            "pinned 16 MiB SSM ({ssm_fixed_ms:.3} ms) must beat pre-fix EvictFirst ({ssm_buggy_ms:.3} ms) under {thrash_bytes} bytes of L2 thrash"
         );
         assert!(
             kv_fixed_ms < kv_buggy_ms,
-            "pinned 16 MiB KV ({kv_fixed_ms:.3} ms) must beat pre-fix EvictFirst ({kv_buggy_ms:.3} ms) under 48 MiB L2 thrash"
+            "pinned 16 MiB KV ({kv_fixed_ms:.3} ms) must beat pre-fix EvictFirst ({kv_buggy_ms:.3} ms) under {thrash_bytes} bytes of L2 thrash"
         );
     }
 
@@ -891,17 +893,13 @@ mod gpu_cuda_tdd {
     }
 
     #[test]
-    fn gpu_qsa_pooled_k_bf16_pack_unpack_exact_on_gb10() {
+    fn gpu_qsa_pooled_k_bf16_pack_unpack_preserves_strided_layers() {
         let backend = CudaBackend::new(0).expect("cuda device 0");
         let module = backend
             .load_cubin_module(compile_sm120_cubin(&backend))
             .expect("load cubin");
-        let pack_fn = module
-            .get_function("qsa_pooled_k_f32_to_bf16_sm120")
-            .expect("qsa_pooled_k_f32_to_bf16_sm120");
-        let unpack_fn = module
-            .get_function("qsa_pooled_k_bf16_to_f32_sm120")
-            .expect("qsa_pooled_k_bf16_to_f32_sm120");
+        let pack = module.get_function("f32_to_bf16_vec").unwrap();
+        let raw = RawCudaMem::load();
         let stream = backend.raw_stream();
 
         const NUM_LAYERS: usize = 10;
@@ -928,47 +926,29 @@ mod gpu_cuda_tdd {
         let dev_bf16 = backend
             .alloc_device_bytes_raw(NUM_LAYERS * VALID_BLOCKS * DIM * 2)
             .unwrap();
-        let dev_dst = backend
-            .alloc_device_bytes(host_src.len() * 4)
-            .unwrap();
-
-        let grid_x = ((VALID_BLOCKS * DIM) as u32).div_ceil(256).clamp(1, 1024);
+        let dev_dst = backend.alloc_device_bytes(host_src.len() * 2).unwrap();
+        let cols = VALID_BLOCKS * DIM;
         let run_pack = || {
-            let mut p_src = dev_src.device_ptr();
-            let mut p_dst = dev_bf16.device_ptr();
-            let mut nl = NUM_LAYERS as i32;
-            let mut stride_b = MAX_BLOCKS as i32;
-            let mut vb = VALID_BLOCKS as i32;
-            unsafe {
-                let mut args: [*mut c_void; 5] = [
-                    (&mut p_src as *mut u64).cast(),
-                    (&mut p_dst as *mut u64).cast(),
-                    (&mut nl as *mut i32).cast(),
-                    (&mut stride_b as *mut i32).cast(),
-                    (&mut vb as *mut i32).cast(),
+            for layer in 0..NUM_LAYERS {
+                let mut src = dev_src.device_ptr() + (layer * MAX_BLOCKS * DIM * 4) as u64;
+                let mut dst = dev_bf16.device_ptr() + (layer * cols * 2) as u64;
+                let mut size = cols as i32;
+                let mut args = [
+                    (&mut src as *mut u64).cast(),
+                    (&mut dst as *mut u64).cast(),
+                    (&mut size as *mut i32).cast(),
                 ];
-                pack_fn
-                    .launch((grid_x, NUM_LAYERS as u32, 1), (256, 1, 1), 0, stream, &mut args)
-                    .unwrap();
+                unsafe {
+                    pack.launch(((cols as u32).div_ceil(256), 1, 1), (256, 1, 1), 0, stream, &mut args)
+                        .unwrap();
+                }
             }
         };
         let run_unpack = || {
-            let mut p_src = dev_bf16.device_ptr();
-            let mut p_dst = dev_dst.device_ptr();
-            let mut nl = NUM_LAYERS as i32;
-            let mut stride_b = MAX_BLOCKS as i32;
-            let mut vb = VALID_BLOCKS as i32;
-            unsafe {
-                let mut args: [*mut c_void; 5] = [
-                    (&mut p_src as *mut u64).cast(),
-                    (&mut p_dst as *mut u64).cast(),
-                    (&mut nl as *mut i32).cast(),
-                    (&mut stride_b as *mut i32).cast(),
-                    (&mut vb as *mut i32).cast(),
-                ];
-                unpack_fn
-                    .launch((grid_x, NUM_LAYERS as u32, 1), (256, 1, 1), 0, stream, &mut args)
-                    .unwrap();
+            for layer in 0..NUM_LAYERS {
+                let src = dev_bf16.device_ptr() + (layer * cols * 2) as u64;
+                let dst = dev_dst.device_ptr() + (layer * MAX_BLOCKS * DIM * 2) as u64;
+                assert_eq!(unsafe { (raw.dtod_async)(dst, src, cols * 2, stream) }, 0);
             }
         };
 
@@ -976,14 +956,14 @@ mod gpu_cuda_tdd {
         run_unpack();
         backend.synchronize().unwrap();
 
-        let mut got_bytes = vec![0u8; host_src.len() * 4];
+        let mut got_bytes = vec![0u8; host_src.len() * 2];
         dev_dst.copy_to_host(&mut got_bytes).unwrap();
         let got_f32: Vec<f32> = got_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .chunks_exact(2)
+            .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect();
         for l in 0..NUM_LAYERS {
-            for b in 0..VALID_BLOCKS {
+            for b in 0..MAX_BLOCKS {
                 for d in 0..DIM {
                     let idx = (l * MAX_BLOCKS + b) * DIM + d;
                     let expected = bf16::from_f32(host_src[idx]).to_f32();

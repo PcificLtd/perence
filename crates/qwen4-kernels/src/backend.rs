@@ -1293,6 +1293,19 @@ mod cuda_impl {
     }
 
     impl CudaDriverApi {
+        fn finish_default_stream(&self) -> Result<()> {
+            check_cu("cuStreamSynchronize", unsafe {
+                (self.cu_stream_synchronize)(std::ptr::null_mut())
+            })
+        }
+
+        fn upload(&self, ptr: CuDevicePtr, src: &[u8]) -> Result<()> {
+            check_cu("cuMemcpyHtoD_v2", unsafe {
+                (self.cu_memcpy_htod)(ptr, src.as_ptr().cast(), src.len())
+            })?;
+            self.finish_default_stream()
+        }
+
         fn load() -> Result<Self> {
             let guard = DlHandleGuard(open_any_library(&["libcuda.so.1", "libcuda.so"])?);
             let lib = guard.0;
@@ -2072,9 +2085,7 @@ mod cuda_impl {
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            check_cu("cuMemcpyHtoD_v2", unsafe {
-                (self.driver.cu_memcpy_htod)(self.ptr, src.as_ptr().cast(), src.len())
-            })
+            self.driver.upload(self.ptr, src)
         }
 
         pub fn copy_from_host_at(&mut self, dst_offset: usize, src: &[u8]) -> Result<()> {
@@ -2094,13 +2105,7 @@ mod cuda_impl {
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            check_cu("cuMemcpyHtoD_v2", unsafe {
-                (self.driver.cu_memcpy_htod)(
-                    self.ptr + dst_offset as u64,
-                    src.as_ptr().cast(),
-                    src.len(),
-                )
-            })
+            self.driver.upload(self.ptr + dst_offset as u64, src)
         }
 
         pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<()> {
@@ -3889,13 +3894,7 @@ mod cuda_impl {
                 return Ok(());
             }
             self.make_current()?;
-            check_cu("cuMemcpyHtoD_v2", unsafe {
-                (self.driver.cu_memcpy_htod)(
-                    dst_base_ptr + dst_offset as u64,
-                    src.as_ptr().cast(),
-                    src.len(),
-                )
-            })
+            self.driver.upload(dst_base_ptr + dst_offset as u64, src)
         }
 
         pub fn alloc_device_bytes(&self, bytes: usize) -> Result<DeviceBuffer> {
@@ -3915,7 +3914,9 @@ mod cuda_impl {
             })?;
             if let Err(err) = check_cu("cuMemsetD8_v2", unsafe {
                 (self.driver.cu_memset_d8)(ptr, 0, bytes)
-            }) {
+            })
+            .and_then(|()| self.driver.finish_default_stream())
+            {
                 unsafe {
                     let _ = (self.driver.cu_mem_free)(ptr);
                 }

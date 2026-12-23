@@ -95,11 +95,11 @@ __device__ __forceinline__ void cp_async_16b(void* smem_ptr, const void* gmem_pt
 }
 
 __device__ __forceinline__ void cp_async_16b_l2_256b(void* smem_ptr, const void* gmem_ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ != 1210)
     const uint32_t s = smem_u32_addr(smem_ptr);
     asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(s), "l"(gmem_ptr));
 #else
-    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+    cp_async_16b(smem_ptr, gmem_ptr);
 #endif
 }
 

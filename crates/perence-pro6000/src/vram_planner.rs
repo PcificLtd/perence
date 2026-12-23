@@ -2,7 +2,10 @@ use qwen4_core::{
     DEFAULT_PAGE_SIZE, FULL_HEAD_DIM, KvCacheDType, NUM_FULL_ATTENTION_LAYERS, NUM_KV_HEADS,
     Qwen4Config,
 };
-use qwen4_server::gpu_engine::{qsa_indexer_cache_bytes_bf16, qsa_indexer_cache_bytes_fp8};
+use qwen4_server::gpu_engine::{
+    QSA_BLOCK_TOKENS, qsa_indexer_cache_bytes_bf16, qsa_indexer_cache_bytes_fp8_chunked,
+    qsa_score_scratch_rows_for_ctx_and_vram,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -13,8 +16,6 @@ pub const ELASTIC_VMM_GRANULARITY_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_VRAM_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const DFLASH2_RING_BYTES_PER_SLOT: usize = 10 * 1024 * 1024;
 pub const VISION_1080P_SCRATCH_BYTES: usize = 512 * 1024 * 1024;
-pub const QSA_SCORE_SCRATCH_MAX_BYTES: usize = 3 * 1024 * 1024 * 1024;
-const QSA_BLOCK_TOKENS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextPreset {
@@ -138,24 +139,42 @@ pub fn kv_bytes_per_token(kv_dtype: KvCacheDType) -> usize {
 }
 
 pub fn qsa_indexer_cache_bytes(max_seq_len: usize, bf16_cache: bool) -> usize {
+    indexer_bytes(max_seq_len, bf16_cache, crate::PRO6000_PREFILL_CHUNK)
+}
+
+fn indexer_bytes(max_seq_len: usize, bf16_cache: bool, chunk: usize) -> usize {
     if bf16_cache {
         let aligned_tokens = max_seq_len.div_ceil(QSA_BLOCK_TOKENS) * QSA_BLOCK_TOKENS;
         qsa_indexer_cache_bytes_bf16(aligned_tokens)
     } else {
-        qsa_indexer_cache_bytes_fp8(max_seq_len, ELASTIC_VMM_GRANULARITY_BYTES)
+        qsa_indexer_cache_bytes_fp8_chunked(
+            max_seq_len,
+            chunk,
+            ELASTIC_VMM_GRANULARITY_BYTES,
+        )
     }
 }
 
 pub fn qsa_score_scratch_bytes(sm_count: usize, max_seq_len: usize) -> usize {
+    score_bytes(sm_count, max_seq_len, crate::RTX_PRO_6000_TOTAL_VRAM_BYTES)
+}
+
+fn score_bytes(sm_count: usize, max_seq_len: usize, capacity: usize) -> usize {
     let blocks = max_seq_len.div_ceil(QSA_BLOCK_TOKENS);
-    let score_grid = (2 * sm_count).clamp(1, 2 * crate::RTX_PRO_6000_SM_COUNT);
-    let ideal_rows = score_grid.saturating_mul(8);
-    let row_bytes = blocks.max(1).saturating_mul(4);
-    let cap_rows = (QSA_SCORE_SCRATCH_MAX_BYTES / row_bytes).max(score_grid);
-    ideal_rows.min(cap_rows).saturating_mul(row_bytes)
+    qsa_score_scratch_rows_for_ctx_and_vram(sm_count, blocks, capacity)
+        .saturating_mul(blocks)
+        .saturating_mul(size_of::<f32>())
 }
 
 pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, VramPlanError> {
+    plan_for_indexer(req, req.max_seq_len, crate::PRO6000_PREFILL_CHUNK)
+}
+
+pub fn plan_for_indexer(
+    req: Pro6000VramRequest,
+    qsa_tokens: usize,
+    chunk: usize,
+) -> Result<Pro6000VramPlan, VramPlanError> {
     if !(MIN_CONTEXT_TOKENS..=MAX_CONTEXT_TOKENS).contains(&req.max_seq_len) {
         return Err(VramPlanError::UnsupportedContext(req.max_seq_len));
     }
@@ -173,10 +192,11 @@ pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, Vra
             headroom_bytes,
         })?;
 
-    let qsa_covered_tokens = req.max_seq_len;
-    let qsa_indexer_bytes = qsa_indexer_cache_bytes(qsa_covered_tokens, req.qsa_bf16_cache);
+    let single_stream = req.kv_dtype == KvCacheDType::BF16;
+    let qsa_covered_tokens = if single_stream { 0 } else { req.max_seq_len.min(qsa_tokens) };
+    let qsa_indexer_bytes = indexer_bytes(qsa_covered_tokens, req.qsa_bf16_cache, chunk);
     let qsa_score_scratch_bytes =
-        qsa_score_scratch_bytes(crate::RTX_PRO_6000_SM_COUNT, qsa_covered_tokens);
+        score_bytes(crate::RTX_PRO_6000_SM_COUNT, qsa_covered_tokens, req.total_vram_bytes);
     let vision_max_pixels = if req.enable_vision {
         crate::PRO6000_VISION_1080P_MAX_PIXELS
     } else {
@@ -192,7 +212,7 @@ pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, Vra
     let ssm_per_slot = cfg.ssm_state_bytes_per_slot() + cfg.conv_state_bytes_per_slot();
     let page_bytes = kv_page_bytes(req.kv_dtype);
     let min_pages_for_one_context = req.max_seq_len.div_ceil(DEFAULT_PAGE_SIZE);
-    let mut max_concurrent_slots = req.max_concurrent_slots;
+    let mut max_concurrent_slots = if single_stream { 1 } else { req.max_concurrent_slots };
 
     let (ssm_pool_bytes, dflash2_ring_pool_bytes, kv_pages, kv_pool_bytes) = loop {
         let ssm_bytes = max_concurrent_slots * ssm_per_slot;
@@ -205,7 +225,13 @@ pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, Vra
         if let Some(kv_budget) = available.checked_sub(fixed) {
             let pages = kv_budget / page_bytes;
             if pages >= min_pages_for_one_context {
-                let raw_kv_bytes = pages * page_bytes;
+                let raw_kv_bytes = if single_stream {
+                    (min_pages_for_one_context * page_bytes)
+                        .next_multiple_of(ELASTIC_VMM_GRANULARITY_BYTES)
+                        .min(kv_budget)
+                } else {
+                    pages * page_bytes
+                };
                 let aligned_kv_bytes =
                     (raw_kv_bytes / ELASTIC_VMM_GRANULARITY_BYTES) * ELASTIC_VMM_GRANULARITY_BYTES;
                 let usable_pages = aligned_kv_bytes / page_bytes;
@@ -262,7 +288,7 @@ pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, Vra
     Ok(Pro6000VramPlan {
         max_seq_len: req.max_seq_len,
         kv_dtype: req.kv_dtype,
-        unified_paged_kv_only: true,
+        unified_paged_kv_only: !single_stream,
         duplicate_single_stream_kv_bytes: 0,
         max_concurrent_slots,
         kv_pages,

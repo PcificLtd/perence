@@ -408,12 +408,12 @@ fn quantize_row_v26(x: &[f32], packed: &mut [u8], scales: &mut [u8]) -> f32 {
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let g = amax * INV_GS;
     let inv_g = if g > 0.0 { 1.0 / g } else { 0.0 };
-    for (blk, chunk) in x.chunks_exact(16).enumerate() {
+    for (blk, chunk) in x.as_chunks::<16>().0.iter().enumerate() {
         let bmax = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let sc = encode_fp8_e4m3((bmax * INV_6) * inv_g);
         let eff = decode_fp8_e4m3(sc) * g;
         let inv_eff = if eff > 1e-30 { 1.0 / eff } else { 0.0 };
-        for (j, pair) in chunk.chunks_exact(2).enumerate() {
+        for (j, pair) in chunk.as_chunks::<2>().0.iter().enumerate() {
             let lo = encode_nvfp4_e2m1(pair[0] * inv_eff) & 0xF;
             let hi = encode_nvfp4_e2m1(pair[1] * inv_eff) & 0xF;
             packed[blk * 8 + j] = lo | (hi << 4);
@@ -789,8 +789,8 @@ fn v26_tile_plan_covers_every_routed_row_exactly_once_without_host_sync() {
     for (e, s, end) in tile_rows(&g, &off) {
         assert!(g.counts[e] > 0, "tile owner has rows");
         assert!(end > s && end - s <= BM);
-        for idx in s..end {
-            let ts = g.sorted[idx] as usize;
+        for &entry in &g.sorted[s..end] {
+            let ts = entry as usize;
             assert_eq!(ids[ts] as usize, e, "row routed to the tile's expert");
             seen[ts] += 1;
         }

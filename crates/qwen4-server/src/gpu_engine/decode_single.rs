@@ -4,9 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
-use qwen4_cache::{
-    FrozenToolState, ToolStateKey,
-};
+use qwen4_cache::ToolStateKey;
 use qwen4_core::{
     FULL_ATTENTION_INTERVAL, HIDDEN_SIZE, KvCacheDType, NUM_LAYERS, VOCAB_SIZE,
 };
@@ -1987,7 +1985,7 @@ impl LiveQwen4Engine {
         });
         let use_qsa_graph = use_qsa_sparse_decode
             && self.kernels.has_v35_qsa_fp8_graph_decode()
-            && self.wave3c.qsa.as_ref().is_some_and(|q| q.fp8_cache);
+            && self.wave3c.qsa.is_some();
         if use_qsa_sparse_decode && !use_qsa_graph {
             return false;
         }
@@ -2048,7 +2046,7 @@ impl LiveQwen4Engine {
         }
         let use_qsa_graph = use_qsa_sparse_decode
             && self.kernels.has_v35_qsa_fp8_graph_decode()
-            && self.wave3c.qsa.as_ref().is_some_and(|q| q.fp8_cache);
+            && self.wave3c.qsa.is_some();
         let bank = self.active_ssm_bank & 1;
         let use_long_ctx_gqa = !use_qsa_graph
             && should_use_long_ctx_gqa_shared_decode(
@@ -2121,7 +2119,7 @@ impl LiveQwen4Engine {
         }
         let use_qsa_graph = use_qsa_sparse_decode
             && self.kernels.has_v35_qsa_fp8_graph_decode()
-            && self.wave3c.qsa.as_ref().is_some_and(|q| q.fp8_cache)
+            && self.wave3c.qsa.is_some()
             && rope_positions.first().copied() == Some(start_pos);
         let mode = if use_qsa_sparse_decode && !use_qsa_graph {
             DecodeGraphMode::Eager
@@ -2558,7 +2556,7 @@ impl LiveQwen4Engine {
         input: &GenerateInput,
         ext: &GenerateRequestExt,
         (publish_trace, force_dflash2_prefill): (bool, bool),
-        yield_gate: Option<&mut dyn FnMut(usize) -> bool>,
+        yield_gate: super::YieldGate<'_>,
         mut on_token: F,
     ) -> Result<GenerateSummary>
     where
@@ -2627,6 +2625,9 @@ impl LiveQwen4Engine {
         self.release_stale_device_images();
         let mut summary = result?;
         stored?;
+        if self.single_yield.is_some() && generated.is_empty() {
+            return Ok(summary);
+        }
         summary.reasoning_tokens = count_reasoning_tokens(
             &input.prompt_tokens,
             &generated,
@@ -2698,15 +2699,15 @@ impl LiveQwen4Engine {
 
     pub(in crate::gpu_engine) fn try_yield_single_stream(
         &mut self,
-        yield_gate: &mut Option<&mut dyn FnMut(usize) -> bool>,
+        yield_gate: &mut super::YieldGate<'_>,
         prompt_len: usize,
         generated: usize,
     ) -> bool {
-        let Some(gate) = yield_gate.as_deref_mut() else {
+        let Some(gate) = yield_gate.as_mut() else {
             return false;
         };
         let kv_rows = self.cur_pos as usize;
-        if !single_stream_can_yield(kv_rows, prompt_len, generated) || !gate(generated) {
+        if !single_stream_can_yield(kv_rows, prompt_len, generated) || (gate.reserve)(generated).is_none() {
             return false;
         }
         self.single_yield = Some(LiveSingleYield {
@@ -3030,7 +3031,11 @@ impl LiveQwen4Engine {
         let best_static_or_radix = [static_prefix_state, radix_prefix_state, draft_prefix_state]
             .into_iter()
             .flatten()
-            .max_by_key(|st| st.header().prompt_token_len);
+            .max_by_key(|st| st.header().prompt_token_len)
+            .map(SessionRestore::Snapshot);
+        if prefill_cancelled(self.single_stop.as_ref()) {
+            bail!("request cancelled before prefix restore");
+        }
         let source = select_prefix_source(
             matched_state.as_ref().map(|st| st.header().prompt_token_len),
             session_state.as_ref().map(|st| st.header().prompt_token_len),
@@ -3044,7 +3049,7 @@ impl LiveQwen4Engine {
             .as_ref()
             .is_some_and(|st| st.header().prompt_token_len > source_depth);
         let mut session_cache_reused_tokens = 0usize;
-        let mut restored_state: Option<Arc<FrozenToolState>> = None;
+        let mut restored_state = None;
         let mut ring_id: Option<Dflash2RingId> = None;
         let best_snapshot_depth = source_depth.max(
             best_static_or_radix
@@ -3054,6 +3059,9 @@ impl LiveQwen4Engine {
         let live_single_hit = live_single_hit.filter(|&depth| depth >= best_snapshot_depth);
         self.live_single_prefix = None;
         let used_live_single_prefix = live_single_hit.is_some();
+        let session_state = session_state.filter(|_| {
+            !used_live_single_prefix && !use_static_prefix && matches!(source, PrefixSource::Session(_))
+        });
         let mut start = if let Some(live_depth) = live_single_hit {
             session_cache_reused_tokens = live_depth;
             if self.wave3c.qsa.as_ref().is_some_and(|q| q.valid_len < live_depth) {
@@ -3097,7 +3105,7 @@ impl LiveQwen4Engine {
                     state_restore_ms = rest_us as f64 / 1000.0;
                     prefill_breakdown.restore_us = rest_us;
                     session_cache_reused_tokens = depth;
-                    restored_state = Some(Arc::new(state));
+                    restored_state = mtp_active.then_some(state);
                     ring_id = session.and_then(|sp| {
                         dflash2_session_ring_id(
                             sp.contract.as_ref(),
@@ -3125,7 +3133,7 @@ impl LiveQwen4Engine {
             let slen = state.header().prompt_token_len;
             if self.vram_state_clean_key.as_ref() == Some(&key) && self.cur_pos == slen as i32 {
                 prefix_reused_tokens = slen;
-                restored_state = Some(state);
+                restored_state = Some(SessionRestore::Snapshot(state));
                 ring_id = Some(dflash2_tool_bank_ring_id(&input.prompt_tokens[..slen]));
                 slen
             } else {
@@ -3136,7 +3144,7 @@ impl LiveQwen4Engine {
                         state_restore_ms = rest_us as f64 / 1000.0;
                         prefill_breakdown.restore_us = rest_us;
                         prefix_reused_tokens = slen;
-                        restored_state = Some(state);
+                        restored_state = Some(SessionRestore::Snapshot(state));
                         ring_id = Some(dflash2_tool_bank_ring_id(&input.prompt_tokens[..slen]));
                         slen
                     }
@@ -3159,6 +3167,7 @@ impl LiveQwen4Engine {
 
         self.vram_state_clean_key = None;
         self.live_single_prefix = None;
+        check_snapshot_upload(self.single_stop.as_ref())?;
         let need_speculative = should_run_speculative_prefill(input.max_tokens);
         let need_dflash2_prefill = need_speculative || force_dflash2_prefill;
         if need_dflash2_prefill {
@@ -3293,6 +3302,23 @@ impl LiveQwen4Engine {
             _ => None,
         };
         let split_saved = checkpoint_split.is_some();
+        if self.hardware_profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+            && is_generic_session
+            && ext.generic_run_id.is_none()
+            && matches!(static_prefix_policy, Some((_, _, true)))
+            && !self.scrub_vram_on_release
+            && input.images.is_empty()
+            && restored_start == 0
+            && static_prefix_split.is_none()
+            && lcp_prefix_split.is_none()
+            && let Some(depth) = checkpoint_split
+            && let Some(page) = document_checkpoint(&input.prompt_tokens[..depth], |t| {
+                self.tokenizer.decode_single_token_bytes(t).is_some_and(|b| b.ends_with(b"\n\n"))
+            })
+        {
+            checkpoint_split = None;
+            lcp_prefix_split = Some(page);
+        }
         self.ensure_prompt_vmm_mapped(prompt_len)?;
         let prefill_events = TimedEvents::new(&self.mem_ops, 2).ok();
         if let Some(events) = &prefill_events {
@@ -3463,6 +3489,39 @@ impl LiveQwen4Engine {
             }
 
             start = end;
+            if let Some(slot) = prefill_yield_slot(
+                &mut yield_gate,
+                start,
+                prompt_len,
+                lcp_prefix_split.is_some(),
+                run_mtp_prefill,
+                self.single_stop.as_ref(),
+                || self.backend.synchronize().map_err(Into::into),
+            )? {
+                return Ok(self.handoff_single_prefill(BgPrefillCursor {
+                    slot,
+                    start,
+                    prompt_len,
+                    next_rope_pos: self.next_rope_pos,
+                    prefix_reused_tokens,
+                    session_cache_reused_tokens,
+                    state_restore_ms,
+                    prefill_breakdown,
+                    t_start,
+                    t_prefill_us: t_prefill.elapsed().as_micros() as u64,
+                    need_dflash2_prefill,
+                    static_prefix_split,
+                    checkpoint_split,
+                    req_seed,
+                    gpu_rng_step,
+                    mm_embeds_ptr,
+                    mm_slots_all,
+                    _mm_pinned_guards,
+                    vision_policy: VisionCachePolicy::for_request(ext),
+                    vision_keys: Vec::new(),
+                    vision_cache_hits: 0,
+                }));
+            }
         }
         drop(engram_pause);
         if let Some(events) = &prefill_events {
@@ -6268,7 +6327,8 @@ impl LiveQwen4Engine {
             };
 
         let gdn_rmsnorm_silu_gate_us =
-            if let Some(norm_fp16_fn) = k.gdn_rmsnorm_silu_gate_fp16_d128.as_ref() {
+            if let Some((norm_fp16_fn, warps)) = &k.gdn_gate_f16 {
+                let (grid, block) = gdn_half_gate_grid(*warps, b as u32);
                 Some(time_gpu_loop(&self.backend, WARMUP, ITERS, || {
                     let mut p_raw = s.attn_out.device_ptr();
                     let mut p_z = s.z_buf.device_ptr();
@@ -6287,8 +6347,8 @@ impl LiveQwen4Engine {
                         ];
                         launch_pdl_if_supported(
                             norm_fp16_fn,
-                            (32, b as u32, 1),
-                            (32, 1, 1),
+                            grid,
+                            block,
                             0,
                             stream,
                             ctx.use_pdl,

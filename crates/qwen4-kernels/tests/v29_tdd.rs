@@ -548,12 +548,12 @@ struct Nvfp4Rows {
 fn quantize_nvfp4(w: &[f32], cols: usize) -> Nvfp4Rows {
     let mut packed = vec![0u8; w.len() / 2];
     let mut scales = vec![0u8; w.len() / 16];
-    for (blk, chunk) in w.chunks_exact(16).enumerate() {
+    for (blk, chunk) in w.as_chunks::<16>().0.iter().enumerate() {
         let amax = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let sc = encode_fp8_e4m3(amax / 6.0);
         let s = decode_fp8_e4m3(sc);
         let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
-        for (j, pair) in chunk.chunks_exact(2).enumerate() {
+        for (j, pair) in chunk.as_chunks::<2>().0.iter().enumerate() {
             let lo = encode_nvfp4_e2m1(pair[0] * inv) & 0xF;
             let hi = encode_nvfp4_e2m1(pair[1] * inv) & 0xF;
             packed[blk * 8 + j] = lo | (hi << 4);

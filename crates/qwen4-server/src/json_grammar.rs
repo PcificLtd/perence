@@ -602,7 +602,7 @@ fn is_json_literal_or_exp_fragment(s: &[u8]) -> bool {
         .position(|&b| !b.is_ascii_alphabetic())
         .unwrap_or(s.len());
     let word = &s[..word_len];
-    if matches!(
+    matches!(
         word,
         b"t" | b"tr"
             | b"tru"
@@ -635,10 +635,7 @@ fn is_json_literal_or_exp_fragment(s: &[u8]) -> bool {
             | b"ul"
             | b"ull"
             | b"ll"
-    ) {
-        return true;
-    }
-    false
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]

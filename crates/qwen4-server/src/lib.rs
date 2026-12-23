@@ -43,3 +43,39 @@ pub use tool_routing::{
     DEFAULT_TOOL_RELEASE, JsonFieldSpec, JsonFormattingStyle, JsonSchemaLookahead, JsonValueKind,
     RequestContract, RequestEnvelope, RequestPriority, RequestToolHint, SchemaHints, ToolId,
 };
+
+#[cfg(any(feature = "cuda", test))]
+fn find_cublas<T>(load: impl FnMut(&'static std::ffi::CStr) -> Option<T>) -> Option<T> {
+    [c"libcublas.so.13", c"libcublas.so.12", c"libcublas.so"]
+        .into_iter()
+        .find_map(load)
+}
+
+#[cfg(feature = "cuda")]
+fn open_cublas() -> Option<*mut std::ffi::c_void> {
+    find_cublas(|name| {
+        let lib = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY) };
+        (!lib.is_null()).then_some(lib)
+    })
+}
+
+#[cfg(test)]
+mod cublas_tests {
+    use super::find_cublas;
+
+    #[test]
+    fn shared_cublas_handle_uses_one_abi_on_mixed_cuda_hosts() {
+        let mut opened = Vec::new();
+        let available = [c"libcublas.so.12", c"libcublas.so.13"];
+        let chosen = find_cublas(|name| {
+            opened.push(name);
+            available.iter().position(|&lib| lib == name)
+        });
+        assert_eq!(chosen, Some(1));
+        assert_eq!(opened, [c"libcublas.so.13"]);
+        for supported in [c"libcublas.so.12", c"libcublas.so"] {
+            assert_eq!(find_cublas(|n| (n == supported).then_some(n)), Some(supported));
+        }
+        assert_eq!(find_cublas::<()>(|_| None), None);
+    }
+}

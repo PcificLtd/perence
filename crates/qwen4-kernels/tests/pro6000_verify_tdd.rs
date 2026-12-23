@@ -334,7 +334,9 @@ fn gdn_conv_tap(s0: f32, s1: f32, s2: f32, x: f32, w: &[bf16]) -> f32 {
 
 fn gdn_conv_step_ref(state: &mut [f32], conv_w: &[bf16], x: &[f32], y: &mut [f32]) {
     for (ch, (st, (&xv, yv))) in state
-        .chunks_exact_mut(3)
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
         .zip(x.iter().zip(y.iter_mut()))
         .enumerate()
     {

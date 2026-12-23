@@ -27,6 +27,9 @@ use super::boot_and_vmm::*;
 use super::moe_and_layers::*;
 use super::config_and_types::cuda_memcpy2d_abi::CuMemcpy2D;
 
+pub(in crate::gpu_engine) const CTRL_RING_FRAMES: usize = 16;
+pub(in crate::gpu_engine) const CTRL_FRAME_BYTES: usize = 128 * 1024;
+
 fn constrained_verify_batch(
     rows: &[DecodeRow<'_>],
     slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
@@ -79,7 +82,6 @@ impl LiveQwen4Engine {
             return Ok(());
         };
         let mut ingest = Vec::new();
-        let mut tap_rows = Vec::new();
         for (row, r) in rows.iter().enumerate() {
             let Some(pos) = r.kv_len.checked_sub(1) else {
                 continue;
@@ -93,21 +95,19 @@ impl LiveQwen4Engine {
             ) {
                 continue;
             }
-            tap_rows.push(row);
             ingest.push(SpecIngestRow {
                 ring_slot: r.slot as i32,
                 ring_pos: pos as i32,
                 tap_row: row,
             });
         }
-        let runs = super::coalesce_spec_ingest_runs(&tap_rows);
         for ing in &ingest {
             spec.dflash2_coverage[ing.ring_slot as usize].advance(ing.ring_pos as usize, 1);
         }
         let Some(spec) = pool.spec.as_ref() else {
             return Ok(());
         };
-        self.launch_spec_ingest(spec, &ingest, &runs)
+        self.launch_spec_ingest(spec, &ingest, None)
     }
 
     pub(in crate::gpu_engine) fn launch_concurrent_forward(
@@ -296,8 +296,6 @@ impl LiveQwen4Engine {
     }
 
     pub(in crate::gpu_engine) fn flush_mapped_ctrl_slices(&mut self, stream: *mut c_void) -> Result<()> {
-        const CTRL_RING_FRAMES: usize = 16;
-        const CTRL_FRAME_BYTES: usize = 128 * 1024;
         if self.ctrl_packer.is_empty() {
             return Ok(());
         }
@@ -347,8 +345,6 @@ impl LiveQwen4Engine {
         bytes: &[u8],
         stream: *mut c_void,
     ) -> Result<()> {
-        const CTRL_RING_FRAMES: usize = 16;
-        const CTRL_FRAME_BYTES: usize = 128 * 1024;
         if bytes.is_empty() {
             return Ok(());
         }
@@ -382,6 +378,15 @@ impl LiveQwen4Engine {
         pool: &mut ConcurrentGpuPool,
         rows: &[DecodeRow<'_>],
     ) -> Result<()> {
+        self.stage_decode_tables(pool, rows, rows.len())
+    }
+
+    fn stage_decode_tables(
+        &mut self,
+        pool: &mut ConcurrentGpuPool,
+        rows: &[DecodeRow<'_>],
+        run: usize,
+    ) -> Result<()> {
         use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
         for r in rows {
             if r.page_table.len() > pool.max_pages_per_seq {
@@ -397,72 +402,6 @@ impl LiveQwen4Engine {
             self.ctrl_packer.is_empty(),
             "ctrl_packer must be flushed before staging concurrent slot tables"
         );
-        let stream = self.backend.raw_stream();
-        let slots: Vec<(usize, u8)> =
-            rows.iter().map(|r| (r.slot, pool.slot_ssm_bank(r.slot))).collect();
-        let slots_changed = pool.row_slots != slots;
-        let mut updated_tables: Vec<(usize, Vec<u32>)> = Vec::new();
-        let upload_res: Result<()> = (|| {
-            if slots_changed {
-                let mut ssm_tbl =
-                    Vec::with_capacity(CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8);
-                let mut conv_tbl = Vec::with_capacity(ssm_tbl.capacity());
-                for lin in 0..CONCURRENT_GDN_LAYERS {
-                    for row in 0..MAX_CONCURRENT_SLOTS {
-                        let (ssm, conv) = slots.get(row).map_or(
-                            (
-                                pool.dummy_ssm_layer.device_ptr(),
-                                pool.dummy_conv_layer.device_ptr(),
-                            ),
-                            |&(slot, _)| {
-                                (
-                                    pool.slot_ssm_bank_ptrs(slot, lin).0,
-                                    pool.slot_conv_ptr(slot, lin),
-                                )
-                            },
-                        );
-                        ssm_tbl.extend_from_slice(&ssm.to_le_bytes());
-                        conv_tbl.extend_from_slice(&conv.to_le_bytes());
-                    }
-                }
-                self.push_mapped_ctrl_slice(
-                    pool.ssm_ptr_tables.device_ptr(),
-                    &ssm_tbl,
-                    stream,
-                )?;
-                self.push_mapped_ctrl_slice(
-                    pool.conv_ptr_tables.device_ptr(),
-                    &conv_tbl,
-                    stream,
-                )?;
-            }
-            for (row, r) in rows.iter().enumerate() {
-                let unchanged = pool
-                    .row_tables
-                    .get(row)
-                    .is_some_and(|existing| existing.as_slice() == r.page_table);
-                if !unchanged {
-                    let bytes: Vec<u8> =
-                        r.page_table.iter().flat_map(|p| p.to_le_bytes()).collect();
-                    self.push_mapped_ctrl_slice(
-                        pool.page_tables.device_ptr()
-                            + (row * pool.max_pages_per_seq * 4) as u64,
-                        &bytes,
-                        stream,
-                    )?;
-                    updated_tables.push((row, r.page_table.to_vec()));
-                }
-            }
-            self.flush_mapped_ctrl_slices(stream)
-        })();
-        if let Err(err) = upload_res {
-            self.ctrl_packer.reset();
-            return Err(err);
-        }
-        if slots_changed {
-            pool.row_slots = slots;
-        }
-        pool.row_tables.resize(rows.len(), Vec::new());
         let mut max_page_seen = 0usize;
         let mut max_slot_seen = 0usize;
         for r in rows {
@@ -477,8 +416,46 @@ impl LiveQwen4Engine {
         if max_page_seen > 0 {
             pool.ensure_kv_pages_mapped(max_page_seen)?;
         }
-        for (row, table) in updated_tables {
-            pool.row_tables[row] = table;
+        let stream = self.backend.raw_stream();
+        let slots = rows.iter().map(|r| (r.slot, pool.slot_ssm_bank(r.slot)));
+        let changed = !slots.clone().eq(pool.row_slots.iter().copied());
+        let updated = changed.then(|| slots.collect::<Vec<_>>());
+        let upload_res: Result<()> = (|| {
+            if let Some(slots) = &updated {
+                let pointers = ConcurrentPointerTables::new(
+                    MAX_CONCURRENT_SLOTS, MAX_CONCURRENT_SLOTS, |layer, row| {
+                        slots.get(row).map_or(
+                            [pool.dummy_ssm_layer.device_ptr(), pool.dummy_conv_layer.device_ptr()],
+                            |&(slot, _)| [pool.slot_ssm_bank_ptrs(slot, layer).0, pool.slot_conv_ptr(slot, layer)],
+                        )
+                    },
+                );
+                let [ssm, conv] = pointers.bytes();
+                self.push_mapped_ctrl_slice(pool.ssm_ptr_tables.device_ptr(), ssm, stream)?;
+                self.push_mapped_ctrl_slice(pool.conv_ptr_tables.device_ptr(), conv, stream)?;
+            }
+            let base = pool.page_tables.device_ptr();
+            let stride = pool.max_pages_per_seq;
+            stage_decode_page_tables(
+                &mut pool.row_tables,
+                rows.iter().map(|row| row.page_table),
+                run,
+                pool.dummy_kv_page_id,
+                |row, offset, pages| {
+                    let dst = base + ((row * stride + offset) * size_of::<u32>()) as u64;
+                    self.push_mapped_ctrl_slice(dst, bytemuck::cast_slice(pages), stream)
+                },
+            )?;
+            self.flush_mapped_ctrl_slices(stream)
+        })();
+        if let Err(err) = upload_res {
+            self.ctrl_packer.reset();
+            pool.row_tables.clear();
+            pool.row_slots.clear();
+            return Err(err);
+        }
+        if let Some(slots) = updated {
+            pool.row_slots = slots;
         }
         Ok(())
     }
@@ -1060,6 +1037,20 @@ impl LiveQwen4Engine {
         )
     }
 
+    fn capture_stage<T>(
+        &self,
+        overlap: bool,
+        launch: impl FnMut() -> Result<T>,
+    ) -> Result<(T, Result<CapturedGraph>)> {
+        capture_decode_stage(
+            overlap,
+            launch,
+            || self.backend.begin_graph_capture().map_err(Into::into),
+            || self.backend.end_graph_capture().map_err(Into::into),
+            |graph| graph.launch_on(&self.backend).map_err(Into::into),
+        )
+    }
+
     pub(in crate::gpu_engine) fn launch_spec_graph_stage(
         &self,
         pool: &ConcurrentGpuPool,
@@ -1336,43 +1327,33 @@ impl LiveQwen4Engine {
             return Ok(());
         }
         let c = dirty.len();
-        let mut live_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
-        let mut alt_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
-        let mut kv_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
-        let mut gb_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
-        let mut adv_counts = vec![0i32; c];
-        let mut dirty_slot_ids = Vec::with_capacity(c);
-        {
-            let spec = pool.spec.as_ref().expect("checked Some above");
-            for (row, &(slot, adv, bank)) in dirty.iter().enumerate() {
-                adv_counts[row] = adv;
-                dirty_slot_ids.push(slot);
-                for lin in 0..CONCURRENT_GDN_LAYERS {
-                    let (live, alt) = pool.slot_ssm_bank_ptrs(slot, lin);
-                    live_tbl[lin * spec_slots + row] = live;
-                    alt_tbl[lin * spec_slots + row] = alt;
-                    kv_tbl[lin * spec_slots + row] = spec.replay_kv_slot_ptr(bank, lin, slot);
-                    gb_tbl[lin * spec_slots + row] = spec.replay_gb_slot_ptr(bank, lin, slot);
-                }
-            }
-        }
+        let spec = pool.spec.as_ref().expect("checked Some above");
+        let tables = ConcurrentPointerTables::new(spec_slots, c, |lin, row| {
+            let (slot, _, bank) = dirty[row];
+            let (live, alt) = pool.slot_ssm_bank_ptrs(slot, lin);
+            [
+                live,
+                alt,
+                spec.replay_kv_slot_ptr(bank, lin, slot),
+                spec.replay_gb_slot_ptr(bank, lin, slot),
+            ]
+        });
+        let [live_tbl, alt_tbl, kv_tbl, gb_tbl] = tables.bytes();
+        let (dirty_slot_ids, adv_counts): (Vec<_>, Vec<_>) =
+            dirty.iter().map(|&(slot, adv, _)| (slot, adv)).unzip();
         let stream = self.backend.raw_stream();
-        let u64_bytes = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let (p_live_d, p_alt_d, p_kv_d, p_gb_d, p_adv_d) = {
-            let spec = pool.spec.as_ref().expect("checked Some above");
-            (
-                spec.d_ssm_live_ptrs.device_ptr(),
-                spec.d_ssm_alt_ptrs.device_ptr(),
-                spec.d_prev_replay_kv_ptrs.device_ptr(),
-                spec.d_prev_replay_gb_ptrs.device_ptr(),
-                spec.d_prev_adv.device_ptr(),
-            )
-        };
+        let (p_live_d, p_alt_d, p_kv_d, p_gb_d, p_adv_d) = (
+            spec.d_ssm_live_ptrs.device_ptr(),
+            spec.d_ssm_alt_ptrs.device_ptr(),
+            spec.d_prev_replay_kv_ptrs.device_ptr(),
+            spec.d_prev_replay_gb_ptrs.device_ptr(),
+            spec.d_prev_adv.device_ptr(),
+        );
         self.ctrl_packer.reset();
-        self.push_mapped_ctrl_slice(p_live_d, &u64_bytes(&live_tbl), stream)?;
-        self.push_mapped_ctrl_slice(p_alt_d, &u64_bytes(&alt_tbl), stream)?;
-        self.push_mapped_ctrl_slice(p_kv_d, &u64_bytes(&kv_tbl), stream)?;
-        self.push_mapped_ctrl_slice(p_gb_d, &u64_bytes(&gb_tbl), stream)?;
+        self.push_mapped_ctrl_slice(p_live_d, live_tbl, stream)?;
+        self.push_mapped_ctrl_slice(p_alt_d, alt_tbl, stream)?;
+        self.push_mapped_ctrl_slice(p_kv_d, kv_tbl, stream)?;
+        self.push_mapped_ctrl_slice(p_gb_d, gb_tbl, stream)?;
         self.push_mapped_ctrl_slice(p_adv_d, i32_slice_as_bytes(&adv_counts), stream)?;
         self.flush_mapped_ctrl_slices(stream)?;
 
@@ -1478,7 +1459,7 @@ impl LiveQwen4Engine {
         &self,
         spec: &ConcurrentSpecPool,
         rows: &[SpecIngestRow],
-        runs: &[(usize, usize, usize)],
+        accepted: Option<(&[usize], usize)>,
     ) -> Result<()> {
         let total = rows.len();
         if total == 0 {
@@ -1495,9 +1476,22 @@ impl LiveQwen4Engine {
         }
         let k = &self.kernels;
         let stream = dl.stream;
-        let half = (spec.b_max * 2 * 4).max(256);
-        let pos_bytes = total * 4;
+        let row_bytes = DFLASH2_TAP_ROW_ELEMS * 2;
+        let taps = spec.dflash2_verify_taps.device_ptr();
+        let compact = taps + (spec.b_max * row_bytes) as u64;
+        if self.hardware_profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+            && !self.hardware_profile.unified_memory
+            && let Some(gather) = k.dflash2_gather_ingest_sm120.as_ref()
         {
+            let bases = [taps, compact, spec.d_row_pos.device_ptr(), spec.d_row_slots.device_ptr()];
+            gather_dflash2_tap_tiles(rows, (spec.b_max, spec.spec_slots), bases, |plan, n| {
+                let mut args = [std::ptr::from_mut(plan).cast()];
+                unsafe { gather.launch((5, n, 1), (256, 1, 1), 0, stream, &mut args)? };
+                Ok(())
+            })?;
+        } else {
+            let half = (spec.b_max * 2 * 4).max(256);
+            let pos_bytes = total * 4;
             let mut ctrl_guard = spec
                 .ingest_ctrl_pinned
                 .lock()
@@ -1521,17 +1515,22 @@ impl LiveQwen4Engine {
                 &buf[pos_bytes..pos_bytes * 2],
                 stream,
             )?;
-        }
-        let row_bytes = DFLASH2_TAP_ROW_ELEMS * 2;
-        let taps = spec.dflash2_verify_taps.device_ptr();
-        let compact = taps + (spec.b_max * row_bytes) as u64;
-        for &(src, dst, n) in runs {
-            self.mem_ops.memcpy_dtod_async(
-                compact + (dst * row_bytes) as u64,
-                taps + (src * row_bytes) as u64,
-                n * row_bytes,
-                stream,
-            )?;
+            drop(ctrl_guard);
+            let runs = match accepted {
+                Some((counts, width)) => concurrent_spec_tap_runs(counts, width),
+                None => {
+                    let tap_rows: Vec<_> = rows.iter().map(|r| r.tap_row).collect();
+                    super::coalesce_spec_ingest_runs(&tap_rows)
+                }
+            };
+            for (src, dst, n) in runs {
+                self.mem_ops.memcpy_dtod_async(
+                    compact + (dst * row_bytes) as u64,
+                    taps + (src * row_bytes) as u64,
+                    n * row_bytes,
+                    stream,
+                )?;
+            }
         }
         let (b_h, b_norm, b_kv) =
             (spec.blk_h.device_ptr(), spec.blk_norm.device_ptr(), spec.blk_qkv.device_ptr());
@@ -1794,17 +1793,14 @@ impl LiveQwen4Engine {
             .as_ref()
             .map(|sp| sp.spec_slots)
             .ok_or_else(|| anyhow!("concurrent speculative step without a speculative pool"))?;
-        let mut live_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
-        let mut alt_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
-        for lin in 0..CONCURRENT_GDN_LAYERS {
-            for (row, &slot) in slots.iter().enumerate() {
-                let (live, alt) = pool.slot_ssm_bank_ptrs(slot, lin);
-                live_tbl[lin * spec_slots + row] = live;
-                alt_tbl[lin * spec_slots + row] = alt;
-            }
-        }
-        let ple_ptrs: Vec<u64> = slots.iter().map(|&slot| pool.slot_ple_ptr(slot)).collect();
-        let u64_bytes = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let banks = ConcurrentPointerTables::new(spec_slots, c, |lin, row| {
+            let (live, alt) = pool.slot_ssm_bank_ptrs(slots[row], lin);
+            [live, alt]
+        });
+        let [live_bytes, alt_bytes] = banks.bytes();
+        let ple_ptrs = ple_active.then(|| {
+            slots.iter().map(|&slot| pool.slot_ple_ptr(slot).to_le()).collect::<Vec<_>>()
+        });
         let ple_conv_dev = pool.ple_conv_ptrs.device_ptr();
         let Some(spec) = pool.spec.as_mut() else {
             bail!("concurrent speculative step without a speculative pool");
@@ -1858,41 +1854,15 @@ impl LiveQwen4Engine {
                 }
             })
             .collect();
-        let u32_bytes: Vec<u8> = rng_u32.iter().flat_map(|x| x.to_le_bytes()).collect();
         let deferred_gdn_active = self.deferred_gdn_replay_active(spec);
         let (prev_adv_vec, prev_bank_vec, round_out_banks) = if deferred_gdn_active {
             spec.deferred_gdn.prepare_round(&slots)
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
-        let mut prev_kv_tbl = Vec::new();
-        let mut prev_gb_tbl = Vec::new();
-        let mut out_kv_tbl = Vec::new();
-        let mut out_gb_tbl = Vec::new();
-        if deferred_gdn_active {
-            prev_kv_tbl.resize(CONCURRENT_GDN_LAYERS * spec_slots, 0u64);
-            prev_gb_tbl.resize(CONCURRENT_GDN_LAYERS * spec_slots, 0u64);
-            out_kv_tbl.resize(CONCURRENT_GDN_LAYERS * spec_slots, 0u64);
-            out_gb_tbl.resize(CONCURRENT_GDN_LAYERS * spec_slots, 0u64);
-            for lin in 0..CONCURRENT_GDN_LAYERS {
-                for (row, &slot) in slots.iter().enumerate() {
-                    prev_kv_tbl[lin * spec_slots + row] =
-                        spec.replay_kv_slot_ptr(prev_bank_vec[row], lin, slot);
-                    prev_gb_tbl[lin * spec_slots + row] =
-                        spec.replay_gb_slot_ptr(prev_bank_vec[row], lin, slot);
-                    out_kv_tbl[lin * spec_slots + row] =
-                        spec.replay_kv_slot_ptr(round_out_banks[row], lin, slot);
-                    out_gb_tbl[lin * spec_slots + row] =
-                        spec.replay_gb_slot_ptr(round_out_banks[row], lin, slot);
-                }
-            }
-        }
-        let live_bytes = u64_bytes(&live_tbl);
-        let alt_bytes = u64_bytes(&alt_tbl);
-        let ple_bytes = u64_bytes(&ple_ptrs);
         self.ctrl_packer.reset();
-        if ple_active {
-            self.push_mapped_ctrl_slice(ple_conv_dev, &ple_bytes, stream)?;
+        if let Some(ptrs) = &ple_ptrs {
+            self.push_mapped_ctrl_slice(ple_conv_dev, bytemuck::cast_slice(ptrs), stream)?;
         }
         let meta_slices = [
             (&spec.d_slot_ids, i32_slice_as_bytes(&slot_ids)),
@@ -1902,22 +1872,28 @@ impl LiveQwen4Engine {
             (&spec.d_row_pos, i32_slice_as_bytes(&row_pos)),
             (&spec.d_row_slots, i32_slice_as_bytes(&row_slots)),
             (&spec.d_sample_f32, f32_slice_as_bytes(&sample_f32)),
-            (&spec.d_rng_u32, u32_bytes.as_slice()),
-            (&spec.d_ssm_live_ptrs, live_bytes.as_slice()),
-            (&spec.d_ssm_alt_ptrs, alt_bytes.as_slice()),
+            (&spec.d_rng_u32, u32_slice_as_bytes(&rng_u32)),
+            (&spec.d_ssm_live_ptrs, live_bytes),
+            (&spec.d_ssm_alt_ptrs, alt_bytes),
         ];
         for (slot_buf, bytes) in meta_slices {
             self.push_mapped_ctrl_slice(slot_buf.device_ptr(), bytes, stream)?;
         }
         if deferred_gdn_active {
-            let pkv_b = u64_bytes(&prev_kv_tbl);
-            let pgb_b = u64_bytes(&prev_gb_tbl);
-            let okv_b = u64_bytes(&out_kv_tbl);
-            let ogb_b = u64_bytes(&out_gb_tbl);
-            self.push_mapped_ctrl_slice(spec.d_prev_replay_kv_ptrs.device_ptr(), &pkv_b, stream)?;
-            self.push_mapped_ctrl_slice(spec.d_prev_replay_gb_ptrs.device_ptr(), &pgb_b, stream)?;
-            self.push_mapped_ctrl_slice(spec.d_out_replay_kv_ptrs.device_ptr(), &okv_b, stream)?;
-            self.push_mapped_ctrl_slice(spec.d_out_replay_gb_ptrs.device_ptr(), &ogb_b, stream)?;
+            let replay = ConcurrentPointerTables::new(spec_slots, c, |lin, row| {
+                let slot = slots[row];
+                [
+                    spec.replay_kv_slot_ptr(prev_bank_vec[row], lin, slot),
+                    spec.replay_gb_slot_ptr(prev_bank_vec[row], lin, slot),
+                    spec.replay_kv_slot_ptr(round_out_banks[row], lin, slot),
+                    spec.replay_gb_slot_ptr(round_out_banks[row], lin, slot),
+                ]
+            });
+            let [pkv_b, pgb_b, okv_b, ogb_b] = replay.bytes();
+            self.push_mapped_ctrl_slice(spec.d_prev_replay_kv_ptrs.device_ptr(), pkv_b, stream)?;
+            self.push_mapped_ctrl_slice(spec.d_prev_replay_gb_ptrs.device_ptr(), pgb_b, stream)?;
+            self.push_mapped_ctrl_slice(spec.d_out_replay_kv_ptrs.device_ptr(), okv_b, stream)?;
+            self.push_mapped_ctrl_slice(spec.d_out_replay_gb_ptrs.device_ptr(), ogb_b, stream)?;
             self.push_mapped_ctrl_slice(
                 spec.d_prev_adv.device_ptr(),
                 i32_slice_as_bytes(&prev_adv_vec),
@@ -1970,8 +1946,8 @@ impl LiveQwen4Engine {
             self.backend.synchronize()?;
             Some(
                 spec.pinned_readback.as_slice()[..draft_bytes]
-                    .chunks_exact(4)
-                    .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                    .as_chunks::<4>().0.iter()
+                    .map(|&w| i32::from_le_bytes(w))
                     .collect(),
             )
         };
@@ -2153,6 +2129,8 @@ impl LiveQwen4Engine {
         let mut completed_stage2_masked: Option<(CapturedGraph, u64)> = None;
         let mut stage2_capture_failed = false;
         let mut capture_ok = action != SpecGraphAction::Eager;
+        let overlap_verify = overlap_decode_capture(&self.hardware_profile, c * k);
+        let defer_verify = action == SpecGraphAction::Capture && overlap_verify && !has_active_grammar;
         let mut verify_grammar_mask: Option<(u64, usize)> = None;
         let mut grammar_mask_job: Option<crate::json_grammar::PendingGrammarMasks> =
             has_active_grammar.then(|| {
@@ -2285,23 +2263,18 @@ impl LiveQwen4Engine {
                                     mg.launch_on(&self.backend)?;
                                     continue;
                                 }
-                                let launched = match self.backend.begin_graph_capture() {
-                                    Ok(()) => self.launch_spec_lmhead_verify_masked(
-                                        spec,
-                                        (c, k),
-                                        verify_grammar_mask,
-                                    ),
-                                    Err(err) => Err(anyhow!("begin masked stage2 capture: {err}")),
-                                };
-                                let graph = self.backend.end_graph_capture();
-                                if let (Ok(()), Ok(mg)) = (launched, graph) {
-                                    mg.launch_on(&self.backend)?;
+                                let ((), graph) = self.capture_stage(false, || {
+                                    self.launch_spec_lmhead_verify_masked(spec, (c, k), verify_grammar_mask)
+                                })?;
+                                if let Ok(mg) = graph {
                                     completed_stage2_masked = Some((mg, mask_ptr));
-                                    continue;
+                                } else {
+                                    ran_masked_eager = true;
                                 }
+                            } else {
+                                ran_masked_eager = true;
+                                self.launch_spec_lmhead_verify_masked(spec, (c, k), verify_grammar_mask)?;
                             }
-                            ran_masked_eager = true;
-                            self.launch_spec_lmhead_verify_masked(spec, (c, k), verify_grammar_mask)?;
                             continue;
                         }
                         SpecStageExec::Replay => {
@@ -2316,30 +2289,24 @@ impl LiveQwen4Engine {
                                 hc_state = graphs.hc_after_l0;
                             }
                         }
+                        SpecStageExec::Capture if g == 1 && defer_verify => {
+                            hc_state = self.launch_spec_verify_rest(pool, spec, (c, k), ple_active, hc_state)?;
+                        }
                         SpecStageExec::Capture => {
-                            let launched = match self.backend.begin_graph_capture() {
-                                Ok(()) => self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state),
-                                Err(err) => Err(anyhow!("begin graph capture: {err}")),
-                            };
-                            let graph = self.backend.end_graph_capture();
-                            match (launched, graph) {
-                                (Ok(next), Ok(graph)) => {
-                                    graph.launch_on(&self.backend)?;
-                                    if action == SpecGraphAction::Replay && g == 2 {
-                                        completed_stage2 = Some(graph);
-                                    } else {
-                                        captured[g] = Some(graph);
-                                    }
-                                    hc_state = next;
-                                }
-                                (launched, graph) => {
-                                    let partial_stage2 = action == SpecGraphAction::Replay && g == 2;
+                            let (next, graph) = self.capture_stage(g == 1 && overlap_verify, || {
+                                self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state)
+                            })?;
+                            hc_state = next;
+                            let partial_stage2 = action == SpecGraphAction::Replay && g == 2;
+                            match graph {
+                                Ok(graph) if partial_stage2 => completed_stage2 = Some(graph),
+                                Ok(graph) => captured[g] = Some(graph),
+                                Err(error) => {
                                     warn!(
                                         c,
                                         k,
                                         stage = g,
-                                        capture = ?launched.err(),
-                                        instantiate = ?graph.err(),
+                                        %error,
                                         "{}",
                                         if partial_stage2 {
                                             "concurrent speculative stage-2 graph capture failed; stage 2 stays eager while stages 0/1/3 stay cached"
@@ -2348,17 +2315,7 @@ impl LiveQwen4Engine {
                                         }
                                     );
                                     capture_ok = false;
-                                    if partial_stage2 {
-                                        stage2_capture_failed = true;
-                                    }
-                                    hc_state = self.launch_spec_graph_stage(
-                                        pool,
-                                        spec,
-                                        g,
-                                        (c, k),
-                                        ple_active,
-                                        hc_state,
-                                    )?;
+                                    stage2_capture_failed |= partial_stage2;
                                 }
                             }
                         }
@@ -2378,6 +2335,22 @@ impl LiveQwen4Engine {
                 }
                 SpecVerifyStage::RecordAfterRollback => {
                     self.spec_stage_events.record(SPEC_EV_AFTER_ROLLBACK, stream)?;
+                }
+            }
+        }
+        if defer_verify && capture_ok {
+            let Some(spec) = pool.spec.as_ref() else {
+                bail!("concurrent speculative step without a speculative pool");
+            };
+            match record_decode_stage(
+                || self.launch_spec_verify_rest(pool, spec, (c, k), ple_active, hc_after_l0),
+                || self.backend.begin_graph_capture().map_err(Into::into),
+                || self.backend.end_graph_capture().map_err(Into::into),
+            ) {
+                Ok((_, graph)) => captured[1] = Some(graph),
+                Err(error) => {
+                    capture_ok = false;
+                    warn!(c, k, %error, "concurrent verify graph capture failed after rollback");
                 }
             }
         }
@@ -2435,17 +2408,13 @@ impl LiveQwen4Engine {
                         spec.spec_graphs.mark_failed(graph_key);
                     }
                 }
-                if capture_ok && ran_masked_eager {
-                    qwen4_kernels::global_kernel_coverage().record_masked_eager_decode_step();
+                let coverage = qwen4_kernels::global_kernel_coverage();
+                if !capture_ok {
+                    coverage.record_decode_step_with_reason(false, qwen4_kernels::backend::GRAPH_BREAK_CAPTURE_FAILED);
+                } else if ran_masked_eager {
+                    coverage.record_masked_eager_decode_step();
                 } else {
-                    qwen4_kernels::global_kernel_coverage().record_decode_step_with_reason(
-                        capture_ok,
-                        if capture_ok {
-                            qwen4_kernels::backend::GRAPH_BREAK_NONE
-                        } else {
-                            qwen4_kernels::backend::GRAPH_BREAK_CAPTURE_FAILED
-                        },
-                    );
+                    coverage.record_decode_step(!overlap_verify);
                 }
             }
             SpecGraphAction::Eager => {
@@ -2497,10 +2466,7 @@ impl LiveQwen4Engine {
         }
         if deferred_gdn_active {
             let always_deferred = self.sm_grid.sm_count >= 120
-                && self
-                    .kernels
-                    .gdn_verify_deferred_replay_cluster4_rtx5090_sm120a
-                    .is_some()
+                && self.kernels.gdn_replay.is_some()
                 && k <= CONCURRENT_SPEC_REPLAY_ROWS;
             if always_deferred {
                 spec.deferred_gdn.finish_round_always_deferred(
@@ -2625,11 +2591,10 @@ impl LiveQwen4Engine {
 
         let t_ingest = Instant::now();
         let ingest_rows = concurrent_spec_ingest_rows(&slots, &base_pos, &counts, k);
-        let runs = concurrent_spec_tap_runs(&counts, k);
         let Some(spec) = pool.spec.as_ref() else {
             bail!("concurrent speculative step without a speculative pool");
         };
-        self.launch_spec_ingest(spec, &ingest_rows, &runs)?;
+        self.launch_spec_ingest(spec, &ingest_rows, Some((&counts, k)))?;
         let Some(spec) = pool.spec.as_mut() else {
             bail!("concurrent speculative step without a speculative pool");
         };
@@ -2689,7 +2654,7 @@ impl LiveQwen4Engine {
             self.concurrent_spec_graphs_env,
             action == SpecGraphAction::Replay,
             has_active_grammar
-                || row_modes.iter().any(|&m| m == PerSlotMode::HostPenaltyAnchor),
+                || row_modes.contains(&PerSlotMode::HostPenaltyAnchor),
         ) {
             let round_ms = t_round_total.elapsed().as_secs_f32() * 1000.0;
             self.ecu_timers.record_verify_round_k(c, k, round_ms);
@@ -2728,7 +2693,6 @@ impl LiveQwen4Engine {
 
         let plain_slot_ids: Vec<usize> = rows.iter().map(|r| r.slot).collect();
         self.flush_deferred_gdn_replay_slots(pool, &plain_slot_ids)?;
-        self.stage_concurrent_slot_tables(pool, rows)?;
         const TOKS_OFF: usize = 0;
         const POS_OFF: usize = MAX_CONCURRENT_SLOTS * 4;
         const LENS_OFF: usize = MAX_CONCURRENT_SLOTS * 8;
@@ -2736,13 +2700,14 @@ impl LiveQwen4Engine {
         const PLE_OFF: usize = MAX_CONCURRENT_SLOTS * 16;
         const ENGRAM_OFF: usize = MAX_CONCURRENT_SLOTS * 16 + CONCURRENT_PLE_PTR_TABLE_BYTES;
         let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
-        let b_cliff = (self.wave3c.w4a4_prefill_min_b.max(1) as usize).saturating_sub(1);
+        let b_cliff = self.wave3c.w4a4_prefill_min_b.saturating_sub(1);
         let graph_bucket = if self.use_cuda_graphs && self.concurrent_graphs_env {
             concurrent_decode_graph_bucket(c, b_cliff, MAX_CONCURRENT_SLOTS)
         } else {
             None
         };
         let run_b = graph_bucket.unwrap_or(c);
+        self.stage_decode_tables(pool, rows, run_b)?;
         let ple_states: Vec<u64> = if ple_active {
             let mut v: Vec<u64> = rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect();
             v.resize(run_b, pool.dummy_ple_conv.device_ptr());
@@ -2750,21 +2715,6 @@ impl LiveQwen4Engine {
         } else {
             Vec::new()
         };
-        if run_b > c {
-            let dummy_page = [pool.dummy_kv_page_id];
-            let dummy_bytes = pool.dummy_kv_page_id.to_le_bytes();
-            pool.row_tables.resize(run_b, Vec::new());
-            for row in c..run_b {
-                if pool.row_tables[row].as_slice() != dummy_page {
-                    self.mem_ops.memcpy_htod_async(
-                        pool.page_tables.device_ptr() + (row * pool.max_pages_per_seq * 4) as u64,
-                        &dummy_bytes,
-                        stream,
-                    )?;
-                    pool.row_tables[row] = dummy_page.to_vec();
-                }
-            }
-        }
         let ple_ptrs_indirect = !ple_states.is_empty()
             && self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some();
         let max_kv_len = rows.iter().map(|r| r.kv_len).max().unwrap_or(0);
@@ -2921,78 +2871,72 @@ impl LiveQwen4Engine {
         let final_x_fp16 = match graph_bucket {
             Some(bucket) if !pool.graph_failures.is_disabled(&(bucket, plain_attn_splits)) => {
                 let gkey = (bucket, plain_attn_splits);
-                let reusable = pool
-                    .decode_graphs
-                    .get(&gkey)
-                    .is_some_and(|g| {
-                        concurrent_graph_reusable(&g.ple_states, &ple_states, ple_ptrs_indirect)
-                    });
-                if !reusable && pool.warmed_buckets.insert(gkey) {
+                let coverage = qwen4_kernels::global_kernel_coverage();
+                if let Some(g) = pool.decode_graphs.get(&gkey).filter(|g| {
+                    concurrent_graph_reusable(&g.ple_states, &ple_states, ple_ptrs_indirect)
+                }) {
+                    let _ = lru_touch_decode_graph_key(
+                        &mut pool.decode_graph_lru,
+                        gkey,
+                        MAX_CONCURRENT_DECODE_GRAPHS,
+                    );
+                    g.graph.launch_on(&self.backend)?;
+                    coverage.record_decode_step(true);
+                    g.final_x_fp16
+                } else if pool.warmed_buckets.insert(gkey) {
+                    coverage.record_decode_step(false);
                     self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits)?
                 } else {
-                    if !reusable {
-                        pool.decode_graphs.remove(&gkey);
-                        if let Some(evicted) = lru_evict_before_insert(
-                            &mut pool.decode_graph_lru,
-                            gkey,
-                            MAX_CONCURRENT_DECODE_GRAPHS,
-                        ) {
-                            pool.decode_graphs.remove(&evicted);
-                        }
-                        self.backend.begin_graph_capture()?;
-                        let captured = self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits);
-                        let graph = self.backend.end_graph_capture();
-                        match (captured, graph) {
-                            (Ok(final_x_fp16), Ok(graph)) => {
-                                pool.graph_failures.record_success(&gkey);
-                                qwen4_kernels::global_kernel_coverage().record_cuda_graph_recapture();
-                                if let Some(evicted) = lru_touch_decode_graph_key(
-                                    &mut pool.decode_graph_lru,
-                                    gkey,
-                                    MAX_CONCURRENT_DECODE_GRAPHS,
-                                ) {
-                                    pool.decode_graphs.remove(&evicted);
-                                }
-                                pool.decode_graphs.insert(
-                                    gkey,
-                                    ConcurrentDecodeGraph {
-                                        graph,
-                                        ple_states: ple_states.clone(),
-                                        final_x_fp16,
-                                    },
-                                );
-                            }
-                            (cap, graph) => {
-                                let attempts = pool.graph_failures.record_failure(gkey);
-                                warn!(
-                                    c,
-                                    bucket,
-                                    plain_attn_splits,
-                                    attempts,
-                                    capture = ?cap.err(),
-                                    instantiate = ?graph.err(),
-                                    "concurrent decode graph capture failed for bucket; falling back to eager for this key"
-                                );
-                            }
-                        }
-                    } else {
-                        let _ = lru_touch_decode_graph_key(
-                            &mut pool.decode_graph_lru,
-                            gkey,
-                            MAX_CONCURRENT_DECODE_GRAPHS,
-                        );
+                    pool.decode_graphs.remove(&gkey);
+                    if let Some(evicted) = lru_evict_before_insert(
+                        &mut pool.decode_graph_lru,
+                        gkey,
+                        MAX_CONCURRENT_DECODE_GRAPHS,
+                    ) {
+                        pool.decode_graphs.remove(&evicted);
                     }
-                    if let Some(g) = pool.decode_graphs.get(&gkey) {
-                        g.graph.launch_on(&self.backend)?;
-                        qwen4_kernels::global_kernel_coverage().record_decode_step(true);
-                        g.final_x_fp16
-                    } else {
-                        qwen4_kernels::global_kernel_coverage().record_decode_step_with_reason(
-                            false,
-                            qwen4_kernels::backend::GRAPH_BREAK_CAPTURE_FAILED,
-                        );
-                        self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits)?
+                    let overlap = overlap_decode_capture(&self.hardware_profile, bucket);
+                    let (final_x_fp16, graph) = self.capture_stage(overlap, || {
+                        self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits)
+                    })?;
+                    match graph {
+                        Ok(graph) => {
+                            pool.graph_failures.record_success(&gkey);
+                            coverage.record_cuda_graph_recapture();
+                            coverage.record_decode_step(!overlap);
+                            if let Some(evicted) = lru_touch_decode_graph_key(
+                                &mut pool.decode_graph_lru,
+                                gkey,
+                                MAX_CONCURRENT_DECODE_GRAPHS,
+                            ) {
+                                pool.decode_graphs.remove(&evicted);
+                            }
+                            pool.decode_graphs.insert(
+                                gkey,
+                                ConcurrentDecodeGraph {
+                                    graph,
+                                    ple_states: ple_states.clone(),
+                                    final_x_fp16,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            let attempts = pool.graph_failures.record_failure(gkey);
+                            warn!(
+                                c,
+                                bucket,
+                                plain_attn_splits,
+                                attempts,
+                                %error,
+                                "concurrent decode graph capture failed for bucket; falling back to eager for this key"
+                            );
+                            coverage.record_decode_step_with_reason(
+                                false,
+                                qwen4_kernels::backend::GRAPH_BREAK_CAPTURE_FAILED,
+                            );
+                        }
                     }
+                    final_x_fp16
                 }
             }
             _ => {
@@ -3337,12 +3281,12 @@ impl LiveQwen4Engine {
                 let row = &rows[r0 + i];
                 let span = i * partials * 4..(i + 1) * partials * 4;
                 let v: Vec<f32> = vals[span.clone()]
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .as_chunks::<4>().0.iter()
+                    .map(|&b| f32::from_le_bytes(b))
                     .collect();
                 let d: Vec<i32> = ids[span]
-                    .chunks_exact(4)
-                    .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .as_chunks::<4>().0.iter()
+                    .map(|&b| i32::from_le_bytes(b))
                     .collect();
                 let cands = merge_lmhead_topk_partials(&v, &d, LMHEAD_TOPK_MAX_K);
                 let sampler = samplers[row.slot]

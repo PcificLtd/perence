@@ -866,7 +866,7 @@ mod cuda_numerical {
                 );
             }
         }
-        for (row, values) in read::<f32>(&out).chunks_exact(2048).enumerate() {
+        for (row, values) in read::<f32>(&out).as_chunks::<2048>().0.iter().enumerate() {
             let sum: f32 = (row * 8..row * 8 + 8).map(|i| oracle(i) * weight[i]).sum();
             for (col, &actual) in values.iter().enumerate() {
                 assert_eq!(

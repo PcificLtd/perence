@@ -213,10 +213,13 @@ class WatchdogStaticTests(unittest.TestCase):
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         res = watchdog_static.audit_repo(repo_root, repo_root / "scripts/watchdog_allowlist.toml")
         self.assertEqual(res.errors, [], f"Repo watchdog failed: {res.errors}")
-        self.assertGreaterEqual(res.total_kernels, 200)
-        self.assertLessEqual(res.total_kernels, 225)
         self.assertEqual(res.allowlisted_kernels, [])
         cuda_syms = watchdog_static.collect_cuda_kernels(repo_root)
+        self.assertEqual(res.total_kernels, len(cuda_syms))
+        self.assertEqual(res.referenced_kernels, res.total_kernels)
+        self.assertIn("gdn_verify_deferred_replay_pro6000_sm120a", cuda_syms)
+        self.assertEqual(res.total_kernels, 241)
+        self.assertLessEqual(sum(not s.endswith("_pro6000_sm120a") for s in cuda_syms), 225)
         for dead in (
             "moe_down_w4a4_m16_v30_sm120",
             "moe_nvfp4_down_w4a16_v28_sm120",
@@ -311,6 +314,22 @@ class InklingStaticTargetTests(unittest.TestCase):
 
 
 class ExtraKernelAndSm121GuardTests(unittest.TestCase):
+    def test_pro6000_wrapper_enables_entry_and_memory_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            al = make_fixture(root, cu="", rs="fn noop() {}\n")
+            pro = root / "crates/perence-pro6000/kernels"
+            pro.mkdir(parents=True)
+            (pro / "qwen4_pro6000_sm120a.cu").write_text('#include "test.cuh"\n')
+            (pro / "test.cuh").write_text(
+                'extern "C" __global__ void missing_pro_k() {}\n'
+                "void f() { cudaMallocManaged(p, 16); }\n"
+            )
+            res = watchdog_static.audit_repo(root, al)
+            self.assertTrue(any("DEAD KERNEL" in e and "missing_pro_k" in e for e in res.errors))
+            self.assertTrue(any("MANAGED MEMORY HAZARD" in e and "test.cuh" in e for e in res.errors))
+            self.assertNotIn("missing_pro_k", watchdog_static.collect_cuda_kernels(root, "inkling"))
+
     def test_stale_perence_pro6000_kernels_dir_is_not_scanned(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

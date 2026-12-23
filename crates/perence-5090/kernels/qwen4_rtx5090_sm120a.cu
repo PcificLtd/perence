@@ -1,6 +1,8 @@
 #include <cstdint>
 #define QWEN4_WIDE_L2_SM120A 1
+#ifndef QWEN4_PRO6000_SM120A
 #define QWEN4_L2_96MB_STREAM_EXPERTS 1
+#endif
 #define QWEN4_LD_L2_256B_DEFINED 1
 __device__ __forceinline__ uint4 ld_l2_256b_u4_sm120(const uint4* ptr) {
     uint4 v;

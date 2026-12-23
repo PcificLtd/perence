@@ -959,8 +959,10 @@ mod gpu_cuda_tdd {
         let mut got_bytes = vec![0u8; host_src.len() * 2];
         dev_dst.copy_to_host(&mut got_bytes).unwrap();
         let got_f32: Vec<f32> = got_bytes
-            .chunks_exact(2)
-            .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_bits(u16::from_le_bytes(c)).to_f32())
             .collect();
         for l in 0..NUM_LAYERS {
             for b in 0..MAX_BLOCKS {

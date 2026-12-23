@@ -6,6 +6,595 @@ use crate::qwen4_sampler::SamplingParams;
 use qwen4_core::{HardwareProfile, KvCacheDType};
 use qwen4_weights::EngramCachePolicy;
 
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_large_snapshot_capture_and_restore_round_trip() -> anyhow::Result<()> {
+    let backend = qwen4_kernels::CudaBackend::new(0)?;
+    let stream = backend.raw_stream();
+    let n = 96 * 1024 * 1024 + 79;
+    let bytes = (0..n).map(|i| (i * 73 + i / 4093) as u8).collect::<Vec<_>>();
+    let mut device = backend.alloc_device_bytes(n)?;
+    device.copy_from_host(&bytes)?;
+    let mut pinned = backend.alloc_pinned_host_bytes(SNAPSHOT_BUFFER_BYTES)?;
+    let src = device.device_ptr();
+    let split = 80 * 1024 * 1024 + 17;
+    let mut regions = [(split..n, src + split as u64), (0..split, src)];
+    let payload = capture_snapshot_payload(
+        pinned.as_mut(),
+        &mut regions,
+        n,
+        || false,
+        |dst, address| unsafe { backend.copy_dtoh_async_on_stream(dst, address, stream).map_err(Into::into) },
+        || backend.synchronize().map_err(Into::into),
+    )?;
+    assert!(payload == bytes);
+    let mut restored = vec![0; n];
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let aborted = upload_snapshot_region(
+        Some(pinned.as_mut()),
+        src,
+        &restored,
+        Some(&stop),
+        |address, chunk| {
+            unsafe { backend.copy_htod_async_on_stream(address, chunk, stream)? };
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+        || backend.synchronize().map_err(Into::into),
+    );
+    assert!(aborted.is_err());
+    device.copy_to_host(&mut restored)?;
+    let cut = 32 * 1024 * 1024;
+    assert!(restored[..cut].iter().all(|&b| b == 0));
+    assert!(restored[cut..] == bytes[cut..]);
+    upload_snapshot_region(
+        Some(pinned.as_mut()),
+        src,
+        &payload,
+        None,
+        |address, chunk| unsafe { backend.copy_htod_async_on_stream(address, chunk, stream).map_err(Into::into) },
+        || backend.synchronize().map_err(Into::into),
+    )?;
+    device.copy_to_host(&mut restored)?;
+    assert!(restored == bytes);
+    Ok(())
+}
+
+#[test]
+fn large_snapshot_capture_preserves_all_aligned_sections_and_sparse_keys() {
+    let tokens = [3, 71, 42, 88, 105, 6, 0, 9, 10];
+    for mtp in [false, true] {
+        for ple_conv_bytes in [None, Some(43)] {
+            for qsa in [None, Some(901)] {
+                let sizes = CaptureSizes {
+                    kv_layer_bytes: 257,
+                    num_full_layers: 3,
+                    mtp,
+                    ssm_bytes: 315,
+                    conv_bytes: 68,
+                    ple_conv_bytes,
+                    hc_bytes: 23,
+                };
+                let (spans, prompt) = plan_capture_layout(sizes, qsa, tokens.len(), Some(tokens.len()));
+                let mut copies = [
+                    Some(spans.full_k.clone()), Some(spans.full_v.clone()),
+                    spans.mtp_k.clone(), spans.mtp_v.clone(), spans.mtp_last_hc.clone(),
+                    Some(spans.ssm.clone()), Some(spans.conv.clone()), spans.ple_conv.clone(),
+                    spans.qsa_pooled_k.clone(),
+                ].into_iter().enumerate().filter_map(|(i, r)| r.map(|r| (r, (i as u64 + 1) << 16)))
+                    .rev().collect::<Vec<_>>();
+                let mut staging = [0x9c; 79];
+                let mut expected = vec![0; spans.total];
+                let byte = |address: u64| ((address >> 16) + address * 17) as u8;
+                for (range, src) in &copies {
+                    for (i, b) in expected[range.clone()].iter_mut().enumerate() {
+                        *b = byte(src + i as u64);
+                    }
+                }
+                let payload = capture_snapshot_payload(&mut staging, &mut copies, spans.total, || false, |dst, address| {
+                    assert!(dst.len() <= 39);
+                    for (i, b) in dst.iter_mut().enumerate() {
+                        *b = byte(address + i as u64);
+                    }
+                    Ok(())
+                }, || Ok(())).unwrap();
+                assert_eq!(payload, expected);
+                let raw = RawCapturedSessionState {
+                    buf: payload,
+                    spans,
+                    tool_id: "session".into(),
+                    release: "1".into(),
+                    prompt_tokens: tokens.to_vec(),
+                    next_rope_pos: 37,
+                    kv_dtype: KvCacheDType::FP8E4M3,
+                    num_full_layers: 3,
+                    num_linear_layers: 7,
+                    weights_fingerprint: 1234,
+                };
+                let expected = raw.build_memory_prefix().unwrap();
+                let addr = raw.buf.as_ptr();
+                let actual = raw.finish_memory_capture(prompt).unwrap();
+                assert_eq!(actual.header(), expected.header());
+                assert_eq!(actual.payload(), expected.payload());
+                assert_eq!(actual.payload().as_ptr(), addr);
+            }
+        }
+    }
+}
+
+#[test]
+fn large_snapshot_capture_rejects_invalid_ranges_and_drains_failed_copies() {
+    for mut copies in [vec![(0..3, 8), (2..4, 12)], vec![(1..5, 8)], vec![(0..4, u64::MAX)]] {
+        assert!(capture_snapshot_payload(&mut [0; 8], &mut copies, 4, || false, |_, _| unreachable!(), || unreachable!()).is_err());
+    }
+    let mut waits = 0;
+    let err = capture_snapshot_payload(&mut [0xff; 16], &mut [(0..31, 8)], 32, || false, |_, src| {
+        anyhow::ensure!(src != 16, "copy failed");
+        Ok(())
+    }, || {
+        waits += 1;
+        Ok(())
+    }).unwrap_err();
+    assert_eq!(err.to_string(), "copy failed");
+    assert_eq!(waits, 2);
+}
+
+#[test]
+fn snapshot_capture_publishes_only_complete_initialized_bytes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bytes = vec![0x87; 8 * 1024 * 1024 + 37];
+    let mut output = Vec::with_capacity(bytes.len() + 4);
+    output.extend_from_slice(&[1, 2, 3, 4]);
+    let ptr = output.as_ptr();
+    let attempts = AtomicUsize::new(0);
+    let cancelled = append_snapshot_chunk(&mut output, &bytes, &|| {
+        attempts.fetch_add(1, Ordering::Relaxed) == 0
+    });
+    assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(output, [1, 2, 3, 4]);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = append_snapshot_chunk(&mut output, &bytes, &|| panic!("worker failed"));
+    }));
+    assert!(panic.is_err());
+    assert_eq!(output, [1, 2, 3, 4]);
+    append_snapshot_chunk(&mut output, &bytes, &|| false).unwrap();
+    assert_eq!(output.as_ptr(), ptr);
+    assert_eq!(&output[..4], &[1, 2, 3, 4]);
+    assert_eq!(&output[4..], bytes);
+    let too_many = output.capacity() - output.len() + 1;
+    assert!(append_snapshot_chunk(&mut output, &bytes[..too_many], &|| false).is_err());
+    assert_eq!(output.len(), bytes.len() + 4);
+    assert!(capture_snapshot_payload(
+        &mut [0; 8], &mut [], usize::MAX,
+        || false, |_, _| unreachable!(), || unreachable!(),
+    ).is_err());
+}
+
+#[test]
+fn snapshot_huge_pages_stay_inside_the_uninitialized_payload() {
+    use qwen4_weights::HUGE_PAGE_SIZE as PAGE;
+    let mut bytes = Vec::<u8>::with_capacity(5 * PAGE);
+    let spare = bytes.spare_capacity_mut();
+    let offset = spare.as_ptr().align_offset(PAGE);
+    let aligned = &mut spare[offset..offset + 4 * PAGE];
+    let base = aligned.as_ptr() as usize;
+    for (from, to, expected) in [
+        (0, PAGE, Some((0, PAGE))),
+        (0, PAGE - 1, None),
+        (1, PAGE * 2 - 1, None),
+        (1, PAGE * 2, Some((PAGE, PAGE))),
+        (7, PAGE * 4 - 9, Some((PAGE, PAGE * 2))),
+        (PAGE, PAGE * 4, Some((PAGE, PAGE * 3))),
+    ] {
+        let region = snapshot_huge_pages(&mut aligned[from..to]);
+        assert_eq!(region.map(|s| (s.as_ptr() as usize - base, s.len())), expected);
+    }
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn snapshot_memory_stays_within_the_reserved_payload_and_two_transfer_slices() {
+    let mut oversized = [0xdd; 67];
+    let (a, b) = split_snapshot_staging(&mut oversized, 17).unwrap();
+    assert_eq!((a.len(), b.len()), (8, 8));
+    a.fill(0x27);
+    b.fill(0x42);
+    assert_eq!(&oversized[16..], &[0xdd; 51]);
+    assert!(split_snapshot_staging(&mut oversized, 1).is_err());
+
+    let tile = 8 * 1024 * 1024;
+    let mut staging = vec![0; 2 * tile + 1];
+    let base = staging.as_ptr() as usize;
+    let total = tile * 4 + 29;
+    let mut reads = 0;
+    let payload = capture_snapshot_payload(
+        &mut staging,
+        &mut [(0..total, 0)],
+        total,
+        || false,
+        |dst, offset| {
+            assert_eq!(dst.as_ptr() as usize, base + (reads % 2) * tile);
+            assert_eq!(offset as usize, reads * tile);
+            dst.fill(0x73 + reads as u8);
+            reads += 1;
+            Ok(())
+        },
+        || Ok(()),
+    ).unwrap();
+    assert_eq!(reads, 5);
+    assert_eq!(payload.capacity(), total);
+    assert_eq!(payload.len(), total);
+    let mut writes = 0;
+    upload_snapshot_region(
+        Some(&mut staging),
+        0,
+        &payload,
+        None,
+        |offset, src| {
+            assert_eq!(src.as_ptr() as usize, base + (writes % 2) * tile);
+            assert_eq!(offset as usize, writes * tile);
+            assert_eq!(src, &payload[writes * tile..writes * tile + src.len()]);
+            assert_eq!(src[0], 0x73 + writes as u8);
+            writes += 1;
+            Ok(())
+        },
+        || Ok(()),
+    ).unwrap();
+    assert_eq!(writes, reads);
+    assert_eq!(staging[2 * tile], 0);
+}
+
+#[test]
+fn snapshot_capture_drains_inflight_bytes_on_cancellation_and_unwind() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for panic in [false, true] {
+        let reads = AtomicUsize::new(0);
+        let mut waits = 0;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_snapshot_payload(
+                &mut [0; 16],
+                &mut [(0..49, 7)],
+                49,
+                || {
+                    let cancelled = reads.load(Ordering::Relaxed) >= 2;
+                    assert!(!panic || !cancelled, "worker failed during transfer");
+                    cancelled
+                },
+                |dst, _| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    dst.fill(0x6a);
+                    Ok(())
+                },
+                || {
+                    waits += 1;
+                    Ok(())
+                },
+            )
+        }));
+        if panic {
+            assert!(result.is_err());
+        } else {
+            assert!(result.unwrap().is_err());
+        }
+        assert_eq!(waits, 2);
+        assert_eq!(reads.into_inner(), 2);
+    }
+}
+
+#[test]
+fn large_snapshot_staging_keeps_protected_and_other_devices_unchanged() {
+    let mut pro = HardwareProfile::rtx_pro_6000();
+    let cap = 128 * 1024 * 1024;
+    for bytes in [0, 1, cap - 1, cap, cap + 1, 6 * 1024 * 1024 * 1024] {
+        assert_eq!(SnapshotStaging::new(&pro, false).capacity(bytes), bytes.min(cap));
+        assert_eq!(SnapshotStaging::new(&pro, true).capacity(bytes), bytes);
+        assert_eq!(SnapshotStaging::new(&HardwareProfile::rtx_5090(), false).capacity(bytes), bytes);
+    }
+    pro.unified_memory = true;
+    assert_eq!(SnapshotStaging::new(&pro, false).capacity(2 * cap), 2 * cap);
+}
+
+#[test]
+fn snapshot_worker_cap_grows_only_for_large_captures() {
+    let mib = 1024 * 1024;
+    for (bytes, capture, restore) in [
+        (0, 1, 1),
+        (8 * mib - 1, 1, 1),
+        (8 * mib, 8, 8),
+        (32 * mib, 8, 8),
+        (64 * mib - 1, 8, 8),
+        (64 * mib, 12, 8),
+        (usize::MAX, 12, 8),
+    ] {
+        assert_eq!(snapshot_worker_cap(bytes, true), capture);
+        assert_eq!(snapshot_worker_cap(bytes, false), restore);
+    }
+}
+
+#[test]
+fn ram_snapshot_parallel_copy_preserves_one_contiguous_upload_and_unused_tail() {
+    let mut pro = HardwareProfile::rtx_pro_6000();
+    let mode = SnapshotStaging::new(&pro, false);
+    assert_eq!(mode, SnapshotStaging::Parallel);
+    assert_eq!(SnapshotStaging::new(&pro, true), SnapshotStaging::Protected);
+    assert_eq!(SnapshotStaging::new(&HardwareProfile::rtx_5090(), false), SnapshotStaging::Direct);
+    pro.unified_memory = true;
+    assert_eq!(SnapshotStaging::new(&pro, false), SnapshotStaging::Direct);
+    let mut src = vec![0x37; 8 * 1024 * 1024 + 51];
+    for (i, shard) in src.chunks_mut(4093).enumerate() {
+        shard[0] = i as u8;
+    }
+    let mut dst = vec![0x89; src.len() + 33];
+    let ptr = dst.as_ptr();
+    let bytes = upload_via_staging(&mut dst, &src, mode, |staged| {
+        assert_eq!(staged.as_ptr(), ptr);
+        assert_eq!(staged, src);
+        Ok(staged.len())
+    }).unwrap();
+    assert_eq!(bytes, src.len());
+    assert!(dst[bytes..].iter().all(|&b| b == 0x89));
+    assert!(upload_via_staging(&mut dst[..bytes - 1], &src, mode, |_| -> anyhow::Result<()> { unreachable!() }).is_err());
+}
+
+#[test]
+fn panicking_snapshot_upload_drains_the_submitted_half_before_reuse() {
+    let mut staging = [0x55; 16];
+    let pending = std::cell::Cell::new(false);
+    for fail_at in [0, 8, 16] {
+        let mut waits = 0;
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            upload_snapshot_region(
+                Some(&mut staging),
+                0,
+                &[0x71; 17],
+                None,
+                |offset, _| {
+                    assert!(!pending.replace(true));
+                    assert_ne!(offset, fail_at, "failure after asynchronous submission");
+                    Ok(())
+                },
+                || {
+                    assert!(pending.replace(false));
+                    waits += 1;
+                    Ok(())
+                },
+            )
+        }));
+        assert!(failed.is_err());
+        assert!(!pending.get());
+        assert_eq!(waits, fail_at / 8 + 1);
+        let mut actual = Vec::new();
+        upload_snapshot_region(
+            Some(&mut staging),
+            0,
+            &[0x89; 17],
+            None,
+            |_, bytes| {
+                actual.extend_from_slice(bytes);
+                Ok(())
+            },
+            || Ok(()),
+        ).unwrap();
+        assert_eq!(actual, [0x89; 17]);
+    }
+}
+
+#[test]
+fn cancelled_snapshot_drains_pending_bytes_and_retries_every_boundary() {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = Arc::new(AtomicBool::new(true));
+    assert!(upload_snapshot_region(None, 3, &[7], Some(&stop), |_, _| unreachable!(), || unreachable!()).is_err());
+    let mut staging = [0x91; 16];
+    let mut output = [0x46; 35];
+    let previous = [0x37; 35];
+    let retry = [0x59; 35];
+    for cancel_after in 0..=5 {
+        let mut calls = 0;
+        let pending = Cell::new(false);
+        stop.store(cancel_after == 0, Ordering::Relaxed);
+        let aborted = upload_snapshot_region(
+            Some(&mut staging),
+            0,
+            &previous,
+            Some(&stop),
+            |offset, bytes| {
+                assert!(!pending.replace(true));
+                let start = offset as usize;
+                output[start..start + bytes.len()].copy_from_slice(bytes);
+                calls += 1;
+                stop.store(calls == cancel_after, Ordering::Relaxed);
+                Ok(())
+            },
+            || {
+                assert!(pending.replace(false));
+                Ok(())
+            },
+        );
+        assert!(aborted.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(calls, cancel_after);
+        assert!(!pending.get());
+        stop.store(false, Ordering::Relaxed);
+        upload_snapshot_region(
+            Some(&mut staging),
+            0,
+            &retry,
+            Some(&stop),
+            |offset, bytes| {
+                let start = offset as usize;
+                output[start..start + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            },
+            || Ok(()),
+        ).unwrap();
+        assert_eq!(output, retry);
+    }
+}
+
+#[test]
+fn large_snapshot_upload_bounds_each_worker_batch_and_covers_odd_tails() {
+    let block = 32 * 1024 * 1024;
+    let mut staging = vec![0; 2 * (block + 1)];
+    let mut src = vec![0x9e; block + 31];
+    for (i, shard) in src.chunks_mut(4093).enumerate() {
+        shard[0] = i as u8;
+    }
+    let mut seen = 0;
+    let mut waits = 0;
+    upload_snapshot_region(
+        Some(&mut staging),
+        235,
+        &src,
+        None,
+        |address, bytes| {
+            assert!(bytes.len() <= block);
+            assert_eq!(address as usize, 235 + seen);
+            assert_eq!(bytes, &src[seen..seen + bytes.len()]);
+            seen += bytes.len();
+            Ok(())
+        },
+        || {
+            waits += 1;
+            Ok(())
+        },
+    ).unwrap();
+    assert_eq!(waits, 2);
+    assert_eq!(seen, src.len());
+    assert_eq!(&staging[block + 31..block + 37], &[0; 6]);
+}
+
+#[test]
+fn large_snapshot_upload_ping_pongs_and_drains_the_final_transfer() {
+    use std::cell::Cell;
+    let payload: Vec<_> = (0..97_u8).collect();
+    for len in [0, 1, 7, 8, 9, 16, 17, 97] {
+        let mut staging = [0xff; 17];
+        let mut output = [0xcd; 109];
+        let pending = Cell::new(false);
+        let base = staging.as_ptr() as usize;
+        let mut calls = 0;
+        upload_snapshot_region(
+            Some(&mut staging),
+            3,
+            &payload[..len],
+            None,
+            |address, bytes| {
+                assert!(!pending.replace(true));
+                assert_eq!(bytes.as_ptr() as usize, base + calls % 2 * 8);
+                assert!(!bytes.is_empty() && bytes.len() <= 8);
+                let start = address as usize;
+                output[start..start + bytes.len()].copy_from_slice(bytes);
+                calls += 1;
+                Ok(())
+            },
+            || {
+                assert!(pending.replace(false));
+                Ok(())
+            },
+        ).unwrap();
+        assert!(!pending.get());
+        assert_eq!(calls, len.div_ceil(8));
+        assert_eq!(&output[3..3 + len], &payload[..len]);
+        assert!(output[..3].iter().chain(&output[3 + len..]).all(|&b| b == 0xcd));
+    }
+    upload_snapshot_region(None, 19, &payload, None, |address, bytes| {
+        assert_eq!(address, 19);
+        assert_eq!(bytes.as_ptr(), payload.as_ptr());
+        Ok(())
+    }, || panic!("pinned input is synchronized once per snapshot")).unwrap();
+    let mut waits = 0;
+    let error = upload_snapshot_region(Some(&mut [0; 16]), 11, &payload, None, |address, _| {
+        anyhow::ensure!(address != 19, "copy failed");
+        Ok(())
+    }, || {
+        waits += 1;
+        Ok(())
+    });
+    assert_eq!(error.unwrap_err().to_string(), "copy failed");
+    assert_eq!(waits, 2);
+    assert!(upload_snapshot_region(Some(&mut [0; 1]), 11, &payload, None, |_, _| unreachable!(), || unreachable!()).is_err());
+}
+
+#[test]
+fn memory_only_static_prefixes_are_excluded_from_hibernation() {
+    let dir = wave2a_unique_dir("private-prefix");
+    let mut bank = qwen4_cache::ToolStateBank::open(&dir, 1 << 20).unwrap();
+    let raw = t3a_blind_job(&[3, 4, 5], 0, false).raw;
+    let expected = raw.build_state().unwrap();
+    for (path, target) in [(Some(dir.as_path()), None), (None, Some(&bank))] {
+        let durable = raw.build_static_prefix(path, target).unwrap();
+        assert_eq!(durable, expected);
+    }
+    let protected = t3a_blind_job(&[3, 4, 5], 0, true).raw;
+    assert!(protected.build_static_prefix(None, None).is_err());
+    let state = raw.build_static_prefix(None, None).unwrap();
+    assert_eq!(state.payload(), expected.payload());
+    assert!(!state.header().has_payload_checksum());
+    let mut cache = StaticPrefixStateCache::new(1);
+    let now = std::time::Instant::now();
+    cache.insert(None, &raw.prompt_tokens, Arc::new(state), now, 60);
+    let stats = hibernate_static_cache_to_bank(&cache, &mut bank, now);
+    assert_eq!(stats.skipped_states, 1);
+    assert_eq!(stats.persisted_states, 0);
+    assert_eq!(bank.discovered_count(), 0);
+    cache.insert(None, &raw.prompt_tokens, Arc::new(expected), now, 60);
+    assert_eq!(hibernate_static_cache_to_bank(&cache, &mut bank, now).persisted_states, 1);
+    let mut reloaded = qwen4_cache::ToolStateBank::open(&dir, 1 << 20).unwrap();
+    assert_eq!(reloaded.preload_all(true).unwrap(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn memory_only_radix_snapshot_preserves_every_section_of_a_durable_copy() {
+    let mut raw = wave4b_raw_state(&(0..32).collect::<Vec<_>>());
+    raw.weights_fingerprint = 77123;
+    raw.tool_id = LCP_RADIX_TOOL_ID.into();
+    for sparse in [false, true] {
+        if sparse {
+            let end = raw.buf.len();
+            raw.buf.extend([73; 2112]);
+            raw.spans.qsa_pooled_k = Some(end..raw.buf.len());
+            raw.spans.qsa_valid_len = 32;
+        }
+        let durable = raw.build_state().unwrap();
+        let radix = raw.build_memory_prefix().unwrap();
+        assert_eq!(radix.payload(), durable.payload());
+        assert_eq!(radix.prompt_tokens(), durable.prompt_tokens());
+        assert_eq!(radix.qsa_valid_len(), durable.qsa_valid_len());
+        assert_eq!(radix.header().weights_fingerprint, durable.header().weights_fingerprint);
+        assert!(durable.header().payload_checksum_crc32c.is_some());
+        assert_eq!(radix.header().payload_checksum_crc32c, None);
+    }
+}
+
+#[test]
+fn document_checkpoint_reuses_a_complete_page_before_the_question() {
+    let mut prompt = vec![1; 3_138];
+    prompt[3020] = 2;
+    prompt[3117] = 2;
+    prompt[3137] = 2;
+    let first = document_checkpoint(&prompt, |token| token == 2).unwrap();
+    assert_eq!(first, 3104);
+    assert_eq!(first % qwen4_core::DEFAULT_PAGE_SIZE, 0);
+    let mut follow_up = prompt[..3118].to_vec();
+    follow_up.extend([7; 47]);
+    assert_eq!(Some(first), document_checkpoint(&follow_up, |token| token == 2));
+    assert_eq!(prompt[..first], follow_up[..first]);
+}
+
+#[test]
+fn document_checkpoint_leaves_short_and_unstructured_text_unchanged() {
+    for n in [0, 1, 512, 1023, LCP_RADIX_MAX_CAPTURED_TOKENS + 1] {
+        assert_eq!(document_checkpoint(&vec![0; n], |_| true), None);
+    }
+    let mut prompt = vec![0; 1849];
+    prompt[1024] = 3;
+    assert_eq!(document_checkpoint(&prompt, |token| token == 3), None);
+    assert_eq!(document_checkpoint(&prompt, |_| false), None);
+}
+
 #[test]
 fn kv_snapshot_byte_layout_handles_bf16_and_fp8_scales() {
     assert_eq!(
@@ -1012,6 +1601,256 @@ fn wave3b_concurrent_telemetry_falls_back_to_snapshot_while_pool_is_taken() {
     assert_eq!(concurrent_pool_view(None, None), None);
     let cache = cache_snap_with_pool(crate::telemetry::CacheSnap::default(), Some(snap));
     assert_eq!((cache.kv_pages_total, cache.kv_pages_used, cache.active_slots), (1000, 40, 3));
+}
+
+#[test]
+fn session_restore_borrows_all_legacy_and_compact_sections_after_validation() {
+    for depth in [16, 17, 31, 32] {
+        let mut raw = wave4b_raw_state(&(0..depth as i32).collect::<Vec<_>>());
+        raw.weights_fingerprint = 101;
+        let plan = QsaSnapshot::new(depth, 512, 2).unwrap();
+        for sparse in [false, true] {
+            if sparse {
+                let start = raw.buf.len();
+                raw.buf.extend((0..plan.bytes).map(|i| (i % 239) as u8));
+                raw.spans.qsa_pooled_k = Some(start..raw.buf.len());
+                raw.spans.qsa_valid_len = depth;
+            }
+            let encoded: Arc<[u8]> = raw.encode_ordinary_session().unwrap().into();
+            let reference = decode_session_payload_ephemeral(&encoded).unwrap();
+            let mut tokens = raw.prompt_tokens.clone();
+            tokens.extend([5, 1]);
+            let data = SessionRestore::from_payload(Arc::clone(&encoded), depth, &tokens)
+                .unwrap().unwrap();
+            let (h, bytes, sanitize) = data.parts();
+            assert!(std::ptr::eq(bytes, &*encoded));
+            assert!(!sanitize);
+            assert_eq!(data.header().prompt_token_len, depth);
+            assert_eq!(h.weights_fingerprint, 101);
+            assert_eq!(h.next_rope_pos, raw.next_rope_pos);
+            assert_eq!(data.mtp_last_hc(), reference.mtp_last_hc());
+            let section = |s: qwen4_cache::SectionSpan| &bytes[s.offset..s.offset + s.len];
+            for (span, expected) in [
+                (h.prompt_tokens_bytes, reference.prompt_tokens_bytes()),
+                (h.full_k_bytes, reference.full_k()),
+                (h.full_v_bytes, reference.full_v()),
+                (h.mtp_k_bytes, reference.mtp_k()),
+                (h.mtp_v_bytes, reference.mtp_v()),
+                (h.ssm_bytes, reference.ssm()),
+                (h.conv_bytes, reference.conv()),
+                (h.ple_conv_bytes, reference.ple_conv()),
+                (h.qsa_pooled_k_bytes, reference.qsa_pooled_k()),
+            ] {
+                assert_eq!(section(span), expected);
+            }
+            let qsa = section(h.qsa_pooled_k_bytes);
+            assert_eq!(plan.matches(depth, h.qsa_valid_len, qsa.len()), sparse);
+            if sparse {
+                for range in (0..2).flat_map(|layer| plan.ranges(layer)) {
+                    assert_eq!(&qsa[range.clone()], &reference.qsa_pooled_k()[range]);
+                }
+            }
+            let blind = SessionRestore::Snapshot(Arc::new(reference.with_zeroize_on_drop()));
+            assert!(blind.parts().2);
+            assert_eq!(blind.mtp_last_hc(), data.mtp_last_hc());
+        }
+    }
+}
+
+#[test]
+fn session_restore_keeps_staged_disk_bytes_immutable_until_the_last_reader_releases_them() {
+    use qwen4_cache::ttl_session_cache::{CheckpointStoreConfig, LookupStep};
+    let dir = std::env::temp_dir().join(format!("qwen4_staged_ssd_{}", std::process::id()));
+    let mut cache = EngineSessionCaches::new(
+        CheckpointStoreConfig {
+            ram_budget_bytes: 0,
+            ssd_dir: Some(dir.clone()),
+            max_ttl: std::time::Duration::from_secs(600),
+        }, 4096, 0xABCD,
+    ).unwrap();
+    let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 300);
+    let tokens: Vec<i32> = (0..128).collect();
+    let raw = wave4b_raw_state(&tokens);
+    let bytes = raw.encode_ordinary_session().unwrap();
+    cache.save_checkpoint(&contract, &tokens, &[], &[], tokens.len(), &bytes).unwrap();
+    let Some(LookupStep::NeedSsdRead(pending)) =
+        cache.restore_checkpoint_no_io(&contract, &tokens, &[], &[]).unwrap()
+    else {
+        panic!("checkpoint must be on disk");
+    };
+    let mut buf = Arc::new(vec![0x91; bytes.len() + 17]);
+    let original = buf.as_ptr();
+    let read = |buf: &mut Arc<Vec<u8>>| {
+        SessionRestore::from_ssd(&pending, Some(buf), &tokens, || false).unwrap().unwrap()
+    };
+    let staged = read(&mut buf);
+    assert_eq!(staged.parts().1.as_ptr(), original);
+    assert_eq!(staged.parts().1, bytes);
+    assert_eq!(staged.mtp_last_hc(), raw.build_state().unwrap().mtp_last_hc());
+    assert!(Arc::get_mut(&mut buf).is_none());
+    let other = read(&mut buf);
+    assert_ne!(other.parts().1.as_ptr(), original);
+    assert_eq!(staged.parts().1, other.parts().1);
+    drop(staged);
+    assert!(Arc::get_mut(&mut buf).is_some());
+    assert_eq!(&buf[bytes.len()..], &[0x91; 17]);
+    assert_eq!(read(&mut buf).parts().1.as_ptr(), original);
+    assert_eq!(read(&mut Arc::new(vec![0; 16])).parts().1, bytes);
+    assert!(SessionRestore::from_ssd(&pending, Some(&mut buf), &[0; 128], || false).unwrap().is_none());
+    for cancel_at in 1..=4 {
+        assert_eq!(read(&mut buf).parts().1.as_ptr(), original);
+        let mut checks = 0;
+        assert!(SessionRestore::from_ssd(&pending, Some(&mut buf), &tokens, || {
+            checks += 1;
+            checks == cancel_at
+        }).unwrap().is_none());
+        assert!(Arc::get_mut(&mut buf).is_some());
+        assert!(buf[..bytes.len()].iter().all(|&b| b == 0));
+        assert_eq!(&buf[bytes.len()..], &[0x91; 17]);
+    }
+    assert!(SessionRestore::from_ssd::<Vec<u8>>(&pending, None, &tokens, || true).unwrap().is_none());
+    assert!(buf[..bytes.len()].iter().all(|&b| b == 0));
+    assert_eq!(&buf[bytes.len()..], &[0x91; 17]);
+    drop(cache);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn session_restore_requires_one_complete_kv_block_per_target_layer() {
+    let raw = wave4b_raw_state(&[1, 2, 3]);
+    let state = raw.build_state().unwrap();
+    let h = state.header();
+    assert!(validate_snapshot_layers(h, 2).is_ok());
+    assert!(validate_snapshot_layers(h, 10).is_err());
+    for number in [0, 1, usize::MAX] {
+        let mut bad = h.clone();
+        bad.num_full_layers = number;
+        assert!(validate_snapshot_layers(&bad, 2).is_err());
+    }
+    let mut short = h.clone();
+    short.full_v_bytes.len -= 1;
+    assert!(validate_snapshot_layers(&short, 2).is_err());
+}
+
+#[test]
+fn session_restore_rejects_a_wrong_prefix_or_malformed_sections_before_upload() {
+    let tokens = vec![12, 13, -5, 717];
+    let raw = wave4b_raw_state(&tokens);
+    let bytes = raw.encode_ordinary_session().unwrap();
+    let read = |data: &[u8], depth, prompt: &[i32]| {
+        SessionRestore::from_payload(data.into(), depth, prompt)
+    };
+    assert!(read(&bytes, 3, &tokens).unwrap().is_none());
+    assert!(read(&bytes, 4, &tokens[..3]).unwrap().is_none());
+    assert!(read(&bytes, 4, &[12, 13, -5, 718]).unwrap().is_none());
+    for len in [0, 7, 15, 48, bytes.len() - 1] {
+        assert!(read(&bytes[..len], 4, &tokens).is_err());
+    }
+    let mut extra = bytes.clone();
+    extra.extend([0; 17]);
+    assert!(read(&extra, 4, &tokens).is_err());
+    let mut corrupt = bytes.clone();
+    corrupt[8..16].fill(0xff);
+    assert!(read(&corrupt, 4, &tokens).is_err());
+    let valid = read(&bytes, 4, &tokens).unwrap().unwrap();
+    let k = valid.header().mtp_k_bytes;
+    let mut missing = bytes;
+    missing[k.offset - 8..k.offset].fill(0);
+    missing.drain(k.offset..k.offset + k.len);
+    assert!(read(&missing, 4, &tokens).is_err());
+}
+
+#[test]
+fn ordinary_session_encoding_matches_durable_bytes_without_snapshot_padding() {
+    for dtype in [KvCacheDType::FP8E4M3, KvCacheDType::BF16] {
+        for (mtp, ple, sparse) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let mut raw = wave4b_raw_state(&[1, 0, i32::MIN, i32::MAX, -42]);
+            raw.weights_fingerprint = u64::MAX;
+            raw.next_rope_pos = -85;
+            raw.kv_dtype = dtype;
+            raw.release = "session\n\t\"/東京".into();
+            if !mtp {
+                raw.spans.mtp_k = None;
+                raw.spans.mtp_v = None;
+                raw.spans.mtp_last_hc = None;
+            }
+            if !ple {
+                raw.spans.ple_conv = None;
+            }
+            if sparse {
+                let start = raw.buf.len();
+                raw.buf.extend([0xb5; 2112]);
+                raw.spans.qsa_pooled_k = Some(start..raw.buf.len());
+                raw.spans.qsa_valid_len = 5;
+            }
+            raw.buf.extend([0xab; 257]);
+            let expected = raw.build_state().unwrap();
+            let encoded = raw.encode_ordinary_session().unwrap();
+            assert_eq!(encoded, encode_session_payload(&expected));
+            assert_eq!(encoded.capacity(), encoded.len());
+            assert_eq!(decode_session_payload(&encoded).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn ordinary_session_direct_header_limit_fits_escaped_names_and_all_sections() {
+    let span = qwen4_cache::SectionSpan { offset: usize::MAX, len: usize::MAX };
+    let header = qwen4_cache::StateSnapshotHeader {
+        version: u32::MAX,
+        tool_id: "\u{1}".into(),
+        release: "\u{1}".repeat(MAX_DIRECT_SESSION_ID_BYTES - 1),
+        prompt_hash_fnv1a64: u64::MAX,
+        prompt_token_len: usize::MAX,
+        next_rope_pos: i32::MIN,
+        kv_dtype: KvCacheDType::FP8E4M3,
+        num_full_layers: usize::MAX,
+        has_mtp_kv: false,
+        num_linear_layers: usize::MAX,
+        has_ple_conv: false,
+        full_k_bytes: span,
+        full_v_bytes: span,
+        mtp_k_bytes: span,
+        mtp_v_bytes: span,
+        mtp_last_hc_bytes: span,
+        ssm_bytes: span,
+        conv_bytes: span,
+        ple_conv_bytes: span,
+        prompt_tokens_bytes: span,
+        payload_checksum_fnv1a64: u64::MAX,
+        payload_checksum_crc32c: Some(u32::MAX),
+        weights_fingerprint: u64::MAX,
+        qsa_pooled_k_bytes: span,
+        qsa_valid_len: usize::MAX,
+    };
+    assert!(16 + header.to_json().len() <= qwen4_cache::HEADER_BOUNDARY_BYTES);
+}
+
+#[test]
+fn ordinary_session_encoding_preserves_rejections_and_large_metadata() {
+    for case in 0..6 {
+        let mut raw = wave4b_raw_state(&[1, 3, 5]);
+        match case {
+            0 => raw.tool_id = "  ".into(),
+            1 => raw.release.clear(),
+            2 => raw.prompt_tokens.clear(),
+            3 => raw.spans.mtp_k = None,
+            4 => raw.spans.mtp_v = None,
+            _ => raw.release = "\u{1}".repeat(700),
+        }
+        let expected = raw.build_state().unwrap_err();
+        let actual = raw.encode_ordinary_session().unwrap_err();
+        assert_eq!(actual.root_cause().to_string(), expected.root_cause().to_string());
+    }
+    let mut raw = wave4b_raw_state(&[1, 3, 5]);
+    raw.release = "x".repeat(2500);
+    let expected = raw.build_state().unwrap();
+    assert_eq!(raw.encode_ordinary_session().unwrap(), encode_session_payload(&expected));
 }
 
 #[test]
@@ -2459,7 +3298,7 @@ fn t3a_blind_restore_staging_is_zeroized_in_full_after_every_upload() {
 
     for payload in [&large, &small] {
         let mut seen = Vec::new();
-        upload_via_staging(&mut staging, payload, true, |bytes| {
+        upload_via_staging(&mut staging, payload, SnapshotStaging::Protected, |bytes| {
             seen = bytes.to_vec();
             Ok(())
         })
@@ -2468,7 +3307,7 @@ fn t3a_blind_restore_staging_is_zeroized_in_full_after_every_upload() {
         assert!(staging.iter().all(|b| *b == 0), "plaintext survived in the staging buffer");
     }
 
-    let err = upload_via_staging(&mut staging, &large, true, |_| -> anyhow::Result<()> {
+    let err = upload_via_staging(&mut staging, &large, SnapshotStaging::Protected, |_| -> anyhow::Result<()> {
         anyhow::bail!("injected H2D failure")
     });
     assert!(err.is_err());
@@ -2476,7 +3315,7 @@ fn t3a_blind_restore_staging_is_zeroized_in_full_after_every_upload() {
 
     let mut staging = vec![T3A_SENTINEL; 64];
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = upload_via_staging(&mut staging, &small, true, |_| -> anyhow::Result<()> {
+        let _ = upload_via_staging(&mut staging, &small, SnapshotStaging::Protected, |_| -> anyhow::Result<()> {
             panic!("injected panic mid-upload")
         });
     }));
@@ -2484,7 +3323,7 @@ fn t3a_blind_restore_staging_is_zeroized_in_full_after_every_upload() {
     assert!(staging.iter().all(|b| *b == 0), "a panic left plaintext in staging");
 
     let mut staging = vec![T3A_SENTINEL; 64];
-    upload_via_staging(&mut staging, &small, false, |_| Ok(())).expect("upload");
+    upload_via_staging(&mut staging, &small, SnapshotStaging::Direct, |_| Ok(())).expect("upload");
     assert_eq!(&staging[..48], small.as_slice());
     assert!(staging[48..].iter().all(|b| *b == T3A_SENTINEL));
 }
@@ -3587,6 +4426,37 @@ fn cache_mem_mapped_slice_packer_and_kv_16row_descs() {
 }
 
 #[test]
+fn pooled_sparse_snapshots_keep_partial_blocks_exact_on_both_sides_of_wrap() {
+    let layers = 10;
+    for slots in [16usize, 16384] {
+        for valid in [1, 2, 3, 4, slots - 3, slots, slots + 1, slots + 2, slots + 3, slots * 3 + 1] {
+            let plan = QsaSnapshot::new(valid, slots, layers).unwrap();
+            let blocks = valid.div_ceil(4);
+            let mut cursor = 0;
+            for layer in 0..layers {
+                let [keys, scales, tail] = plan.ranges(layer);
+                assert_eq!(keys, cursor..cursor + blocks * 128);
+                assert_eq!(scales, keys.end..keys.end + blocks * 4);
+                assert_eq!(tail, scales.end..scales.end + valid % 4 * 256);
+                assert_eq!(plan.tail_offset, (valid / 4 * 4 % slots) * 256);
+                assert!(plan.tail_offset + tail.len() <= slots * 256);
+                cursor = tail.end;
+            }
+            assert_eq!(cursor, plan.bytes);
+            assert_ne!(plan.bytes, valid / 4 * layers * 256);
+            assert!(plan.matches(valid, valid, cursor));
+            assert!(!plan.matches(valid + 1, valid, cursor));
+            assert!(!plan.matches(valid, valid - 1, cursor));
+            assert!(!plan.matches(valid, valid, cursor - 1));
+        }
+    }
+    for (n, slots, l) in [(0, 16, 10), (4, 0, 10), (14, 15, 10), (14, 2, 10),
+                          (10, 16, 0), (usize::MAX, 16, 10), (16, 16, usize::MAX)] {
+        assert!(QsaSnapshot::new(n, slots, l).is_none());
+    }
+}
+
+#[test]
 fn cache_mem_qsa_pooled_k_session_payload_roundtrip_and_spans() {
     let sizes = CaptureSizes {
         kv_layer_bytes: 32,
@@ -4534,4 +5404,140 @@ fn lcp_radix_guards_prompts_above_32768_from_splitting_recording_and_restoring_w
     assert!(decode_src.contains("should_restore_radix_snapshot(prompt_len, st.header())"));
     assert!(prefill_src.contains("should_restore_radix_snapshot(prompt_len, st.header())"));
     assert!(prefill_src.contains("should_restore_radix_snapshot(tokens.len(), st.header())"));
+}
+
+#[test]
+fn cancelled_prefill_scrub_wipes_private_bytes_only_where_mapped() {
+    let pages = [4, 5, 6, 9, 10, 2];
+    let runs = coalesce_page_runs(&pages);
+    for width in [1usize, 4, 32] {
+        for mapped in 0..=12 * width {
+            let mut storage = vec![0x5a_u8; 13 * width];
+            for &(first, count) in &runs {
+                if let Some(bytes) = mapped_scrub_range(mapped, first as usize, count as usize, width) {
+                    assert!(!bytes.is_empty());
+                    assert!(bytes.end <= mapped);
+                    storage[bytes].fill(0);
+                }
+            }
+            for (offset, byte) in storage.iter().enumerate() {
+                let private = pages.contains(&((offset / width) as u32));
+                let sensitive = private && offset < mapped;
+                assert_eq!(*byte, if sensitive { 0 } else { 0x5a });
+            }
+        }
+    }
+}
+
+fn private_scrub_test_layers(pages: usize) -> [[(u64, usize); 4]; 10] {
+    std::array::from_fn(|l| {
+        std::array::from_fn(|i| {
+            let ptr = (4 * l + i + 1) as u64 * (1 << 25);
+            (ptr, pages * [8192, 8192, 128, 128][i])
+        })
+    })
+}
+
+#[test]
+fn private_scrub_tiles_preserve_sparse_page_ids_and_cover_all_layers() {
+    let layers = private_scrub_test_layers(1026);
+    for (pages, launches) in [(1, 1), (256, 1), (257, 2), (513, 3)] {
+        let ids = (0..pages).rev().map(|p| 2 * p + 1).collect::<Vec<u32>>();
+        let mut submitted = Vec::new();
+        let mut calls = 0;
+        let fused = scrub_private_page_tiles(&ids, layers.into_iter(), |plan, count| {
+            assert_eq!(std::mem::size_of_val(plan), 1344);
+            assert_eq!(plan.layers, layers.map(|buffers| buffers.map(|(ptr, _)| ptr)));
+            assert!((1..=256).contains(&count));
+            submitted.extend_from_slice(&plan.pages[..count as usize]);
+            calls += 1;
+            Ok(())
+        }).unwrap();
+        assert!(fused);
+        assert_eq!(calls, launches);
+        assert_eq!(submitted, ids);
+    }
+}
+
+#[test]
+fn private_scrub_tiles_reject_every_partial_mapping_before_the_first_launch() {
+    let full = private_scrub_test_layers(514);
+    let ids = (0..257).map(|p| 2 * p + 1).collect::<Vec<u32>>();
+    let never_launch = |_: &mut PrivateScrubPages, _: u32| panic!("unsafe page scrub");
+    for layer in 0..10 {
+        for region in 0..4 {
+            let (ptr, bytes) = full[layer][region];
+            for bad in [(ptr, bytes - 1), (0, bytes), (ptr + 1, bytes), (u64::MAX - 15, bytes)] {
+                let mut partial = full;
+                partial[layer][region] = bad;
+                assert!(!scrub_private_page_tiles(&ids, partial.into_iter(), never_launch).unwrap());
+            }
+        }
+    }
+    let mut extra = full.to_vec();
+    extra.push(full[0]);
+    assert!(!scrub_private_page_tiles(&ids, extra.into_iter(), never_launch).unwrap());
+    assert!(!scrub_private_page_tiles(&ids, full.into_iter().take(9), never_launch).unwrap());
+    assert!(!scrub_private_page_tiles(&[u32::MAX], full.into_iter(), never_launch).unwrap());
+    assert!(!scrub_private_page_tiles(&[], full.into_iter(), never_launch).unwrap());
+}
+
+#[test]
+fn private_scrub_tiles_report_a_failed_launch_for_full_range_fallback() {
+    let layers = private_scrub_test_layers(768);
+    let pages: Vec<_> = (0..768u32).collect();
+    let mut calls = 0;
+    let result = scrub_private_page_tiles(&pages, layers.into_iter(), |_, _| {
+        calls += 1;
+        anyhow::ensure!(calls != 2, "second tile failed");
+        Ok(())
+    });
+    assert_eq!(calls, 2);
+    assert_eq!(result.unwrap_err().to_string(), "second tile failed");
+}
+
+#[test]
+fn cancelled_prefill_scrub_covers_partial_recurrent_and_draft_allocations() {
+    for stride in [
+        CONCURRENT_SLOT_STATE_BYTES,
+        CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES,
+        CONCURRENT_SPEC_RING_BYTES,
+    ] {
+        let bytes = 8 * stride;
+        assert_eq!(mapped_scrub_range(bytes, 8, 1, stride), None);
+        assert_eq!(mapped_scrub_range(bytes + 13, 8, 1, stride), Some(bytes..bytes + 13));
+        assert_eq!(mapped_scrub_range(bytes, 7, 1, stride), Some(7 * stride..bytes));
+        assert_eq!(mapped_scrub_range(bytes, 7, 0, stride), None);
+        assert_eq!(mapped_scrub_range(bytes, usize::MAX, 1, stride), None);
+        assert_eq!(mapped_scrub_range(bytes, 7, usize::MAX, stride), Some(7 * stride..bytes));
+    }
+}
+
+#[test]
+fn cancelled_prefill_recycled_pages_are_scrubbed_by_physical_range() {
+    use qwen4_cache::paged_slot_pool::{KV_PAGE_TOKENS, SlotPriority::Interactive};
+    let mut sched = wave2c_scheduler(4, 69_632);
+    for prompt in [51_728usize, 1_048_576] {
+        let pages = prompt.div_ceil(KV_PAGE_TOKENS);
+        for job in 1..=4 {
+            let slot = sched.admit(job, Interactive, prompt, 64).unwrap();
+            let table = &sched.slot_state(slot).unwrap().page_table;
+            let contents = table.clone();
+            let runs = private_scrub_page_runs(table);
+            assert_eq!(runs.len(), 1, "{pages} recycled pages on round {job}");
+            assert_eq!(runs[0], (0, pages as u32));
+            assert_eq!(table, &contents);
+            sched.release(slot).unwrap();
+        }
+    }
+    let pages = [19, 17, 15, 14, 18, 1, 0, 4, 3];
+    let runs = private_scrub_page_runs(&pages);
+    assert_eq!(runs, [(0, 2), (3, 2), (14, 2), (17, 3)]);
+    let mut memory = [0x7a_u8; 21];
+    for (start, len) in runs {
+        memory[start as usize..(start + len) as usize].fill(0);
+    }
+    for (i, value) in memory.into_iter().enumerate() {
+        assert_eq!(value, if pages.contains(&(i as u32)) { 0 } else { 0x7a });
+    }
 }

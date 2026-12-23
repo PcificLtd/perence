@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
@@ -45,6 +45,7 @@ pub const QWEN4_PAT_STR: &str = concat!(
 #[derive(Debug)]
 pub struct Qwen4Tokenizer {
     pat: Regex,
+    parallel_requests: Arc<()>,
     mergeable_ranks: HashMap<Arc<[u8]>, i32>,
     special_tokens: HashMap<String, i32>,
     special_by_first_byte: Box<[Vec<(String, i32)>; 256]>,
@@ -168,7 +169,8 @@ impl Qwen4Tokenizer {
         known_specials: HashMap<i32, String>,
         num_reserved_special_tokens: usize,
     ) -> Result<Self> {
-        let pat = Regex::new(QWEN4_PAT_STR).context("failed to compile Qwen4 regex")?;
+        let regular = QWEN4_PAT_STR.replace(r"|\s+(?!\S)", "");
+        let pat = Regex::new(&regular).context("failed to compile Qwen4 regex")?;
         let num_base_tokens = mergeable_ranks.len();
 
         let empty_bytes: Arc<[u8]> = Arc::from(&[][..]);
@@ -229,6 +231,7 @@ impl Qwen4Tokenizer {
 
         Ok(Self {
             pat,
+            parallel_requests: Arc::new(()),
             mergeable_ranks: shared_mergeable_ranks,
             special_tokens,
             special_by_first_byte,
@@ -300,14 +303,22 @@ impl Qwen4Tokenizer {
     }
 
     pub fn byte_pair_encode(&self, piece: &[u8]) -> Vec<i32> {
+        let mut out = Vec::new();
+        self.append_byte_pairs(piece, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn append_byte_pairs(&self, piece: &[u8], parts: &mut Vec<(usize, usize)>, out: &mut Vec<i32>) {
         if piece.is_empty() {
-            return Vec::new();
+            return;
         }
         if let Some(&rank) = self.mergeable_ranks.get(piece) {
-            return vec![rank];
+            out.push(rank);
+            return;
         }
 
-        let mut parts: Vec<(usize, usize)> = (0..=piece.len()).map(|i| (i, usize::MAX)).collect();
+        parts.clear();
+        parts.extend((0..=piece.len()).map(|i| (i, usize::MAX)));
 
         let get_rank = |parts: &[(usize, usize)], start_idx: usize, skip: usize| -> Option<usize> {
             if start_idx + skip + 2 < parts.len() {
@@ -320,7 +331,7 @@ impl Qwen4Tokenizer {
         };
 
         for i in 0..parts.len().saturating_sub(2) {
-            if let Some(rank) = get_rank(&parts, i, 0) {
+            if let Some(rank) = get_rank(parts, i, 0) {
                 parts[i].1 = rank;
             }
         }
@@ -336,34 +347,57 @@ impl Qwen4Tokenizer {
                 break;
             }
             let i = min_rank.1;
-            parts[i].1 = get_rank(&parts, i, 1).unwrap_or(usize::MAX);
+            parts[i].1 = get_rank(parts, i, 1).unwrap_or(usize::MAX);
             if i > 0 {
-                parts[i - 1].1 = get_rank(&parts, i - 1, 1).unwrap_or(usize::MAX);
+                parts[i - 1].1 = get_rank(parts, i - 1, 1).unwrap_or(usize::MAX);
             }
             parts.remove(i + 1);
         }
 
-        let mut out = Vec::with_capacity(parts.len().saturating_sub(1));
+        out.reserve(parts.len() - 1);
         for w in parts.windows(2) {
             let sub = &piece[w[0].0..w[1].0];
             if let Some(&rank) = self.mergeable_ranks.get(sub) {
                 out.push(rank);
             }
         }
-        out
     }
 
-    pub(crate) fn encode_ordinary_sequential_into(&self, text: &str, out: &mut Vec<i32>) {
-        if text.is_empty() {
-            return;
-        }
-        for matched in self.pat.find_iter(text).flatten() {
-            let piece = matched.as_str().as_bytes();
-            if let Some(&rank) = self.mergeable_ranks.get(piece) {
-                out.push(rank);
-            } else {
-                out.extend(self.byte_pair_encode(piece));
+    fn ordinary_pieces<'a>(pattern: &'a Regex, text: &'a str) -> impl Iterator<Item = &'a str> {
+        let mut pos = 0;
+        std::iter::from_fn(move || {
+            let matched = pattern.find_from_pos(text, pos).ok()??;
+            pos = matched.end();
+            if pos < text.len()
+                && let Some(last) = matched.as_str().chars().next_back()
+                && last.is_whitespace()
+                && !matches!(last, '\r' | '\n')
+                && last.len_utf8() < matched.as_str().len()
+            {
+                pos -= last.len_utf8();
             }
+            Some(&text[matched.start()..pos])
+        })
+    }
+
+    fn encode_ordinary_sequential_into(&self, pattern: &Regex, text: &str, out: &mut Vec<i32>) {
+        let mut parts = Vec::new();
+        for matched in Self::ordinary_pieces(pattern, text) {
+            self.append_byte_pairs(matched.as_bytes(), &mut parts, out);
+        }
+    }
+
+    fn claim_worker_group(&self, chunks: usize) -> (Arc<()>, usize) {
+        let active = Arc::clone(&self.parallel_requests);
+        let group = (Arc::strong_count(&active) - 1).min(chunks);
+        (active, group)
+    }
+
+    fn worker_pattern(&self, bytes: usize) -> Cow<'_, Regex> {
+        if bytes < 8192 {
+            Cow::Borrowed(&self.pat)
+        } else {
+            Cow::Owned(self.pat.clone())
         }
     }
 
@@ -379,13 +413,26 @@ impl Qwen4Tokenizer {
             if max_threads > 1 {
                 let chunks = split_ordinary_newline_chunks(text, max_threads);
                 if chunks.len() > 1 {
+                    let (_active, group_size) = self.claim_worker_group(chunks.len());
+                    let encode = |pieces: &[&str], dst: &mut Vec<i32>| {
+                        let size: usize = pieces.iter().map(|p| p.len()).sum();
+                        let pattern = self.worker_pattern(size / pieces.len());
+                        dst.reserve(size / 3 + 16);
+                        for piece in pieces {
+                            self.encode_ordinary_sequential_into(&pattern, piece, dst);
+                        }
+                    };
+                    if group_size == chunks.len() {
+                        encode(&chunks, out);
+                        return;
+                    }
                     let parts: Vec<Vec<i32>> = std::thread::scope(|s| {
                         let handles: Vec<_> = chunks
-                            .into_iter()
-                            .map(|chunk| {
+                            .chunks(group_size)
+                            .map(|group| {
                                 s.spawn(move || {
-                                    let mut local = Vec::with_capacity(chunk.len() / 3 + 16);
-                                    self.encode_ordinary_sequential_into(chunk, &mut local);
+                                    let mut local = Vec::new();
+                                    encode(group, &mut local);
                                     local
                                 })
                             })
@@ -404,7 +451,7 @@ impl Qwen4Tokenizer {
                 }
             }
         }
-        self.encode_ordinary_sequential_into(text, out);
+        self.encode_ordinary_sequential_into(&self.pat, text, out);
     }
 
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Vec<i32> {
@@ -758,6 +805,133 @@ mod tests {
         specials.insert(248_069, "</think>".to_string());
 
         Qwen4Tokenizer::from_in_memory(ranks, specials).expect("build test tokenizer")
+    }
+
+    #[test]
+    fn ordinary_piece_boundaries_match_the_original_pattern() {
+        let tok = byte_level_test_tokenizer();
+        let reference = Regex::new(QWEN4_PAT_STR).unwrap();
+        let verify = |text: &str| {
+            let expected = reference.find_iter(text).map(|m| m.unwrap().as_str());
+            let actual = Qwen4Tokenizer::ordinary_pieces(&tok.pat, text);
+            assert!(actual.eq(expected), "mismatched pieces in {text:?}");
+        };
+        for text in [
+            "",
+            "can't won't 'd 'LL 're 'VE 'ſ 'twelve 's\nDüsseldorf e\u{301}",
+            " \u{2003}\u{3000}日本語の行\n中文漢字 １２3 ㊊\u{0300}",
+            "नमस्ते संसार عربيّ עברית ١٣४ ไทย ภาษาไทย 한글",
+            "\u{200d}👨‍👩‍👧‍👦 🇯🇵 7️⃣ ✈️ ♥︎ 🤦🏽‍♂️",
+            "\0\t \u{b}\u{c} \r\n   \n\r \t\r\n \u{85}\u{2029}  ",
+            "    's\t\t123.45\n\t\u{a0}'re\\xFF\\n\u{200b}\\\"hello\\\"",
+            "<|im_start|>user\n<think>abc</think><|im_end|>\n<tool_call>",
+            "fn f(x: &[u8]) -> bool {\r\n  x == b\"x\\t\\0\" && x[1] != 0\r\n}\n",
+        ] {
+            verify(text);
+        }
+        let alphabet = [
+            "a", "A", "9", "!", " ", "\t", "\r", "\n", "\0", "'", "'t", "'LL", "\u{b}", "\u{a0}",
+            "\u{3000}", "\u{301}", "は", "文", "◌", "🍵", "💻", "\u{200d}", "٣",
+        ];
+        let mut mix = String::new();
+        for a in alphabet {
+            for b in alphabet {
+                for c in alphabet {
+                    mix.extend([a, b, c]);
+                }
+            }
+        }
+        verify(&mix);
+    }
+
+    #[test]
+    fn ordinary_pieces_preserve_long_offsets_and_special_token_policy() {
+        let tok = byte_level_test_tokenizer();
+        let reference = Regex::new(QWEN4_PAT_STR).unwrap();
+        let mut segment = String::new();
+        for i in 0..400 {
+            segment.push_str(&format!(
+                "case {i}: hello   world! 日本語 🍵 \\u0000 ٣٤\t'LL\r\n"
+            ));
+        }
+        let encode = |s: &str| {
+            reference
+                .find_iter(s)
+                .flat_map(|m| tok.byte_pair_encode(m.unwrap().as_str().as_bytes()))
+                .collect::<Vec<_>>()
+        };
+        let input = format!("<|im_start|>{segment}<|im_end|>");
+        let mut expected = vec![IM_START_ID];
+        expected.extend(encode(&segment));
+        expected.push(IM_END_ID);
+        assert_eq!(tok.tokenize_segment(&input, true), expected);
+        assert_eq!(tok.tokenize_segment(&input, false), encode(&input));
+        for n in [1, 2, 3, 8, 16] {
+            for chunk in split_ordinary_newline_chunks(&segment, n) {
+                let worker = tok.pat.clone();
+                assert!(
+                    Qwen4Tokenizer::ordinary_pieces(&worker, chunk)
+                        .eq(reference.find_iter(chunk).map(|m| m.unwrap().as_str()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_workers_keep_original_chunk_boundaries_and_release_the_budget() {
+        let tok = byte_level_test_tokenizer();
+        let input = format!("<|im_start|>{}<|im_end|>", "a\r\n  \n食べ物🍵\t  don't 123\n".repeat(1500));
+        let expected = [false, true].map(|special| tok.tokenize_segment(&input, special));
+        let mut active = Vec::new();
+        for concurrent in 1..=64 {
+            let (worker, group) = tok.claim_worker_group(16);
+            assert_eq!(group, concurrent.min(16));
+            active.push(worker);
+            if [1, 2, 7, 15, 64].contains(&concurrent) {
+                for (i, special) in [false, true].into_iter().enumerate() {
+                    assert_eq!(tok.tokenize_segment(&input, special), expected[i]);
+                }
+            }
+        }
+        drop(active);
+        assert_eq!(tok.claim_worker_group(16).1, 1);
+        assert_eq!(tok.claim_worker_group(4).1, 1);
+    }
+
+    #[test]
+    fn small_workers_share_the_pattern_and_large_workers_keep_matching_local() {
+        let tok = byte_level_test_tokenizer();
+        let input = "Voilà\t熱い 🍵\n".repeat(1024);
+        let expected: Vec<_> = Qwen4Tokenizer::ordinary_pieces(&tok.pat, &input).collect();
+        for size in [4096, 8191, 8192, input.len()] {
+            let worker = tok.worker_pattern(size);
+            assert_eq!(std::ptr::eq(&*worker, &tok.pat), size < 8192);
+            assert!(
+                Qwen4Tokenizer::ordinary_pieces(&worker, &input)
+                    .eq(expected.iter().copied())
+            );
+        }
+    }
+
+    #[test]
+    fn byte_pair_scratch_keeps_merge_priority_across_unrelated_pieces() {
+        let tok = byte_level_test_tokenizer();
+        let mut scratch = Vec::with_capacity(64);
+        let storage = scratch.as_ptr();
+        let mut out = vec![-1];
+        for piece in [
+            b"abche".as_slice(),
+            b"",
+            b"hello",
+            b"world!",
+            b"'s",
+            b"xab",
+            b"\xff",
+        ] {
+            tok.append_byte_pairs(piece, &mut scratch, &mut out);
+            assert_eq!(scratch.as_ptr(), storage);
+        }
+        assert_eq!(out, [-1, 271, 256, 261, 266, 33, 268, 120, 269, 255]);
     }
 
     #[test]
@@ -1183,7 +1357,7 @@ mod tests {
         assert_eq!(chunks.concat(), big);
 
         let mut seq = Vec::new();
-        tok.encode_ordinary_sequential_into(&big, &mut seq);
+        tok.encode_ordinary_sequential_into(&tok.pat, &big, &mut seq);
         let par = tok.tokenize_segment(&big, false);
         assert_eq!(
             par, seq,
@@ -1215,7 +1389,7 @@ mod tests {
         assert_eq!(chunks.concat(), big);
 
         let mut seq = Vec::new();
-        tok.encode_ordinary_sequential_into(&big, &mut seq);
+        tok.encode_ordinary_sequential_into(&tok.pat, &big, &mut seq);
         let par = tok.tokenize_segment(&big, false);
         assert_eq!(
             par, seq,

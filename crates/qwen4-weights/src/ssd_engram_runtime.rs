@@ -14,10 +14,11 @@ use serde::Deserialize;
 
 use crate::WeightsError;
 use crate::engram::{DEFAULT_TRIM_SLICE_BYTES, OS_PAGE_SIZE};
-use crate::flat_image::{FlatLoadMode, detect_flat_load_mode};
+use crate::flat_image::{FlatLoadMode, ShardUploadPlan, detect_flat_load_mode};
 use crate::nvfp4::fp8_e4m3_to_f32;
 #[cfg(test)]
 use crate::safetensors::write_safetensors_file;
+use crate::safetensors::{RawTensorHeader, TensorText, tensor_entries};
 
 pub const PLE_NGRAM_SIZE: usize = 3;
 
@@ -99,16 +100,20 @@ pub struct SyntheticEngramConfig {
     pub ngram_heads_vocab_sizes: [i64; PLE_NUM_HEADS],
 }
 
-#[derive(Debug, Deserialize)]
-struct SafetensorsWeightIndex {
-    weight_map: BTreeMap<String, String>,
+fn ple_tensor(name: &str) -> bool {
+    matches!(name, PLE_WEIGHT_SCALE_TENSOR | PLE_LAYER_MULTIPLIERS_TENSOR
+        | PLE_HEADS_OFFSETS_TENSOR | PLE_HEADS_VOCAB_SIZES_TENSOR)
+        || parse_shard_index(name).is_some()
+}
+
+fn select_ple_files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    Ok(tensor_entries::<_, _, TensorText<'de>>(d, ple_tensor)?.into_iter().collect())
 }
 
 #[derive(Debug, Deserialize)]
-struct RawTensorEntry {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [usize; 2],
+struct SafetensorsWeightIndex {
+    #[serde(deserialize_with = "select_ple_files")]
+    weight_map: BTreeMap<String, String>,
 }
 
 const WARM_SEQUENTIAL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
@@ -129,7 +134,6 @@ pub fn recommended_engram_warm_threads(mode: FlatLoadMode) -> usize {
 #[derive(Debug)]
 struct MappedShardFile {
     path: PathBuf,
-    #[cfg(target_os = "linux")]
     file: File,
     mmap: Mmap,
 }
@@ -169,29 +173,27 @@ impl SsdEngramRuntime {
         model_dir: &Path,
         policy: EngramCachePolicy,
     ) -> Result<Self, WeightsError> {
-        Self::open_inner(model_dir, policy, false)
+        Ok(Self::prepare_from_safetensors_dir(model_dir)?.with_cache_policy(policy))
     }
 
     pub fn open_from_safetensors_dir_deferred(
         model_dir: &Path,
         policy: EngramCachePolicy,
     ) -> Result<Self, WeightsError> {
-        Self::open_inner(model_dir, policy, true)
+        Ok(Self::prepare_from_safetensors_dir(model_dir)?.with_deferred_cache_policy(policy))
     }
 
-    fn open_inner(
-        model_dir: &Path,
-        policy: EngramCachePolicy,
-        defer_prefetch: bool,
-    ) -> Result<Self, WeightsError> {
-        let fire_willneed = !defer_prefetch;
+    pub fn prepare_from_safetensors_dir(model_dir: &Path) -> Result<Self, WeightsError> {
+        let index_start = Instant::now();
         let candidate_paths = discover_ple_safetensors_files(model_dir)?;
+        let index_ms = index_start.elapsed().as_secs_f64() * 1000.0;
+        let header_start = Instant::now();
 
         let parsed_results: Vec<Result<ParsedCandidateFile, WeightsError>> =
             if candidate_paths.len() <= 1 {
                 candidate_paths
                     .iter()
-                    .map(|p| open_and_parse_candidate_file(p, policy, fire_willneed))
+                    .map(|p| open_and_parse_candidate_file(p))
                     .collect()
             } else {
                 std::thread::scope(|scope| {
@@ -200,7 +202,7 @@ impl SsdEngramRuntime {
                         .map(|path| {
                             scope.spawn(move || {
                                 qwen4_core::thread_affinity::restore_service_cpus();
-                                open_and_parse_candidate_file(path, policy, fire_willneed)
+                                open_and_parse_candidate_file(path)
                             })
                         })
                         .collect();
@@ -211,6 +213,12 @@ impl SsdEngramRuntime {
                 })
             };
 
+        tracing::info!(
+            index_ms = format_args!("{index_ms:.2}"),
+            headers_ms = format_args!("{:.2}", header_start.elapsed().as_secs_f64() * 1000.0),
+            files = candidate_paths.len(),
+            "read Engram index and tensor headers"
+        );
         let mut shard_files: Vec<MappedShardFile> = Vec::new();
         let mut shards_by_idx: BTreeMap<usize, EngramShardDesc> = BTreeMap::new();
         let mut weight_scale: Option<f32> = None;
@@ -315,11 +323,6 @@ impl SsdEngramRuntime {
             WeightsError::InvalidEngramTable("total Engram rows overflow usize".to_string())
         })?;
 
-        let willneed_issued = if fire_willneed && policy == EngramCachePolicy::RetainInHostRam {
-            shard_files.len()
-        } else {
-            0
-        };
         Ok(Self {
             shard_files,
             weight_scale,
@@ -329,10 +332,10 @@ impl SsdEngramRuntime {
             shards,
             rows_per_shard,
             total_rows,
-            cache_policy: policy,
-            prefetch_deferred: defer_prefetch,
-            prefetched: AtomicBool::new(willneed_issued > 0),
-            willneed_files_advised: AtomicUsize::new(willneed_issued),
+            cache_policy: EngramCachePolicy::TrimHostRss,
+            prefetch_deferred: true,
+            prefetched: AtomicBool::new(false),
+            willneed_files_advised: AtomicUsize::new(0),
             warmup_paused: AtomicBool::new(false),
         })
     }
@@ -343,20 +346,33 @@ impl SsdEngramRuntime {
     }
 
     pub fn set_cache_policy(&mut self, policy: EngramCachePolicy) {
-        self.cache_policy = policy;
-        self.prefetch_deferred = false;
-        let _ = self.advise_hugepages_for_retention();
+        self.configure_cache(policy, false);
     }
 
     pub fn with_deferred_cache_policy(mut self, policy: EngramCachePolicy) -> Self {
+        self.configure_cache(policy, true);
+        self
+    }
+
+    fn configure_cache(&mut self, policy: EngramCachePolicy, deferred: bool) {
         self.cache_policy = policy;
-        self.prefetch_deferred = true;
-        if policy == EngramCachePolicy::RetainInHostRam {
-            for mapped in &self.shard_files {
-                advise_mmap_hugepage(&mapped.mmap);
+        self.prefetch_deferred = deferred;
+        if !deferred && policy == EngramCachePolicy::RetainInHostRam {
+            let _ = self.advise_hugepages_for_retention();
+            return;
+        }
+        for mapped in &self.shard_files {
+            match policy {
+                EngramCachePolicy::RetainInHostRam => advise_mmap_hugepage(&mapped.mmap),
+                EngramCachePolicy::TrimHostRss => {
+                    advise_mmap_random(&mapped.mmap);
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let _ = libc::posix_fadvise(mapped.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+                    }
+                }
             }
         }
-        self
     }
 
     pub fn trigger_deferred_prefetch(&self) -> usize {
@@ -748,6 +764,30 @@ impl SsdEngramRuntime {
         let len = desc.rows.checked_mul(desc.dim)?;
         let end = desc.byte_offset.checked_add(len)?;
         file.mmap.get(desc.byte_offset..end)
+    }
+
+    pub fn shards_on_tmpfs(&self) -> bool {
+        !self.shard_files.is_empty() && self.shard_files.iter().all(|file| {
+            crate::flat_image::probe_flat_filesystem(&file.path).fs_name == "tmpfs"
+        })
+    }
+
+    pub fn shard_upload_plan(
+        &self,
+        mode: FlatLoadMode,
+        reusable_bytes: usize,
+        readers: usize,
+    ) -> Result<ShardUploadPlan, WeightsError> {
+        let spans = self.shard_file_spans();
+        if spans.len() != self.num_shards() {
+            return Err(WeightsError::InvalidEngramTable("incomplete Engram shard spans".into()));
+        }
+        ShardUploadPlan::from_files(&spans, mode, reusable_bytes, readers, |path| {
+            self.shard_files.iter()
+                .find(|mapped| mapped.path == path)
+                .ok_or(std::io::ErrorKind::NotFound)?
+                .file.try_clone()
+        })
     }
 
     pub fn shard_file_spans(&self) -> Vec<(PathBuf, u64, usize)> {
@@ -1214,11 +1254,7 @@ fn advise_mmap_hugepage(mmap: &Mmap) {
     }
 }
 
-fn open_and_parse_candidate_file(
-    path: &Path,
-    policy: EngramCachePolicy,
-    fire_willneed: bool,
-) -> Result<ParsedCandidateFile, WeightsError> {
+fn open_and_parse_candidate_file(path: &Path) -> Result<ParsedCandidateFile, WeightsError> {
     let mut file = File::open(path)?;
     let file_len = usize::try_from(file.metadata()?.len()).map_err(|_| {
         WeightsError::InvalidSafetensorsHeader(format!(
@@ -1233,56 +1269,52 @@ fn open_and_parse_candidate_file(
     let mut ngram_heads_offsets = None;
     let mut ngram_heads_vocab_sizes = None;
 
-    if let Some(val) = raw_map.get(PLE_WEIGHT_SCALE_TENSOR) {
-        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+    if let Some(raw) = raw_map.get(PLE_WEIGHT_SCALE_TENSOR) {
         let bytes = read_tensor_payload(
             &mut file,
             data_base,
             file_len,
             PLE_WEIGHT_SCALE_TENSOR,
-            &raw,
+            raw,
             "F32",
             4,
         )?;
         weight_scale = Some(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
     }
 
-    if let Some(val) = raw_map.get(PLE_LAYER_MULTIPLIERS_TENSOR) {
-        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+    if let Some(raw) = raw_map.get(PLE_LAYER_MULTIPLIERS_TENSOR) {
         let bytes = read_tensor_payload(
             &mut file,
             data_base,
             file_len,
             PLE_LAYER_MULTIPLIERS_TENSOR,
-            &raw,
+            raw,
             "I64",
             PLE_NGRAM_SIZE * 8,
         )?;
         layer_multipliers = Some(parse_i64_array::<PLE_NGRAM_SIZE>(&bytes));
     }
 
-    if let Some(val) = raw_map.get(PLE_HEADS_OFFSETS_TENSOR) {
-        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+    if let Some(raw) = raw_map.get(PLE_HEADS_OFFSETS_TENSOR) {
         let bytes = read_tensor_payload(
             &mut file,
             data_base,
             file_len,
             PLE_HEADS_OFFSETS_TENSOR,
-            &raw,
+            raw,
             "I64",
             PLE_NUM_HEADS * 8,
         )?;
         ngram_heads_offsets = Some(parse_i64_array::<PLE_NUM_HEADS>(&bytes));
     }
 
-    if let Some(val) = raw_map.get(PLE_HEADS_VOCAB_SIZES_TENSOR) {
-        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+    if let Some(raw) = raw_map.get(PLE_HEADS_VOCAB_SIZES_TENSOR) {
         let bytes = read_tensor_payload(
             &mut file,
             data_base,
             file_len,
             PLE_HEADS_VOCAB_SIZES_TENSOR,
-            &raw,
+            raw,
             "I64",
             PLE_NUM_HEADS * 8,
         )?;
@@ -1290,11 +1322,10 @@ fn open_and_parse_candidate_file(
     }
 
     let mut file_shards: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for (name, val) in &raw_map {
+    for (name, raw) in &raw_map {
         let Some(shard_idx) = parse_shard_index(name) else {
             continue;
         };
-        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
         if raw.dtype != "F8_E4M3" {
             return Err(WeightsError::UnsupportedDType(format!(
                 "expected F8_E4M3 for `{name}`, found {}",
@@ -1324,28 +1355,11 @@ fn open_and_parse_candidate_file(
 
     let mapped = if !file_shards.is_empty() {
         let mmap = unsafe { Mmap::map(&file)? };
-        match policy {
-            EngramCachePolicy::TrimHostRss => {
-                advise_mmap_random(&mmap);
-                #[cfg(target_os = "linux")]
-                {
-                    unsafe {
-                        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
-                    }
-                }
-            }
-            EngramCachePolicy::RetainInHostRam => advise_mmap_hugepage(&mmap),
-        }
-        let mapped = MappedShardFile {
+        Some(MappedShardFile {
             path: path.to_path_buf(),
-            #[cfg(target_os = "linux")]
             file,
             mmap,
-        };
-        if fire_willneed && policy == EngramCachePolicy::RetainInHostRam {
-            fadvise_willneed(&mapped);
-        }
-        Some(mapped)
+        })
     } else {
         None
     };
@@ -1386,10 +1400,18 @@ fn discover_ple_safetensors_files(model_dir: &Path) -> Result<Vec<PathBuf>, Weig
             }
         }
 
-        return Ok(needed_files
-            .into_iter()
-            .map(|name| model_dir.join(name))
-            .collect());
+        return needed_files.into_iter().map(|name| {
+            use std::path::Component;
+            let path = Path::new(&name);
+            if path.file_name().is_none() || path.components().any(|part| {
+                !matches!(part, Component::Normal(_) | Component::CurDir)
+            }) {
+                return Err(WeightsError::InvalidSafetensorsHeader(
+                    "expected a relative Engram shard path within the model directory".into(),
+                ));
+            }
+            Ok(model_dir.join(path))
+        }).collect();
     }
 
     let mut paths = Vec::new();
@@ -1413,7 +1435,7 @@ fn read_safetensors_header(
     file: &mut File,
     file_len: usize,
     path: &Path,
-) -> Result<(usize, serde_json::Map<String, serde_json::Value>), WeightsError> {
+) -> Result<(usize, BTreeMap<String, RawTensorHeader>), WeightsError> {
     if file_len < 8 {
         return Err(WeightsError::InvalidSafetensorsHeader(format!(
             "shard {} is smaller than 8-byte header prefix ({file_len} bytes)",
@@ -1438,9 +1460,10 @@ fn read_safetensors_header(
 
     let mut header_buf = vec![0u8; header_len];
     file.read_exact(&mut header_buf)?;
-    let raw_map: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&header_buf)?;
-    Ok((data_base, raw_map))
+    let mut parser = serde_json::Deserializer::from_slice(&header_buf);
+    let raw_map = tensor_entries::<_, _, serde::de::IgnoredAny>(&mut parser, ple_tensor)?;
+    parser.end()?;
+    Ok((data_base, raw_map.into_iter().collect()))
 }
 
 fn checked_tensor_range(
@@ -1476,7 +1499,7 @@ fn read_tensor_payload(
     data_base: usize,
     file_len: usize,
     name: &str,
-    raw: &RawTensorEntry,
+    raw: &RawTensorHeader,
     expected_dtype: &str,
     expected_bytes: usize,
 ) -> Result<Vec<u8>, WeightsError> {
@@ -1501,10 +1524,8 @@ fn read_tensor_payload(
 
 fn parse_i64_array<const N: usize>(bytes: &[u8]) -> [i64; N] {
     let mut out = [0i64; N];
-    for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
-        *dst = i64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    for (dst, &chunk) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *dst = i64::from_le_bytes(chunk);
     }
     out
 }
@@ -1554,6 +1575,138 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn metadata_can_finish_before_device_detection_without_prefetch_or_policy_bias() {
+        let (dir, original) = make_synthetic_runtime("untouched_headers", 9, 128);
+        let histories: &[&[i32]] = &[&[1, 2, 3], &[], &[301, 401], &[i32::MIN, i32::MAX]];
+        let mut expected = vec![0; histories.len() * PLE_EMBED_DIM];
+        original.lookup_batch_fp8(histories, &mut expected);
+        for policy in [EngramCachePolicy::RetainInHostRam, EngramCachePolicy::TrimHostRss] {
+            let prepared = SsdEngramRuntime::prepare_from_safetensors_dir(&dir).unwrap();
+            assert!(prepared.is_prefetch_deferred());
+            assert!(!prepared.is_prefetched());
+            assert_eq!(prepared.willneed_files_advised(), 0);
+            let runtime = prepared.with_deferred_cache_policy(policy);
+            assert_eq!(runtime.cache_policy(), policy);
+            assert_eq!(runtime.willneed_files_advised(), 0);
+            assert!(runtime.is_prefetch_deferred());
+            let mut actual = vec![0; expected.len()];
+            runtime.lookup_batch_fp8(histories, &mut actual);
+            assert_eq!(actual, expected);
+            let files = if policy == EngramCachePolicy::RetainInHostRam {
+                runtime.num_shard_files()
+            } else {
+                0
+            };
+            assert_eq!(runtime.trigger_deferred_prefetch(), files);
+            assert_eq!(runtime.trigger_deferred_prefetch(), 0);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upload_never_switches_to_an_unvalidated_replacement_after_the_headers_were_opened() {
+        use std::sync::Mutex;
+
+        let (dir, rt) = make_synthetic_runtime("stale_path", 8, 128);
+        let expected: Vec<_> = (0..rt.num_shards()).flat_map(|i| {
+            rt.shard_bytes(i).unwrap().iter().copied()
+        }).collect();
+        for (idx, source) in rt.shard_files.iter().enumerate() {
+            fs::rename(&source.path, dir.join(format!("validated-{idx}"))).unwrap();
+            fs::write(&source.path, vec![0x77; source.mmap.len()]).unwrap();
+        }
+        for mode in [FlatLoadMode::Auto, FlatLoadMode::Warm, FlatLoadMode::Direct] {
+            let plan = rt.shard_upload_plan(mode, 0, 0).unwrap();
+            let mut staging = vec![0; plan.staging_bytes()];
+            let result = Mutex::new(vec![0; plan.data_bytes()]);
+            plan.stream(&mut staging, |_, offset, bytes| {
+                result.lock().unwrap()[offset..offset + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }).unwrap();
+            assert!(result.into_inner().unwrap() == expected, "source changed in mode {mode:?}");
+        }
+        let plan = rt.shard_upload_plan(FlatLoadMode::Auto, 0, 0).unwrap();
+        drop(rt);
+        fs::remove_dir_all(dir).unwrap();
+        let mut staging = vec![0; plan.staging_bytes()];
+        plan.stream(&mut staging, |_, offset, bytes| {
+            assert_eq!(bytes, &expected[offset..offset + bytes.len()]);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn engram_index_retains_only_table_names_including_escaped_keys() {
+        let json = br#"{
+            "metadata":{"total_size":100},
+            "weight_map":{
+                "model.language_model.layers.37.mlp.experts.117.down_proj.weight":"later.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_12.weight":"early.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_X.weight":"unused.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_heads\u005foffsets":"\u0061.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale":"scale.safetensors"
+            }
+        }"#;
+        let index: SafetensorsWeightIndex = serde_json::from_slice(json).unwrap();
+        assert_eq!(index.weight_map.len(), 3);
+        assert_eq!(index.weight_map[PLE_HEADS_OFFSETS_TENSOR], "a.safetensors");
+        assert_eq!(index.weight_map[PLE_WEIGHT_SCALE_TENSOR], "scale.safetensors");
+        assert_eq!(index.weight_map[&format!("{PLE_SHARD_PREFIX}12.weight")], "early.safetensors");
+        let bad = br#"{"weight_map":{"other":null}}"#;
+        assert!(serde_json::from_slice::<SafetensorsWeightIndex>(bad).is_err());
+    }
+
+    #[test]
+    fn table_header_keeps_only_selected_entries_and_rejects_trailing_json() {
+        let dir = unique_temp_dir("selected_header");
+        let path = dir.join("shard.safetensors");
+        let read = |json: &[u8]| {
+            let bytes = [&(json.len() as u64).to_le_bytes()[..], json].concat();
+            fs::write(&path, &bytes).unwrap();
+            read_safetensors_header(&mut File::open(&path).unwrap(), bytes.len(), &path)
+        };
+        let json = br#"{
+            "__metadata__":{"format":"pt"},
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"F8_E4M3","shape":[1,128],"data_offsets":[0,128]},
+            "model.language_model.layers.1.ple.ple_embedding.layer_multipliers":{"dtype":"I64","shape":[3],"data_offsets":[128,152]},
+            "model.language_model.layers.11.down_proj.weight":{"dtype":"BF16","shape":[257,545],"data_offsets":[152,280282]}
+        }"#;
+        let (base, map) = read(json).unwrap();
+        assert_eq!(base, json.len() + 8);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(PLE_LAYER_MULTIPLIERS_TENSOR));
+        assert!(map.contains_key(&format!("{PLE_SHARD_PREFIX}0.weight")));
+        assert!(read(br#"{"metadata":[]}{}"#).is_err());
+        assert!(read(br#"{"metadata":{"bad":}}"#).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn table_index_rejects_absolute_and_parent_paths_but_allows_relative_subfolders() {
+        let dir = unique_temp_dir("index_paths");
+        let index = dir.join("model.safetensors.index.json");
+        for name in ["", "../other.safetensors", "shards/../../model", "/other/model", "shards/model.safetensors"] {
+            let mut map = BTreeMap::new();
+            for key in [PLE_WEIGHT_SCALE_TENSOR, PLE_LAYER_MULTIPLIERS_TENSOR,
+                PLE_HEADS_OFFSETS_TENSOR, PLE_HEADS_VOCAB_SIZES_TENSOR]
+            {
+                map.insert(key.to_string(), "metadata.safetensors");
+            }
+            map.insert(format!("{PLE_SHARD_PREFIX}0.weight"), name);
+            fs::write(&index, serde_json::json!({"weight_map": map}).to_string()).unwrap();
+            let found = discover_ple_safetensors_files(&dir);
+            if name == "shards/model.safetensors" {
+                assert_eq!(found.unwrap(), [dir.join("metadata.safetensors"), dir.join(name)]);
+            } else {
+                assert!(found.is_err());
+            }
+        }
+        fs::remove_file(index).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     fn make_synthetic_runtime(

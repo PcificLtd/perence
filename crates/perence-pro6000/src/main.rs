@@ -1,12 +1,11 @@
 use perence_pro6000::{
     PRO6000_VISION_1080P_MAX_PIXELS, RTX_PRO_6000_SM_COUNT,
-    RTX_PRO_6000_TOTAL_VRAM_BYTES,
     green_ctx_scheduler::GreenCtxSchedulerBank,
     l2_arena::{L2ArenaConfig, L2ArenaMode, pro6000_gdn_l2_subtile_max_b},
     shm_telemetry::{DEFAULT_SHM_TELEMETRY_PATH, ENGINE_NAME, spawn_shm_telemetry_publisher_with_opts},
     vram_planner::{
         ContextPreset, DEFAULT_CONTEXT_TOKENS, Pro6000VramPlan, Pro6000VramRequest,
-        plan_pro6000_vram,
+        plan_for_indexer,
     },
 };
 #[cfg(not(feature = "cuda"))]
@@ -131,7 +130,6 @@ where
     }
 }
 
-#[cfg(any(feature = "cuda", test))]
 fn strip_wrapper_only_args<I, S>(args: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
@@ -159,6 +157,53 @@ where
         }
     }
     out
+}
+
+fn has_ring_kernel(path: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut prefix = Vec::with_capacity(65536);
+    file.take(65536).read_to_end(&mut prefix).is_ok()
+        && prefix.split(|&b| b == 0).any(|name| {
+            name.ends_with(b"qsa_indexer_prep_pool_mrope3d_fp8_ring_sm120")
+        })
+}
+
+fn plan_for_launch(
+    opts: &Pro6000BootOverrides,
+    args: &[String],
+    env: impl Fn(&str) -> Option<String>,
+    has_ring: impl FnOnce(&std::path::Path) -> bool,
+) -> anyhow::Result<Pro6000VramPlan> {
+    let cli = qwen4_server::live_server::protocol::parse_cli_with_env(args, &env)
+        .map_err(anyhow::Error::msg)?
+        .unwrap_or_default();
+    let default = Pro6000VramRequest::default();
+    let req = Pro6000VramRequest {
+        max_seq_len: if cli.max_seq_len_auto { opts.max_seq_len } else { cli.max_seq_len },
+        kv_dtype: cli.kv_cache_dtype.unwrap_or(default.kv_dtype),
+        max_concurrent_slots: cli.max_concurrent_slots_override.unwrap_or(default.max_concurrent_slots),
+        enable_vision: cli.enable_vision,
+        enable_host_swap: opts.enable_host_swap,
+        ..default
+    };
+    let knobs = qwen4_server::gpu_engine::Wave3cKnobs::from_lookup(&env);
+    let covered = if knobs.qsa_sparse && req.kv_dtype != qwen4_core::KvCacheDType::BF16 {
+        knobs.qsa_max_seq_len.unwrap_or(req.max_seq_len)
+    } else {
+        0
+    };
+    let chunk = if covered > 0 && has_ring(&cli.cubin_path) {
+        cli.max_prefill_chunk
+            .or_else(|| env("QWEN4_MAX_PREFILL_CHUNK")?.trim().parse().ok().filter(|&n| n > 0))
+            .unwrap_or(perence_pro6000::PRO6000_PREFILL_CHUNK)
+    } else {
+        req.max_seq_len
+    };
+    Ok(plan_for_indexer(req, covered, chunk)?)
 }
 
 fn compute_pro6000_env_defaults(
@@ -190,7 +235,7 @@ fn compute_pro6000_env_defaults(
         ("QWEN4_V30_MOE_M16", "1".to_string()),
         ("QWEN4_V30_LMHEAD", "1".to_string()),
         ("QWEN4_V21_DFLASH2_CONV", "1".to_string()),
-        ("QWEN4_MAX_PREFILL_CHUNK", "10240".to_string()),
+        ("QWEN4_MAX_PREFILL_CHUNK", perence_pro6000::PRO6000_PREFILL_CHUNK.to_string()),
         ("QWEN4_DUAL_STREAM_GREEN_CTX", "1".to_string()),
         ("QWEN4_SCHED_MODE", "ecu-adaptive".to_string()),
     ]
@@ -207,13 +252,8 @@ fn run_shm_bridge_only(
     bridge_port: u16,
     l2_cfg: L2ArenaConfig,
 ) -> anyhow::Result<()> {
-    let req = Pro6000VramRequest {
-        total_vram_bytes: RTX_PRO_6000_TOTAL_VRAM_BYTES,
-        max_seq_len: opts.max_seq_len,
-        enable_host_swap: opts.enable_host_swap,
-        ..Pro6000VramRequest::default()
-    };
-    let plan = plan_pro6000_vram(req)?;
+    let args = strip_wrapper_only_args(std::env::args().skip(1));
+    let plan = plan_for_launch(opts, &args, |k| std::env::var(k).ok(), has_ring_kernel)?;
     let shm_path = std::env::var("PERENCE_SHM_TELEMETRY_PATH")
         .unwrap_or_else(|_| DEFAULT_SHM_TELEMETRY_PATH.to_string());
     let handle = spawn_shm_telemetry_publisher_with_opts(
@@ -248,13 +288,8 @@ pub fn main() -> anyhow::Result<()> {
     if !opts.show_help {
         eprintln!("{STARTUP_BANNER}");
     }
-    let req = Pro6000VramRequest {
-        total_vram_bytes: RTX_PRO_6000_TOTAL_VRAM_BYTES,
-        max_seq_len: opts.max_seq_len,
-        enable_host_swap: opts.enable_host_swap,
-        ..Pro6000VramRequest::default()
-    };
-    if let Ok(plan) = plan_pro6000_vram(req) {
+    let args = strip_wrapper_only_args(std::env::args().skip(1));
+    if let Ok(plan) = plan_for_launch(&opts, &args, |k| std::env::var(k).ok(), has_ring_kernel) {
         let env_defaults = compute_pro6000_env_defaults(&plan, &l2_cfg);
         let ecu = Pro6000TelemetryEcu::new(RTX_PRO_6000_DEFAULT_POWER_LIMIT_W);
         let bank = GreenCtxSchedulerBank::preallocate_for_sm_count(RTX_PRO_6000_SM_COUNT);
@@ -294,15 +329,9 @@ pub fn main() -> anyhow::Result<()> {
         eprintln!("{STARTUP_BANNER}");
     }
 
-    let total_vram_bytes = RTX_PRO_6000_TOTAL_VRAM_BYTES;
-    let req = Pro6000VramRequest {
-        total_vram_bytes,
-        max_seq_len: opts.max_seq_len,
-        enable_host_swap: opts.enable_host_swap,
-        pcie_gen: 5,
-        ..Pro6000VramRequest::default()
-    };
-    let plan = plan_pro6000_vram(req)?;
+    let total_vram_bytes = perence_pro6000::RTX_PRO_6000_TOTAL_VRAM_BYTES;
+    let forwarded_args = strip_wrapper_only_args(std::env::args().skip(1));
+    let plan = plan_for_launch(&opts, &forwarded_args, |k| std::env::var(k).ok(), has_ring_kernel)?;
     if !opts.show_help {
         eprintln!(
             "[perence-pro6000] 96 GB VRAM plan (nominal={:.2} GiB): ctx={} slots={} kv_pages={} ({:.2} GiB ElasticVMM) qsa={}tok ({:.2} GiB cache + {:.2} GiB scratch) l2_mode={} (cap={} MiB) vit_max_px={}",
@@ -352,13 +381,62 @@ pub fn main() -> anyhow::Result<()> {
             service_cpus.apply_to_current_thread();
         })
         .build()?;
-    let forwarded_args = strip_wrapper_only_args(std::env::args().skip(1));
     rt.block_on(qwen4_server::live_server::run_with_args(forwarded_args))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use perence_pro6000::vram_planner::plan_pro6000_vram;
+
+    #[test]
+    fn disabled_sparse_attention_reserves_nothing_and_skips_image_probe() {
+        let opts = parse_boot_overrides(["--context-profile", "1m"]);
+        let env = |k: &str| (k == "QWEN4_QSA_SPARSE").then(|| "0".to_owned());
+        let plan = plan_for_launch(&opts, &[], env, |_| panic!("unneeded lookup")).unwrap();
+        assert_eq!(plan.qsa_covered_tokens, 0);
+        assert_eq!(plan.qsa_indexer_bytes + plan.qsa_score_scratch_bytes, 0);
+        let args = strip_wrapper_only_args(["--kv-dtype", "bf16"]);
+        let bf = plan_for_launch(&opts, &args, |_| None, |_| panic!("unused indexer")).unwrap();
+        assert_eq!(bf.qsa_covered_tokens, 0);
+        let env = |k: &str| (k == "QWEN4_QSA_MAX_SEQ_LEN").then(|| " 524288 ".to_owned());
+        let plan = plan_for_launch(&opts, &[], env, |_| true).unwrap();
+        assert_eq!(plan.qsa_covered_tokens, 524_288);
+    }
+
+    #[test]
+    fn launch_plan_honors_cache_dtype_chunk_override_and_legacy_image() {
+        let opts = parse_boot_overrides(["--context-profile", "1m"]);
+        let env = |k: &str| match k {
+            "QWEN4_MAX_PREFILL_CHUNK" => Some("10240".to_owned()),
+            "KV_DTYPE" => Some("fp8".to_owned()),
+            _ => None,
+        };
+        let args = strip_wrapper_only_args([
+            "--context-profile", "1m", "--kv-dtype", "bf16", "--max-prefill-chunk", "32768",
+            "--max-concurrent-slots", "16",
+        ]);
+        let plan = plan_for_launch(&opts, &args, env, |_| true).unwrap();
+        assert_eq!(plan.kv_dtype, qwen4_core::KvCacheDType::BF16);
+        assert_eq!(plan.max_concurrent_slots, 1);
+        assert_eq!(plan.qsa_covered_tokens, 0);
+        assert_eq!(plan.qsa_indexer_bytes + plan.qsa_score_scratch_bytes, 0);
+        let args = strip_wrapper_only_args([
+            "--context-profile", "1m", "--kv-dtype", "fp8", "--max-prefill-chunk", "32768",
+            "--max-concurrent-slots", "16",
+        ]);
+        let large = plan_for_launch(&opts, &args, env, |_| true).unwrap();
+        assert_eq!(large.max_concurrent_slots, 16);
+        assert_eq!(large.qsa_covered_tokens, 1_048_576);
+        assert_eq!(large.qsa_indexer_bytes, 490 * 1024 * 1024);
+        let before = plan_for_launch(&opts, &args, env, |_| false).unwrap();
+        assert_eq!(before.qsa_indexer_bytes, 2890 * 1024 * 1024);
+        let small = plan_for_launch(&opts, &[], env, |_| true).unwrap();
+        assert_eq!(small.kv_dtype, qwen4_core::KvCacheDType::FP8E4M3);
+        assert_eq!(small.qsa_indexer_bytes, 370 * 1024 * 1024);
+        let invalid = strip_wrapper_only_args(["--kv-dtype", "nvfp4"]);
+        assert!(plan_for_launch(&opts, &invalid, env, |_| true).is_err());
+    }
 
     #[test]
     fn boot_overrides_parse_256k_512k_1m_and_l2_arena_modes() {
@@ -393,6 +471,7 @@ mod tests {
             ..L2ArenaConfig::default()
         };
         let defs = compute_pro6000_env_defaults(&plan, &l2_cfg);
+        assert!(defs.iter().any(|(k, v)| *k == "QWEN4_MAX_PREFILL_CHUNK" && v == "10240"));
         assert!(defs.iter().any(|(k, v)| *k == "MAX_SEQ_LEN" && v == "1048576"));
         assert!(
             defs.iter()

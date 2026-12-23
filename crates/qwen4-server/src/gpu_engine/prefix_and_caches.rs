@@ -988,8 +988,11 @@ pub fn kernel_coverage_snapshot_json() -> serde_json::Value {
     let profiler_known_moe = [
         "moe_w4a4_tma_down_reduce_rtx5090_sm120a",
         "moe_w4a4_tma_down_reduce_2strip_rtx5090_sm120a",
+        "moe_w4a4_tma_down_reduce_4strip_pro6000_sm120a",
         "moe_w4a4_tma_down_reduce_m16_v34_sm120",
         "moe_w4a4_tma_down_reduce_v34_sm120",
+        "moe_nvfp4_down_atomic_pair_pro6000_sm120a",
+        "moe_nvfp4_down_projected_pro6000_sm120a",
         "moe_nvfp4_down_atomic_v32_sm120",
         "moe_nvfp4_down_shared_gated_reduce_v14_sm120",
         "moe_nvfp4_down_shared_reduce_v14_sm120",
@@ -1915,7 +1918,6 @@ pub(crate) struct CaptureSizes {
     pub hc_bytes: usize,
 }
 
-#[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CaptureSpans {
     pub full_k: std::ops::Range<usize>,
@@ -1931,7 +1933,6 @@ pub(crate) struct CaptureSpans {
     pub total: usize,
 }
 
-#[cfg(any(feature = "cuda", test))]
 #[cfg(test)]
 pub(crate) fn plan_capture_spans(sizes: CaptureSizes) -> CaptureSpans {
     plan_capture_spans_with_qsa(sizes, None, 0)
@@ -1943,8 +1944,21 @@ pub(crate) fn plan_capture_spans_with_qsa(
     qsa_pooled_k_bytes: Option<usize>,
     qsa_valid_len: usize,
 ) -> CaptureSpans {
+    plan_capture_layout(sizes, qsa_pooled_k_bytes, qsa_valid_len, None).0
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn plan_capture_layout(
+    sizes: CaptureSizes,
+    qsa_pooled_k_bytes: Option<usize>,
+    qsa_valid_len: usize,
+    prompt_len: Option<usize>,
+) -> (CaptureSpans, qwen4_cache::SectionSpan) {
     let mut at = 0usize;
     let mut take = |len: usize| {
+        if prompt_len.is_some() {
+            at = at.next_multiple_of(qwen4_cache::PAYLOAD_SECTION_ALIGN);
+        }
         let r = at..at + len;
         at += len;
         r
@@ -1958,9 +1972,10 @@ pub(crate) fn plan_capture_spans_with_qsa(
     let ssm = take(sizes.ssm_bytes);
     let conv = take(sizes.conv_bytes);
     let ple_conv = sizes.ple_conv_bytes.map(&mut take);
+    let prompt = prompt_len.map(|n| take(n * 4)).unwrap_or_default();
     let qsa_pooled_k = qsa_pooled_k_bytes.filter(|&n| n > 0 && qsa_valid_len > 0).map(&mut take);
     let qsa_valid_len = if qsa_pooled_k.is_some() { qsa_valid_len } else { 0 };
-    CaptureSpans {
+    let spans = CaptureSpans {
         full_k,
         full_v,
         mtp_k,
@@ -1972,10 +1987,124 @@ pub(crate) fn plan_capture_spans_with_qsa(
         qsa_pooled_k,
         qsa_valid_len,
         total: at,
+    };
+    (spans, qwen4_cache::SectionSpan { offset: prompt.start, len: prompt.len() })
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn split_snapshot_staging(
+    staging: &mut [u8],
+    limit: usize,
+) -> anyhow::Result<(&mut [u8], &mut [u8])> {
+    let width = staging.len().min(limit) / 2;
+    anyhow::ensure!(width > 0, "empty snapshot staging buffer");
+    Ok(staging[..width * 2].split_at_mut(width))
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn append_snapshot_chunk(
+    output: &mut Vec<u8>,
+    src: &[u8],
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let len = output.len();
+    let target = output.spare_capacity_mut().get_mut(..src.len())
+        .ok_or_else(|| anyhow::anyhow!("insufficient reserved snapshot capacity"))?;
+    let initialized = AtomicUsize::new(0);
+    stage_snapshot_chunk(target, src, true, |dst, bytes| {
+        if !cancelled() {
+            let initialized_bytes = dst.write_copy_of_slice(bytes);
+            initialized.fetch_add(initialized_bytes.len(), Ordering::Relaxed);
+        }
+    });
+    anyhow::ensure!(initialized.into_inner() == src.len() && !cancelled(), "snapshot capture cancelled");
+    unsafe { output.set_len(len + src.len()) };
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn snapshot_huge_pages(
+    storage: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<&mut [std::mem::MaybeUninit<u8>]> {
+    use qwen4_weights::HUGE_PAGE_SIZE;
+    let offset = storage.as_ptr().align_offset(HUGE_PAGE_SIZE);
+    let aligned = storage.get_mut(offset..)?;
+    let bytes = aligned.len() / HUGE_PAGE_SIZE * HUGE_PAGE_SIZE;
+    (bytes > 0).then_some(&mut aligned[..bytes])
+}
+
+#[cfg(any(feature = "cuda", test))]
+struct SnapshotTransfer<F: FnMut() -> anyhow::Result<()>> {
+    wait: F,
+    pending: bool,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<F: FnMut() -> anyhow::Result<()>> SnapshotTransfer<F> {
+    fn finish(&mut self) -> anyhow::Result<()> {
+        if std::mem::take(&mut self.pending) {
+            (self.wait)()?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(any(feature = "cuda", test))]
+impl<F: FnMut() -> anyhow::Result<()>> Drop for SnapshotTransfer<F> {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn capture_snapshot_payload(
+    staging: &mut [u8],
+    copies: &mut [(std::ops::Range<usize>, u64)],
+    total: usize,
+    cancelled: impl Fn() -> bool + Sync,
+    mut read: impl FnMut(&mut [u8], u64) -> anyhow::Result<()>,
+    wait: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<u8>> {
+    let (mut next, mut ready) = split_snapshot_staging(staging, SNAPSHOT_BUFFER_BYTES)?;
+    let width = next.len();
+    copies.sort_unstable_by_key(|(dst, _)| dst.start);
+    let mut end = 0;
+    for (dst, src) in copies.iter() {
+        anyhow::ensure!(
+            end <= dst.start && dst.start <= dst.end && dst.end <= total && src.checked_add(dst.len() as u64).is_some(),
+            "invalid snapshot capture span"
+        );
+        end = dst.end;
+    }
+    anyhow::ensure!(!cancelled(), "snapshot capture cancelled");
+    let mut output = Vec::new();
+    output.try_reserve_exact(total)?;
+    if total > SNAPSHOT_BUFFER_BYTES
+        && let Some(pages) = snapshot_huge_pages(&mut output.spare_capacity_mut()[..total])
+    {
+        let _ = qwen4_weights::advise_hugepages(pages.as_mut_ptr().cast(), pages.len());
+    }
+    let mut transfer = SnapshotTransfer { wait, pending: false };
+    let mut pending = 0;
+    for (dst, src) in copies.iter() {
+        for start in (0..dst.len()).step_by(width) {
+            let size = width.min(dst.len() - start);
+            transfer.pending = true;
+            read(&mut next[..size], src + start as u64)?;
+            append_snapshot_chunk(&mut output, &ready[..pending], &cancelled)?;
+            output.resize(dst.start + start, 0);
+            transfer.finish()?;
+            std::mem::swap(&mut next, &mut ready);
+            pending = size;
+        }
+    }
+    append_snapshot_chunk(&mut output, &ready[..pending], &cancelled)?;
+    output.resize(total, 0);
+    Ok(output)
+}
+
 pub(crate) struct RawCapturedSessionState<B> {
     pub buf: B,
     pub spans: CaptureSpans,
@@ -1990,12 +2119,72 @@ pub(crate) struct RawCapturedSessionState<B> {
 }
 
 #[cfg(any(feature = "cuda", test))]
+impl RawCapturedSessionState<Vec<u8>> {
+    pub(in crate::gpu_engine) fn finish_memory_capture(
+        self,
+        prompt: qwen4_cache::SectionSpan,
+    ) -> anyhow::Result<qwen4_cache::FrozenToolState> {
+        let hash = qwen4_cache::fnv1a64_tokens(&self.prompt_tokens);
+        let (mut header, tokens, mut payload) = self.into_snapshot_parts(prompt, hash);
+        if !header.has_mtp_kv {
+            header.mtp_k_bytes.offset = header.ssm_bytes.offset;
+            header.mtp_v_bytes.offset = header.ssm_bytes.offset;
+        }
+        if !header.has_ple_conv {
+            header.ple_conv_bytes.offset = prompt.offset;
+        }
+        let dst = payload.get_mut(prompt.offset..prompt.offset.saturating_add(prompt.len))
+            .ok_or_else(|| anyhow::anyhow!("snapshot prompt outside capture"))?;
+        for (out, token) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&tokens) {
+            *out = token.to_le_bytes();
+        }
+        Ok(qwen4_cache::FrozenToolState::build_ephemeral_capture(header, tokens, payload)?)
+    }
+}
+
 impl<B: AsRef<[u8]>> RawCapturedSessionState<B> {
-    pub fn build_state(&self) -> anyhow::Result<qwen4_cache::FrozenToolState> {
-        use anyhow::Context as _;
+    #[cfg(any(feature = "cuda", test))]
+    fn into_snapshot_parts(
+        self,
+        prompt_tokens_bytes: qwen4_cache::SectionSpan,
+        prompt_hash_fnv1a64: u64,
+    ) -> (qwen4_cache::StateSnapshotHeader, Vec<i32>, B) {
+        let spans = self.spans;
+        let span = |r: std::ops::Range<usize>| qwen4_cache::SectionSpan { offset: r.start, len: r.len() };
+        let header = qwen4_cache::StateSnapshotHeader {
+            version: qwen4_cache::STATE_SNAPSHOT_VERSION,
+            tool_id: self.tool_id,
+            release: self.release,
+            prompt_hash_fnv1a64,
+            prompt_token_len: self.prompt_tokens.len(),
+            next_rope_pos: self.next_rope_pos,
+            kv_dtype: self.kv_dtype,
+            num_full_layers: self.num_full_layers,
+            num_linear_layers: self.num_linear_layers,
+            has_mtp_kv: spans.mtp_k.is_some(),
+            has_ple_conv: spans.ple_conv.is_some(),
+            weights_fingerprint: self.weights_fingerprint,
+            full_k_bytes: span(spans.full_k),
+            full_v_bytes: span(spans.full_v),
+            mtp_k_bytes: span(spans.mtp_k.unwrap_or_default()),
+            mtp_v_bytes: span(spans.mtp_v.unwrap_or_default()),
+            mtp_last_hc_bytes: span(spans.mtp_last_hc.unwrap_or_default()),
+            ssm_bytes: span(spans.ssm),
+            conv_bytes: span(spans.conv),
+            ple_conv_bytes: span(spans.ple_conv.unwrap_or_default()),
+            prompt_tokens_bytes,
+            qsa_pooled_k_bytes: span(spans.qsa_pooled_k.unwrap_or_default()),
+            qsa_valid_len: spans.qsa_valid_len,
+            payload_checksum_fnv1a64: 0,
+            payload_checksum_crc32c: None,
+        };
+        (header, self.prompt_tokens, self.buf)
+    }
+
+    fn snapshot_input(&self) -> qwen4_cache::FrozenToolStateInput<'_> {
         let buf = self.buf.as_ref();
         let sl = |r: &std::ops::Range<usize>| &buf[r.clone()];
-        let mut state = qwen4_cache::FrozenToolState::build(qwen4_cache::FrozenToolStateInput {
+        qwen4_cache::FrozenToolStateInput {
             tool_id: self.tool_id.clone(),
             release: self.release.clone(),
             prompt_tokens: &self.prompt_tokens,
@@ -2011,17 +2200,78 @@ impl<B: AsRef<[u8]>> RawCapturedSessionState<B> {
             ssm: sl(&self.spans.ssm),
             conv: sl(&self.spans.conv),
             ple_conv: self.spans.ple_conv.as_ref().map(sl),
-        })
-        .context("build FrozenToolState")?
-        .with_weights_fingerprint(self.weights_fingerprint);
-        if let Some(ref qsa_range) = self.spans.qsa_pooled_k
-            && self.spans.qsa_valid_len > 0
-        {
+        }
+    }
+
+    fn sparse_keys(&self) -> Option<(&[u8], usize)> {
+        let span = self.spans.qsa_pooled_k.clone()?;
+        let n = self.spans.qsa_valid_len;
+        (n > 0).then(|| (&self.buf.as_ref()[span], n))
+    }
+
+    pub(in crate::gpu_engine) fn build_memory_prefix(&self) -> anyhow::Result<qwen4_cache::FrozenToolState> {
+        let state = qwen4_cache::FrozenToolState::build_ephemeral(self.snapshot_input(), self.sparse_keys())?;
+        Ok(state.with_weights_fingerprint(self.weights_fingerprint))
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    pub(in crate::gpu_engine) fn encode_ordinary_session(&self) -> anyhow::Result<Vec<u8>> {
+        use anyhow::Context as _;
+        if self.tool_id.len() + self.release.len() > MAX_DIRECT_SESSION_ID_BYTES {
+            return Ok(encode_session_payload(&self.build_state()?));
+        }
+        let input = self.snapshot_input();
+        input.validate().context("build FrozenToolState")?;
+        Ok(SessionPayload {
+            tool_id: &input.tool_id,
+            release: &input.release,
+            prompt_tokens: input.prompt_tokens,
+            next_rope_pos: input.next_rope_pos,
+            kv_dtype: input.kv_dtype,
+            num_full_layers: input.num_full_layers,
+            num_linear_layers: input.num_linear_layers,
+            weights_fingerprint: self.weights_fingerprint,
+            sections: [
+                input.full_k,
+                input.full_v,
+                input.mtp_k.unwrap_or_default(),
+                input.mtp_v.unwrap_or_default(),
+                input.mtp_last_hc.unwrap_or_default(),
+                input.ssm,
+                input.conv,
+                input.ple_conv.unwrap_or_default(),
+            ],
+            sparse_keys: self.sparse_keys(),
+        }.encode())
+    }
+
+    pub fn build_state(&self) -> anyhow::Result<qwen4_cache::FrozenToolState> {
+        use anyhow::Context as _;
+        let mut state = qwen4_cache::FrozenToolState::build(self.snapshot_input())
+            .context("build FrozenToolState")?
+            .with_weights_fingerprint(self.weights_fingerprint);
+        if let Some((keys, n)) = self.sparse_keys() {
             state = state
-                .with_qsa_pooled_k(sl(qsa_range), self.spans.qsa_valid_len)
+                .with_qsa_pooled_k(keys, n)
                 .context("attach QSA pooled_k to FrozenToolState")?;
         }
         Ok(state)
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<B: AsRef<[u8]> + AsMut<[u8]>> RawCapturedSessionState<SanitizingCaptureBuf<B>> {
+    pub(in crate::gpu_engine) fn build_static_prefix(
+        &self,
+        state_dir: Option<&std::path::Path>,
+        bank: Option<&qwen4_cache::ToolStateBank>,
+    ) -> anyhow::Result<qwen4_cache::FrozenToolState> {
+        anyhow::ensure!(!self.buf.sanitize, "protected capture cannot enter the static cache");
+        if state_dir.is_some() || bank.is_some() {
+            self.build_state()
+        } else {
+            self.build_memory_prefix()
+        }
     }
 }
 
@@ -2075,10 +2325,106 @@ impl<B: AsMut<[u8]>> AsMut<[u8]> for SanitizingCaptureBuf<B> {
 }
 
 #[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) const SNAPSHOT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotStaging {
+    Direct,
+    Protected,
+    Parallel,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl SnapshotStaging {
+    pub(in crate::gpu_engine) fn new(hardware: &qwen4_core::HardwareProfile, protected: bool) -> Self {
+        if protected {
+            Self::Protected
+        } else if !hardware.unified_memory && hardware.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT {
+            Self::Parallel
+        } else {
+            Self::Direct
+        }
+    }
+
+    pub(in crate::gpu_engine) fn capacity(self, bytes: usize) -> usize {
+        if self == Self::Parallel { bytes.min(SNAPSHOT_BUFFER_BYTES) } else { bytes }
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn snapshot_worker_cap(bytes: usize, capture: bool) -> usize {
+    match bytes / (1024 * 1024) {
+        0..8 => 1,
+        64.. if capture => 12,
+        _ => 8,
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn stage_snapshot_chunk<T: Send>(
+    dst: &mut [T],
+    src: &[u8],
+    capture: bool,
+    write: impl Fn(&mut [T], &[u8]) + Sync,
+) {
+    assert_eq!(dst.len(), src.len());
+    let cap = snapshot_worker_cap(src.len(), capture);
+    if cap == 1 {
+        write(dst, src);
+        return;
+    }
+    let pool = qwen4_core::thread_affinity::p_core_pool();
+    let stride = src.len().div_ceil(pool.worker_count().clamp(1, cap));
+    let shards: Vec<_> = dst.chunks_mut(stride).map(std::sync::Mutex::new).collect();
+    pool.parallel_for(shards.len(), |i| {
+        let mut shard = shards[i].lock().expect("exclusive staging slice");
+        let start = i * stride;
+        let end = start + shard.len();
+        write(&mut shard, &src[start..end]);
+    });
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn check_snapshot_upload(
+    stop: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!prefill_cancelled(stop), "snapshot upload cancelled");
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn upload_snapshot_region(
+    staging: Option<&mut [u8]>,
+    dst: u64,
+    bytes: &[u8],
+    stop: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    mut send: impl FnMut(u64, &[u8]) -> anyhow::Result<()>,
+    wait: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    check_snapshot_upload(stop)?;
+    let Some(staging) = staging else { return send(dst, bytes) };
+    let (mut next, mut prior) = split_snapshot_staging(staging, 64 * 1024 * 1024)?;
+    let width = next.len();
+    anyhow::ensure!(dst.checked_add(bytes.len() as u64).is_some(), "invalid snapshot upload span");
+    let mut transfer = SnapshotTransfer { wait, pending: false };
+    for (i, chunk) in bytes.chunks(width).enumerate() {
+        stage_snapshot_chunk(&mut next[..chunk.len()], chunk, false, <[u8]>::copy_from_slice);
+        transfer.finish()?;
+        check_snapshot_upload(stop)?;
+        transfer.pending = true;
+        send(dst + (i * width) as u64, &next[..chunk.len()])?;
+        std::mem::swap(&mut next, &mut prior);
+    }
+    transfer.finish()?;
+    check_snapshot_upload(stop)
+}
+
+#[cfg(any(feature = "cuda", test))]
 pub(crate) fn upload_via_staging<B: AsMut<[u8]> + ?Sized, T>(
     staging: &mut B,
     payload: &[u8],
-    sanitize: bool,
+    mode: SnapshotStaging,
     upload: impl FnOnce(&[u8]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     struct WipeStaging<'a> {
@@ -2094,7 +2440,7 @@ pub(crate) fn upload_via_staging<B: AsMut<[u8]> + ?Sized, T>(
     }
     let staged = WipeStaging {
         bytes: staging.as_mut(),
-        sanitize,
+        sanitize: mode == SnapshotStaging::Protected,
     };
     anyhow::ensure!(
         payload.len() <= staged.bytes.len(),
@@ -2102,8 +2448,13 @@ pub(crate) fn upload_via_staging<B: AsMut<[u8]> + ?Sized, T>(
         staged.bytes.len(),
         payload.len()
     );
-    staged.bytes[..payload.len()].copy_from_slice(payload);
-    upload(&staged.bytes[..payload.len()])
+    let dst = &mut staged.bytes[..payload.len()];
+    if mode == SnapshotStaging::Parallel {
+        stage_snapshot_chunk(dst, payload, false, <[u8]>::copy_from_slice);
+    } else {
+        dst.copy_from_slice(payload);
+    }
+    upload(dst)
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -2129,8 +2480,7 @@ pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
     let Some((tenant_id, _run_id)) = EngineSessionCaches::checkpoint_ids(&job.contract) else {
         return Ok(None);
     };
-    let state = job.raw.build_state()?;
-    let payload = encode_session_payload(&state);
+    let payload = job.raw.encode_ordinary_session()?;
     let weights_fingerprint = lock_session_caches(caches).weights_fingerprint;
     let prefix = PrefixKeyInput {
         tenant_salt: tenant_id.as_bytes(),
@@ -2400,6 +2750,8 @@ impl<T> Drop for BackgroundSessionSaver<T> {
 
 pub const SESSION_SNAPSHOT_TOOL_ID: &str = "perence-session";
 pub(in crate::gpu_engine) const SESSION_PAYLOAD_MAGIC: &[u8; 8] = b"Q4SESS01";
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) const MAX_DIRECT_SESSION_ID_BYTES: usize = 256;
 
 pub fn image_hash_positions(
     prompt: &[i32],
@@ -2428,6 +2780,21 @@ pub fn mrope_positions(pos_t: &[i32], pos_h: &[i32], pos_w: &[i32]) -> Vec<[i32;
 pub const LCP_RADIX_MAX_PROMPT_TOKENS: usize = 32_768;
 pub const LCP_RADIX_MAX_CAPTURED_TOKENS: usize = 16_384;
 pub const LCP_RADIX_TOOL_ID: &str = "auto_lcp_radix";
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn document_checkpoint(
+    prompt: &[i32],
+    paragraph_end: impl Fn(i32) -> bool,
+) -> Option<usize> {
+    let n = prompt.len();
+    if !(1024..=LCP_RADIX_MAX_CAPTURED_TOKENS).contains(&n) {
+        return None;
+    }
+    let page = qwen4_core::DEFAULT_PAGE_SIZE;
+    let start = n - 256;
+    let i = prompt[start..n - 1].iter().rposition(|&t| paragraph_end(t))?;
+    Some((start + i + 1) / page * page)
+}
 
 pub fn should_restore_radix_snapshot(
     prompt_len: usize,
@@ -2530,6 +2897,83 @@ pub fn parse_scrub_vram_env(raw: Option<&str>) -> bool {
     matches!(raw.map(str::trim), Some("1" | "true" | "on"))
 }
 
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn private_scrub_page_runs(private_pages: &[u32]) -> Vec<(u32, u32)> {
+    if private_pages.is_sorted() {
+        return coalesce_page_runs(private_pages);
+    }
+    let mut ordered = private_pages.to_vec();
+    ordered.sort_unstable();
+    coalesce_page_runs(&ordered)
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn mapped_scrub_range(
+    mapped: usize,
+    first: usize,
+    count: usize,
+    stride: usize,
+) -> Option<std::ops::Range<usize>> {
+    let start = first.checked_mul(stride)?;
+    let end = first.saturating_add(count).saturating_mul(stride).min(mapped);
+    (start < end).then_some(start..end)
+}
+
+#[cfg(any(feature = "cuda", test))]
+const SCRUB_PAGES_PER_TILE: usize = 256;
+
+#[cfg(any(feature = "cuda", test))]
+#[repr(C)]
+pub(in crate::gpu_engine) struct PrivateScrubPages {
+    pub(in crate::gpu_engine) layers: [[u64; 4]; qwen4_core::NUM_FULL_ATTENTION_LAYERS],
+    pub(in crate::gpu_engine) pages: [u32; SCRUB_PAGES_PER_TILE],
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn scrub_private_page_tiles(
+    private_pages: &[u32],
+    mut layers: impl Iterator<Item = [(u64, usize); 4]>,
+    mut launch: impl FnMut(&mut PrivateScrubPages, u32) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    use qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
+    use qwen4_core::{FULL_HEAD_DIM, NUM_FULL_ATTENTION_LAYERS, NUM_KV_HEADS};
+    const KV: usize = KV_PAGE_TOKENS * NUM_KV_HEADS * FULL_HEAD_DIM;
+    const SCALE: usize = KV_PAGE_TOKENS * NUM_KV_HEADS * 4;
+    const _: () = assert!(KV == 8192 && SCALE == 128 && NUM_FULL_ATTENTION_LAYERS == 10);
+    const _: () = assert!(std::mem::size_of::<PrivateScrubPages>() == 1344);
+    let Some(end) = private_pages.iter().max().and_then(|id| id.checked_add(1)) else {
+        return Ok(false);
+    };
+    let mut plan = PrivateScrubPages {
+        layers: [[0; 4]; NUM_FULL_ATTENTION_LAYERS],
+        pages: [0; SCRUB_PAGES_PER_TILE],
+    };
+    for dst in &mut plan.layers {
+        let Some(buffers) = layers.next() else {
+            return Ok(false);
+        };
+        for ((ptr, (base, bytes)), stride) in dst.iter_mut().zip(buffers).zip([KV, KV, SCALE, SCALE]) {
+            let size = end as u64 * stride as u64;
+            if base == 0
+                || !base.is_multiple_of(16)
+                || (bytes as u64) < size
+                || base.checked_add(size).is_none()
+            {
+                return Ok(false);
+            }
+            *ptr = base;
+        }
+    }
+    if layers.next().is_some() {
+        return Ok(false);
+    }
+    for ids in private_pages.chunks(SCRUB_PAGES_PER_TILE) {
+        plan.pages[..ids.len()].copy_from_slice(ids);
+        launch(&mut plan, ids.len() as u32)?;
+    }
+    Ok(true)
+}
+
 pub fn coalesce_page_runs(pages: &[u32]) -> Vec<(u32, u32)> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for &p in pages {
@@ -2586,45 +3030,80 @@ pub(in crate::gpu_engine) fn push_session_section(out: &mut Vec<u8>, bytes: &[u8
     out.extend_from_slice(bytes);
 }
 
+struct SessionPayload<'a> {
+    tool_id: &'a str,
+    release: &'a str,
+    prompt_tokens: &'a [i32],
+    next_rope_pos: i32,
+    kv_dtype: KvCacheDType,
+    num_full_layers: usize,
+    num_linear_layers: usize,
+    weights_fingerprint: u64,
+    sections: [&'a [u8]; 8],
+    sparse_keys: Option<(&'a [u8], usize)>,
+}
+
+impl SessionPayload<'_> {
+    fn encode(self) -> Vec<u8> {
+        let sparse = self.sparse_keys.filter(|(keys, len)| *len > 0 && !keys.is_empty());
+        let token_bytes = std::mem::size_of_val(self.prompt_tokens);
+        let len = SESSION_PAYLOAD_MAGIC.len()
+            + 8 + self.tool_id.len()
+            + 8 + self.release.len()
+            + 4 + 1 + 3 * 8
+            + 8 + token_bytes
+            + self.sections.iter().map(|s| 8 + s.len()).sum::<usize>()
+            + sparse.map_or(0, |(keys, _)| 16 + keys.len());
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(SESSION_PAYLOAD_MAGIC);
+        push_session_section(&mut out, self.tool_id.as_bytes());
+        push_session_section(&mut out, self.release.as_bytes());
+        out.extend_from_slice(&self.next_rope_pos.to_le_bytes());
+        out.push(match self.kv_dtype {
+            KvCacheDType::BF16 => 0,
+            KvCacheDType::FP8E4M3 => 1,
+        });
+        out.extend_from_slice(&(self.num_full_layers as u64).to_le_bytes());
+        out.extend_from_slice(&(self.num_linear_layers as u64).to_le_bytes());
+        out.extend_from_slice(&self.weights_fingerprint.to_le_bytes());
+        out.extend_from_slice(&(token_bytes as u64).to_le_bytes());
+        for token in self.prompt_tokens {
+            out.extend_from_slice(&token.to_le_bytes());
+        }
+        for section in self.sections {
+            push_session_section(&mut out, section);
+        }
+        if let Some((keys, valid_len)) = sparse {
+            out.extend_from_slice(&(valid_len as u64).to_le_bytes());
+            push_session_section(&mut out, keys);
+        }
+        out
+    }
+}
+
 pub fn encode_session_payload(state: &qwen4_cache::FrozenToolState) -> Vec<u8> {
     let hdr = state.header();
-    let tokens: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(
-        state
-            .prompt_tokens()
-            .iter()
-            .flat_map(|t| t.to_le_bytes())
-            .collect(),
-    );
-    let mut out = Vec::with_capacity(state.payload().len() + 256);
-    out.extend_from_slice(SESSION_PAYLOAD_MAGIC);
-    push_session_section(&mut out, hdr.tool_id.as_bytes());
-    push_session_section(&mut out, hdr.release.as_bytes());
-    out.extend_from_slice(&hdr.next_rope_pos.to_le_bytes());
-    out.push(match hdr.kv_dtype {
-        KvCacheDType::BF16 => 0,
-        KvCacheDType::FP8E4M3 => 1,
-    });
-    out.extend_from_slice(&(hdr.num_full_layers as u64).to_le_bytes());
-    out.extend_from_slice(&(hdr.num_linear_layers as u64).to_le_bytes());
-    out.extend_from_slice(&hdr.weights_fingerprint.to_le_bytes());
-    for section in [
-        tokens.as_slice(),
-        state.full_k(),
-        state.full_v(),
-        state.mtp_k(),
-        state.mtp_v(),
-        state.mtp_last_hc(),
-        state.ssm(),
-        state.conv(),
-        state.ple_conv(),
-    ] {
-        push_session_section(&mut out, section);
-    }
-    if state.qsa_valid_len() > 0 && !state.qsa_pooled_k().is_empty() {
-        out.extend_from_slice(&(state.qsa_valid_len() as u64).to_le_bytes());
-        push_session_section(&mut out, state.qsa_pooled_k());
-    }
-    out
+    SessionPayload {
+        tool_id: &hdr.tool_id,
+        release: &hdr.release,
+        prompt_tokens: state.prompt_tokens(),
+        next_rope_pos: hdr.next_rope_pos,
+        kv_dtype: hdr.kv_dtype,
+        num_full_layers: hdr.num_full_layers,
+        num_linear_layers: hdr.num_linear_layers,
+        weights_fingerprint: hdr.weights_fingerprint,
+        sections: [
+            state.full_k(),
+            state.full_v(),
+            state.mtp_k(),
+            state.mtp_v(),
+            state.mtp_last_hc(),
+            state.ssm(),
+            state.conv(),
+            state.ple_conv(),
+        ],
+        sparse_keys: Some((state.qsa_pooled_k(), state.qsa_valid_len())),
+    }.encode()
 }
 
 pub(in crate::gpu_engine) struct SessionPayloadReader<'a> {
@@ -2652,6 +3131,12 @@ impl<'a> SessionPayloadReader<'a> {
         self.take(len)
     }
 
+    fn range(&mut self, total: usize) -> anyhow::Result<std::ops::Range<usize>> {
+        let n = self.section()?.len();
+        let end = total - self.raw.len();
+        Ok(end - n..end)
+    }
+
     pub(in crate::gpu_engine) fn string(&mut self) -> anyhow::Result<String> {
         Ok(std::str::from_utf8(self.section()?)?.to_string())
     }
@@ -2671,7 +3156,9 @@ pub fn session_save_tag(run_id: &str, tokens: &[i32]) -> String {
     format!("__generic_turns__:{h:016x}")
 }
 
-pub fn decode_session_payload(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenToolState> {
+fn parse_session_payload(
+    raw: &[u8],
+) -> anyhow::Result<(RawCapturedSessionState<&[u8]>, qwen4_cache::SectionSpan)> {
     let mut r = SessionPayloadReader { raw };
     if &r.array::<8>()? != SESSION_PAYLOAD_MAGIC {
         anyhow::bail!("not a session checkpoint payload");
@@ -2687,130 +3174,168 @@ pub fn decode_session_payload(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenT
     let num_full_layers = usize::try_from(u64::from_le_bytes(r.array()?))?;
     let num_linear_layers = usize::try_from(u64::from_le_bytes(r.array()?))?;
     let weights_fingerprint = u64::from_le_bytes(r.array()?);
-    let token_bytes = r.section()?;
-    if token_bytes.len() % 4 != 0 {
+    let token_range = r.range(raw.len())?;
+    let token_bytes = &raw[token_range.clone()];
+    if !token_bytes.len().is_multiple_of(4) {
         anyhow::bail!("session prompt token section is not a whole number of i32");
     }
     let tokens: Vec<i32> = token_bytes
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|&c| i32::from_le_bytes(c))
         .collect();
-    let [full_k, full_v, mtp_k, mtp_v, mtp_last_hc, ssm, conv, ple_conv] = [
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-    ];
-    let (qsa_valid_len, qsa_pooled_k) = if !r.raw.is_empty() {
+    let present = |range: std::ops::Range<usize>| (!range.is_empty()).then_some(range);
+    let mut spans = CaptureSpans {
+        full_k: r.range(raw.len())?,
+        full_v: r.range(raw.len())?,
+        mtp_k: present(r.range(raw.len())?),
+        mtp_v: present(r.range(raw.len())?),
+        mtp_last_hc: present(r.range(raw.len())?),
+        ssm: r.range(raw.len())?,
+        conv: r.range(raw.len())?,
+        ple_conv: present(r.range(raw.len())?),
+        total: raw.len(),
+        ..CaptureSpans::default()
+    };
+    if !r.raw.is_empty() {
         let valid_len = usize::try_from(u64::from_le_bytes(r.array()?))?;
-        let pooled_k = r.section()?;
+        let pooled = r.range(raw.len())?;
         if !r.raw.is_empty() {
             anyhow::bail!("session payload has {} trailing bytes", r.raw.len());
         }
-        (valid_len, Some(pooled_k))
-    } else {
-        (0, None)
-    };
-    let mut state = qwen4_cache::FrozenToolState::build(qwen4_cache::FrozenToolStateInput {
+        if valid_len > 0 && !pooled.is_empty() {
+            spans.qsa_valid_len = valid_len;
+            spans.qsa_pooled_k = Some(pooled);
+        }
+    }
+    let state = RawCapturedSessionState {
+        buf: raw,
+        spans,
         tool_id,
         release,
-        prompt_tokens: &tokens,
+        prompt_tokens: tokens,
         next_rope_pos,
         kv_dtype,
         num_full_layers,
         num_linear_layers,
-        full_k,
-        full_v,
-        mtp_k: (!mtp_k.is_empty()).then_some(mtp_k),
-        mtp_v: (!mtp_v.is_empty()).then_some(mtp_v),
-        mtp_last_hc: (!mtp_last_hc.is_empty()).then_some(mtp_last_hc),
-        ssm,
-        conv,
-        ple_conv: (!ple_conv.is_empty()).then_some(ple_conv),
-    })?
-    .with_weights_fingerprint(weights_fingerprint);
-    if let Some(qsa) = qsa_pooled_k
-        && qsa_valid_len > 0
-        && !qsa.is_empty()
-    {
-        state = state.with_qsa_pooled_k(qsa, qsa_valid_len)?;
-    }
-    Ok(state)
+        weights_fingerprint,
+    };
+    let token_span = qwen4_cache::SectionSpan { offset: token_range.start, len: token_range.len() };
+    Ok((state, token_span))
+}
+
+pub fn decode_session_payload(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenToolState> {
+    parse_session_payload(raw)?.0.build_state()
 }
 
 pub fn decode_session_payload_ephemeral(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenToolState> {
-    let mut r = SessionPayloadReader { raw };
-    if &r.array::<8>()? != SESSION_PAYLOAD_MAGIC {
-        anyhow::bail!("not a session checkpoint payload");
+    parse_session_payload(raw)?.0.build_memory_prefix()
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn validate_snapshot_layers(
+    hdr: &qwen4_cache::StateSnapshotHeader,
+    full_layers: usize,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(hdr.num_full_layers == full_layers, "snapshot layer count mismatch");
+    let bytes = kv_layer_snapshot_bytes(hdr.prompt_token_len, hdr.kv_dtype)
+        .checked_mul(full_layers)
+        .ok_or_else(|| anyhow::anyhow!("snapshot size overflow"))?;
+    anyhow::ensure!(
+        hdr.full_k_bytes.len == bytes && hdr.full_v_bytes.len == bytes,
+        "snapshot full KV length mismatch: k={}, v={}, expected={bytes}",
+        hdr.full_k_bytes.len,
+        hdr.full_v_bytes.len
+    );
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) enum SessionRestore {
+    Snapshot(std::sync::Arc<qwen4_cache::FrozenToolState>),
+    Encoded(Box<qwen4_cache::StateSnapshotHeader>, std::sync::Arc<[u8]>),
+    Staged(Box<qwen4_cache::StateSnapshotHeader>, std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, usize),
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl SessionRestore {
+    pub(in crate::gpu_engine) fn from_payload(
+        payload: std::sync::Arc<[u8]>,
+        depth: usize,
+        prompt: &[i32],
+    ) -> anyhow::Result<Option<Self>> {
+        Ok(Self::parse_header(&payload, depth, prompt)?.map(|h| Self::Encoded(h, payload)))
     }
-    let tool_id = r.string()?;
-    let release = r.string()?;
-    let next_rope_pos = i32::from_le_bytes(r.array()?);
-    let kv_dtype = match r.array::<1>()?[0] {
-        0 => KvCacheDType::BF16,
-        1 => KvCacheDType::FP8E4M3,
-        other => anyhow::bail!("unknown session KV dtype tag {other}"),
-    };
-    let num_full_layers = usize::try_from(u64::from_le_bytes(r.array()?))?;
-    let num_linear_layers = usize::try_from(u64::from_le_bytes(r.array()?))?;
-    let weights_fingerprint = u64::from_le_bytes(r.array()?);
-    let token_bytes = r.section()?;
-    if token_bytes.len() % 4 != 0 {
-        anyhow::bail!("session prompt token section is not a whole number of i32");
-    }
-    let tokens: Vec<i32> = token_bytes
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let [full_k, full_v, mtp_k, mtp_v, mtp_last_hc, ssm, conv, ple_conv] = [
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-        r.section()?,
-    ];
-    let (qsa_valid_len, qsa_pooled_k) = if !r.raw.is_empty() {
-        let valid_len = usize::try_from(u64::from_le_bytes(r.array()?))?;
-        let pooled_k = r.section()?;
-        if !r.raw.is_empty() {
-            anyhow::bail!("session payload has {} trailing bytes", r.raw.len());
+
+    pub(in crate::gpu_engine) fn from_ssd<B: AsRef<[u8]> + AsMut<[u8]> + Send + Sync + 'static>(
+        pending: &qwen4_cache::ttl_session_cache::PendingSsdRead,
+        staging: Option<&mut std::sync::Arc<B>>,
+        prompt: &[i32],
+        mut cancelled: impl FnMut() -> bool,
+    ) -> anyhow::Result<Option<Self>> {
+        use qwen4_cache::ttl_session_cache::ConversationCheckpointStore;
+        if let Some(owner) = staging
+            && let Some(buffer) = std::sync::Arc::get_mut(owner)
+            && let Some(bytes) = buffer.as_mut().get_mut(..pending.expected_len)
+        {
+            if !ConversationCheckpointStore::execute_ssd_read_into(pending, bytes, &mut cancelled)? {
+                return Ok(None);
+            }
+            let header = Self::parse_header(bytes, pending.depth, prompt);
+            if cancelled() {
+                zeroize::Zeroize::zeroize(bytes);
+                return Ok(None);
+            }
+            if !matches!(header, Ok(Some(_))) {
+                zeroize::Zeroize::zeroize(bytes);
+            }
+            return Ok(header?.map(|h| Self::Staged(h, owner.clone(), pending.expected_len)));
         }
-        (valid_len, Some(pooled_k))
-    } else {
-        (0, None)
-    };
-    let qsa_opt = qsa_pooled_k
-        .filter(|qsa| qsa_valid_len > 0 && !qsa.is_empty())
-        .map(|qsa| (qsa, qsa_valid_len));
-    let state = qwen4_cache::FrozenToolState::build_ephemeral(
-        qwen4_cache::FrozenToolStateInput {
-            tool_id,
-            release,
-            prompt_tokens: &tokens,
-            next_rope_pos,
-            kv_dtype,
-            num_full_layers,
-            num_linear_layers,
-            full_k,
-            full_v,
-            mtp_k: (!mtp_k.is_empty()).then_some(mtp_k),
-            mtp_v: (!mtp_v.is_empty()).then_some(mtp_v),
-            mtp_last_hc: (!mtp_last_hc.is_empty()).then_some(mtp_last_hc),
-            ssm,
-            conv,
-            ple_conv: (!ple_conv.is_empty()).then_some(ple_conv),
-        },
-        qsa_opt,
-    )?
-    .with_weights_fingerprint(weights_fingerprint);
-    Ok(state)
+        if cancelled() {
+            return Ok(None);
+        }
+        let hit = ConversationCheckpointStore::execute_ssd_read(pending)?;
+        if cancelled() {
+            return Ok(None);
+        }
+        Self::from_payload(hit.payload, hit.depth, prompt)
+    }
+
+    fn parse_header(
+        payload: &[u8],
+        depth: usize,
+        prompt: &[i32],
+    ) -> anyhow::Result<Option<Box<qwen4_cache::StateSnapshotHeader>>> {
+        let (state, prompt_tokens_bytes) = parse_session_payload(payload)?;
+        state.snapshot_input().validate()?;
+        let Some(prefix) = prompt.get(..depth) else { return Ok(None) };
+        let prompt_hash_fnv1a64 = qwen4_cache::fnv1a64_tokens(&state.prompt_tokens);
+        if depth != state.prompt_tokens.len()
+            || qwen4_cache::fnv1a64_tokens(prefix) != prompt_hash_fnv1a64
+            || prefix != state.prompt_tokens
+        {
+            return Ok(None);
+        }
+        let (header, _, _) = state.into_snapshot_parts(prompt_tokens_bytes, prompt_hash_fnv1a64);
+        Ok(Some(Box::new(header)))
+    }
+
+    pub(in crate::gpu_engine) fn parts(&self) -> (&qwen4_cache::StateSnapshotHeader, &[u8], bool) {
+        match self {
+            Self::Snapshot(state) => (state.header(), state.payload(), state.zeroizes_on_drop()),
+            Self::Encoded(header, payload) => (header, payload, false),
+            Self::Staged(header, owner, len) => (header, &owner.as_ref().as_ref()[..*len], false),
+        }
+    }
+
+    pub(in crate::gpu_engine) fn header(&self) -> &qwen4_cache::StateSnapshotHeader {
+        self.parts().0
+    }
+
+    pub(in crate::gpu_engine) fn mtp_last_hc(&self) -> &[u8] {
+        let (hdr, bytes, _) = self.parts();
+        let span = hdr.mtp_last_hc_bytes;
+        &bytes[span.offset..span.offset + span.len]
+    }
 }
 
 pub const TRACE_RING_SLOTS: usize = 2048;
@@ -2828,8 +3353,8 @@ pub fn decode_turn_gpu_readback(
 ) -> (Vec<crate::telemetry::GpuRoundStamp>, Vec<u32>) {
     (
         crate::telemetry::decode_trace_ring(ring),
-        hist.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        hist.as_chunks::<4>().0.iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect(),
     )
 }
@@ -3191,6 +3716,18 @@ pub(in crate::gpu_engine) fn can_use_cublaslt_nvfp4_for_dense(
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn hc_inject_rmsnorm_grid(b: i32) -> (u32, u32, u32) {
     (4, b.max(1) as u32, 1)
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn hc_wide_inject_shape(
+    b: i32,
+    single: bool,
+) -> ((u32, u32, u32), (u32, u32, u32)) {
+    if single {
+        (hc_inject_rmsnorm_grid(b), (512, 1, 1))
+    } else {
+        ((16, b as u32, 1), (128, 1, 1))
+    }
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -3975,6 +4512,12 @@ mod cuda_part {
     use crate::qwen4_tokenizer::IMAGE_PAD_ID;
     use crate::qwen4_vision::PreprocessedImage;
 
+    struct LiveCapture {
+        pinned: SanitizingCaptureBuf<PinnedHostBuffer>,
+        spans: CaptureSpans,
+        streamed: Option<(qwen4_cache::SectionSpan, Vec<u8>)>,
+    }
+
     pub(in crate::gpu_engine) struct SessionPrefix<'a> {
         pub(in crate::gpu_engine) contract: std::borrow::Cow<'a, crate::tool_routing::RequestContract>,
         pub(in crate::gpu_engine) image_hashes: Vec<(usize, [u8; 32])>,
@@ -4425,10 +4968,8 @@ mod cuda_part {
                         let Ok(h) = u32::try_from(h) else { drop(dev); return; };
                         let Ok(w) = u32::try_from(w) else { drop(dev); return; };
                         let bf16_embeddings: Vec<u16> = raw
-                            .chunks_exact(4)
-                            .map(|c| {
-                                f32_to_bf16_bits(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            })
+                            .as_chunks::<4>().0.iter()
+                            .map(|&c| f32_to_bf16_bits(f32::from_le_bytes(c)))
                             .collect();
                         let emb = qwen4_cache::ttl_session_cache::VisionEmbedding {
                             grid_thw: [t, h, w],
@@ -4464,8 +5005,7 @@ mod cuda_part {
             unsafe {
                 done_ev.record_on_raw(main_stream)?;
             }
-            let mut pending: Vec<(super::VisionDevBuf, [u8; 32], (usize, usize, usize), usize)> =
-                Vec::with_capacity(writes.len());
+            let mut pending = Vec::with_capacity(writes.len());
             for i in writes {
                 let Some(dev) =
                     self.vision_cache
@@ -4511,8 +5051,8 @@ mod cuda_part {
                             continue;
                         }
                         let mut bf16_embeddings = Vec::with_capacity(host.len() / 4);
-                        for c in host.chunks_exact(4) {
-                            let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        for &c in host.as_chunks::<4>().0 {
+                            let f = f32::from_le_bytes(c);
                             bf16_embeddings.push(super::f32_to_bf16_bits(f));
                         }
                         if bf16_embeddings.len() != num_merged_tokens * HIDDEN_SIZE {
@@ -4822,34 +5362,54 @@ mod cuda_part {
         pub(in crate::gpu_engine) fn scrub_concurrent_slot(&self, pool: &ConcurrentGpuPool, slot: usize, private_pages: &[u32]) -> Result<()> {
             use qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
             let stream = self.backend.raw_stream();
-            self.mem_ops
-                .memset_zero_async(pool.slot_base(slot), CONCURRENT_SLOT_STATE_BYTES, stream)?;
+            let zero = |buf: &ElasticKvBacking, first, count, stride| -> Result<()> {
+                if let Some(bytes) = mapped_scrub_range(buf.bytes(), first, count, stride) {
+                    self.mem_ops.memset_zero_async(
+                        buf.device_ptr() + bytes.start as u64,
+                        bytes.len(),
+                        stream,
+                    )?;
+                }
+                Ok(())
+            };
+            zero(&pool.slot_state, slot, 1, CONCURRENT_SLOT_STATE_BYTES)?;
             if let Some(spec) = pool.spec.as_ref().filter(|sp| slot < sp.spec_slots) {
-                self.mem_ops.memset_zero_async(
-                    spec.alt_ssm_ptr(slot, 0),
-                    CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES,
-                    stream,
-                )?;
-                self.mem_ops
-                    .memset_zero_async(spec.ring_ptr(slot), CONCURRENT_SPEC_RING_BYTES, stream)?;
+                zero(&spec.slot_state_alt, slot, 1, CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES)?;
+                zero(&spec.dflash2_rings, slot, 1, CONCURRENT_SPEC_RING_BYTES)?;
             }
             let kv_row = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
             let scale_row = qwen4_core::NUM_KV_HEADS * 4;
-            let runs = coalesce_page_runs(private_pages);
+            let runs = private_scrub_page_runs(private_pages);
+            if self.hardware_profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+                && !self.hardware_profile.unified_memory
+                && self.kv_cache_dtype == KvCacheDType::FP8E4M3
+                && private_pages.len().div_ceil(SCRUB_PAGES_PER_TILE) < runs.len() * pool.kv_layers.len() * 4
+                && let Some(kernel) = self.kernels.kv_fp8_scrub_private_pages_sm120.as_ref()
+            {
+                let mappings = pool.kv_layers.iter().map(|layer| {
+                    [&layer.k_pages, &layer.v_pages, &layer.k_scales, &layer.v_scales]
+                        .map(|buf| (buf.device_ptr(), buf.bytes()))
+                });
+                match scrub_private_page_tiles(private_pages, mappings, |plan, pages| {
+                    let grid = (pages, plan.layers.len() as u32, 1);
+                    let mut args = [std::ptr::from_mut(plan).cast()];
+                    unsafe { kernel.launch(grid, (256, 1, 1), 0, stream, &mut args)? };
+                    Ok(())
+                }) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => warn!(slot, error = %err, "retrying private page clear by physical range"),
+                }
+            }
             for layer in &pool.kv_layers {
-                for (base_ptr, row_bytes) in [
-                    (layer.k_pages.device_ptr(), kv_row),
-                    (layer.v_pages.device_ptr(), kv_row),
-                    (layer.k_scales.device_ptr(), scale_row),
-                    (layer.v_scales.device_ptr(), scale_row),
+                for (buf, row_bytes) in [
+                    (&layer.k_pages, kv_row),
+                    (&layer.v_pages, kv_row),
+                    (&layer.k_scales, scale_row),
+                    (&layer.v_scales, scale_row),
                 ] {
-                    let page_bytes = KV_PAGE_TOKENS * row_bytes;
                     for &(first, pages) in &runs {
-                        self.mem_ops.memset_zero_async(
-                            base_ptr + (first as usize * page_bytes) as u64,
-                            pages as usize * page_bytes,
-                            stream,
-                        )?;
+                        zero(buf, first as usize, pages as usize, KV_PAGE_TOKENS * row_bytes)?;
                     }
                 }
             }
@@ -5052,6 +5612,16 @@ mod cuda_part {
             prompt_len: usize,
             sanitize: bool,
         ) -> Result<(SanitizingCaptureBuf<PinnedHostBuffer>, CaptureSpans)> {
+            let capture = self.capture_live_state_bytes(prompt_len, sanitize, false)?;
+            Ok((capture.pinned, capture.spans))
+        }
+
+        fn capture_live_state_bytes(
+            &mut self,
+            prompt_len: usize,
+            sanitize: bool,
+            memory_only: bool,
+        ) -> Result<LiveCapture> {
             for buf in self.session_saver.reclaim_finished() {
                 super::push_pinned_buf_reaped(
                     &mut self.capture_pinned_pool,
@@ -5069,7 +5639,7 @@ mod cuda_part {
                 .filter(|l| matches!(l.attn, AttnGpu::Full(_)))
                 .count();
             let mtp_valid = self.mtp_kv_valid_len >= prompt_len;
-            let qsa_compact = self.pack_qsa_pooled_k_compact(prompt_len)?;
+            let qsa_compact = self.wave3c.qsa.as_ref().and_then(|q| q.snapshot(prompt_len));
             let mtp_fa = if mtp_valid {
                 match self.mtp.as_ref().map(|m| &m.layer0.attn) {
                     Some(AttnGpu::Full(fa)) => Some(fa),
@@ -5078,23 +5648,27 @@ mod cuda_part {
             } else {
                 None
             };
-            let spans = super::plan_capture_spans_with_qsa(
-                CaptureSizes {
-                    kv_layer_bytes,
-                    num_full_layers,
-                    mtp: mtp_fa.is_some(),
-                    ssm_bytes: self.ssm_bank_bytes,
-                    conv_bytes: self.conv_state_pool.bytes(),
-                    ple_conv_bytes: self.ple_layer1.as_ref().map(|_| PLE_CONV_STATE_BYTES),
-                    hc_bytes: HC_STREAM_BYTES,
-                },
-                qsa_compact.map(|(_, bytes, _)| bytes),
-                qsa_compact.map_or(0, |(_, _, vlen)| vlen),
-            );
+            let sizes = CaptureSizes {
+                kv_layer_bytes,
+                num_full_layers,
+                mtp: mtp_fa.is_some(),
+                ssm_bytes: self.ssm_bank_bytes,
+                conv_bytes: self.conv_state_pool.bytes(),
+                ple_conv_bytes: self.ple_layer1.as_ref().map(|_| PLE_CONV_STATE_BYTES),
+                hc_bytes: HC_STREAM_BYTES,
+            };
+            let sparse = qsa_compact.map(|plan| plan.bytes);
+            let mut spans = super::plan_capture_spans_with_qsa(sizes, sparse, prompt_len);
+            let capacity = SnapshotStaging::new(&self.hardware_profile, sanitize || !memory_only).capacity(spans.total);
+            let prompt = (capacity < spans.total).then(|| {
+                let (aligned, prompt) = plan_capture_layout(sizes, sparse, prompt_len, Some(prompt_len));
+                spans = aligned;
+                prompt
+            });
             let pinned = if let Some(pos) = self
                 .capture_pinned_pool
                 .iter()
-                .position(|b| b.len() >= spans.total)
+                .position(|b| b.len() >= capacity)
             {
                 self.capture_pinned_pool.swap_remove(pos)
             } else {
@@ -5102,7 +5676,7 @@ mod cuda_part {
                     self.pinned_reaper.retire(old);
                 }
                 self.backend
-                    .alloc_pinned_host_bytes(spans.total)
+                    .alloc_pinned_host_bytes(capacity)
                     .context("alloc pinned capture buffer")?
             };
             let mut pinned = SanitizingCaptureBuf::new(pinned, sanitize);
@@ -5140,18 +5714,36 @@ mod cuda_part {
             if let (Some(r), Some(ple)) = (spans.ple_conv.as_ref(), self.ple_layer1.as_ref()) {
                 copies.push((r.clone(), ple.conv_state.device_ptr()));
             }
-            if let (Some(r), Some((qsa_ptr, _, _))) = (spans.qsa_pooled_k.as_ref(), qsa_compact) {
-                copies.push((r.clone(), qsa_ptr));
+            if let (Some(r), Some(plan), Some(qsa)) =
+                (spans.qsa_pooled_k.as_ref(), qsa_compact, self.wave3c.qsa.as_ref())
+            {
+                copies.extend(qsa.regions(plan).map(|(src, ptr)| {
+                    (r.start + src.start..r.start + src.end, ptr)
+                }));
             }
-            let buf = pinned.as_mut();
-            for (dst, src) in copies {
-                if let Err(err) = self.mem_ops.memcpy_dtoh_async(&mut buf[dst], src, stream) {
-                    let _ = self.backend.synchronize();
-                    return Err(err).context("DtoH live state capture");
+            let buf = &mut pinned.as_mut()[..capacity];
+            let streamed = if let Some(prompt) = prompt {
+                let stop = self.single_stop.as_ref();
+                let payload = capture_snapshot_payload(
+                    buf,
+                    &mut copies,
+                    spans.total,
+                    || prefill_cancelled(stop),
+                    |dst, src| self.mem_ops.memcpy_dtoh_async(dst, src, stream),
+                    || self.backend.synchronize().map_err(Into::into),
+                ).context("stream live state capture")?;
+                Some((prompt, payload))
+            } else {
+                for (dst, src) in copies {
+                    if let Err(err) = self.mem_ops.memcpy_dtoh_async(&mut buf[dst], src, stream) {
+                        let _ = self.backend.synchronize();
+                        return Err(err).context("DtoH live state capture");
+                    }
                 }
-            }
-            self.backend.synchronize()?;
-            Ok((pinned, spans))
+                self.backend.synchronize()?;
+                None
+            };
+            Ok(LiveCapture { pinned, spans, streamed })
         }
 
         pub(in crate::gpu_engine) fn finish_pending_session_save_for(&mut self, run_id: Option<&str>, prompt_len: usize) {
@@ -5217,24 +5809,9 @@ mod cuda_part {
                 .backend
                 .alloc_device_bytes_raw(payload.len())
                 .context("alloc VramToolState payload_dev")?;
-            let need_realloc = self
-                .restore_pinned_buf
-                .as_ref()
-                .is_none_or(|b| b.len() < payload.len());
-            if need_realloc {
-                if let Some(old) = self.restore_pinned_buf.take() {
-                    self.pinned_reaper.retire(old);
-                }
-                let pinned = self
-                    .backend
-                    .alloc_pinned_host_bytes(payload.len())
-                    .context("alloc pinned restore buffer")?;
-                self.restore_pinned_buf = Some(pinned);
-            }
-            let pinned = self
-                .restore_pinned_buf
-                .as_mut()
-                .expect("pinned restore buffer allocated");
+            self.restore_pinned_buf = Some(self.take_restore_staging(payload.len())?);
+            let pinned = self.restore_pinned_buf.as_mut().and_then(Arc::get_mut)
+                .expect("unique pinned restore buffer");
             pinned.as_mut_slice()[..payload.len()].copy_from_slice(payload);
             let stream = self.backend.raw_stream();
             unsafe {
@@ -5256,8 +5833,8 @@ mod cuda_part {
         }
 
         pub fn restore_tool_state(&mut self, state: &FrozenToolState) -> Result<()> {
-            self.check_snapshot_fits(state)?;
             let hdr = state.header();
+            self.check_snapshot_fits(hdr)?;
             let (kv_data_bytes, kv_scale_bytes) =
                 kv_layer_data_and_scale_bytes(hdr.prompt_token_len, hdr.kv_dtype);
             let kv_layer_bytes = kv_layer_snapshot_bytes(hdr.prompt_token_len, hdr.kv_dtype);
@@ -5391,13 +5968,14 @@ mod cuda_part {
                     } else {
                         0
                     };
-                let qsa_restored = if hdr.qsa_valid_len > 0 && hdr.qsa_pooled_k_bytes.len > 0 {
-                    let clamped_valid = hdr.qsa_valid_len.min(hdr.prompt_token_len);
-                    self.restore_qsa_pooled_k_from_dev(
-                        src_base + hdr.qsa_pooled_k_bytes.offset as u64,
-                        hdr.qsa_pooled_k_bytes.len,
-                        clamped_valid,
-                    )?
+                let span = hdr.qsa_pooled_k_bytes;
+                let qsa_restored = if let Some(qsa) = self.wave3c.qsa.as_mut() {
+                    qsa.restore(hdr.prompt_token_len, hdr.qsa_valid_len, span.len, |dst, r| {
+                        self.mem_ops.memcpy_dtod_async(
+                            dst, src_base + (span.offset + r.start) as u64, r.len(), stream,
+                        )?;
+                        Ok(())
+                    })?
                 } else {
                     false
                 };
@@ -5414,7 +5992,7 @@ mod cuda_part {
             }
 
             self.vram_kv_prefix_sig = None;
-            self.upload_snapshot_from_host(state)?;
+            self.upload_snapshot_from_host(hdr, state.payload(), state.zeroizes_on_drop())?;
             self.vram_kv_prefix_sig = Some(incoming_sig);
             self.vram_state_clean_key = Some(key.clone());
             self.live_single_prefix = None;
@@ -5424,8 +6002,7 @@ mod cuda_part {
             Ok(())
         }
 
-        pub(in crate::gpu_engine) fn check_snapshot_fits(&self, state: &FrozenToolState) -> Result<()> {
-            let hdr = state.header();
+        fn check_snapshot_fits(&self, hdr: &qwen4_cache::StateSnapshotHeader) -> Result<()> {
             if hdr.kv_dtype != self.kv_cache_dtype {
                 bail!(
                     "snapshot kv_dtype {:?} does not match engine kv_dtype {:?}",
@@ -5440,32 +6017,23 @@ mod cuda_part {
                     self.config.max_seq_len
                 );
             }
-            if state.ssm().len() != self.ssm_bank_bytes {
+            if hdr.ssm_bytes.len != self.ssm_bank_bytes {
                 bail!(
                     "snapshot ssm bytes {} != pool bytes {}",
-                    state.ssm().len(),
+                    hdr.ssm_bytes.len,
                     self.ssm_bank_bytes
                 );
             }
-            if state.conv().len() != self.conv_state_pool.bytes() {
+            if hdr.conv_bytes.len != self.conv_state_pool.bytes() {
                 bail!(
                     "snapshot conv bytes {} != pool bytes {}",
-                    state.conv().len(),
+                    hdr.conv_bytes.len,
                     self.conv_state_pool.bytes()
                 );
             }
 
-            let kv_layer_bytes = kv_layer_snapshot_bytes(hdr.prompt_token_len, hdr.kv_dtype);
-            let expected_full_kv = hdr.num_full_layers * kv_layer_bytes;
-            if state.full_k().len() != expected_full_kv || state.full_v().len() != expected_full_kv
-            {
-                bail!(
-                    "snapshot full KV length mismatch: k={}, v={}, expected={expected_full_kv}",
-                    state.full_k().len(),
-                    state.full_v().len()
-                );
-            }
-            Ok(())
+            let full_layers = self.layers.iter().filter(|l| matches!(l.attn, AttnGpu::Full(_))).count();
+            validate_snapshot_layers(hdr, full_layers)
         }
 
         pub(in crate::gpu_engine) fn lookup_session_state(
@@ -5473,7 +6041,7 @@ mod cuda_part {
             sp: &SessionPrefix<'_>,
             tokens: &[i32],
             compat: &SnapshotCompatCtx<'_>,
-        ) -> Option<FrozenToolState> {
+        ) -> Option<SessionRestore> {
             let join_tag = sp
                 .contract
                 .run_id
@@ -5493,7 +6061,8 @@ mod cuda_part {
                     unix_now_secs(),
                 );
                 return match opened {
-                    Ok(state) => snapshot_state_is_compatible(state.header(), compat).then_some(state),
+                    Ok(state) => snapshot_state_is_compatible(state.header(), compat)
+                        .then(|| SessionRestore::Snapshot(Arc::new(state))),
                     Err(err) => {
                         debug!(error = %err, "blind L2 checkpoint miss");
                         None
@@ -5519,29 +6088,23 @@ mod cuda_part {
             if !should_restore_session_prefix(matched_depth, self.wave3c.min_restore_tokens) {
                 return None;
             }
-            let hit = match step {
-                qwen4_cache::ttl_session_cache::LookupStep::Hit(h) => h,
+            let loaded = match step {
+                qwen4_cache::ttl_session_cache::LookupStep::Hit(hit) =>
+                    SessionRestore::from_payload(hit.payload, hit.depth, tokens),
                 qwen4_cache::ttl_session_cache::LookupStep::NeedSsdRead(pending) => {
-                    match qwen4_cache::ttl_session_cache::ConversationCheckpointStore::execute_ssd_read(&pending) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            warn!(error = %err, "L2 session checkpoint SSD read failed");
-                            return None;
-                        }
-                    }
+                    let direct = self.hardware_profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+                        && !self.hardware_profile.unified_memory && !compat.mtp_active;
+                    let staging = self.restore_pinned_buf.as_mut().filter(|_| direct);
+                    SessionRestore::from_ssd(&pending, staging, tokens, || prefill_cancelled(self.single_stop.as_ref()))
                 }
             };
-            let state = match super::decode_session_payload_ephemeral(&hit.payload) {
-                Ok(state) => state,
+            match loaded {
+                Ok(state) => state.filter(|s| snapshot_state_is_compatible(s.header(), compat)),
                 Err(err) => {
-                    warn!(error = %err, depth = hit.depth, "corrupt L2 session checkpoint");
-                    return None;
+                    warn!(error = %err, depth = matched_depth, "failed to load L2 session checkpoint");
+                    None
                 }
-            };
-            (state.header().prompt_token_len == hit.depth
-                && state.matches_prefix(tokens)
-                && snapshot_state_is_compatible(state.header(), compat))
-            .then_some(state)
+            }
         }
 
         pub(in crate::gpu_engine) fn session_checkpoint_depth(&mut self, sp: &SessionPrefix<'_>, tokens: &[i32]) -> Option<usize> {
@@ -5562,15 +6125,16 @@ mod cuda_part {
             )
         }
 
-        pub(in crate::gpu_engine) fn restore_session_state(&mut self, state: &FrozenToolState) -> Result<()> {
-            self.check_snapshot_fits(state)?;
+        pub(in crate::gpu_engine) fn restore_session_state(&mut self, state: &SessionRestore) -> Result<()> {
+            let (hdr, payload, sanitize) = state.parts();
+            self.check_snapshot_fits(hdr)?;
             self.vram_kv_prefix_sig = None;
             self.vram_state_clean_key = None;
             self.live_single_prefix = None;
             if let Some(ref mut bank) = self.tool_state_bank {
                 bank.clear_active_vram();
             }
-            self.upload_snapshot_from_host(state)
+            self.upload_snapshot_from_host(hdr, payload, sanitize)
         }
 
         pub(in crate::gpu_engine) fn save_session_state(&mut self, sp: &SessionPrefix<'_>, tokens: &[i32]) {
@@ -5584,6 +6148,9 @@ mod cuda_part {
                     return;
                 }
             };
+            if prefill_cancelled(self.single_stop.as_ref()) {
+                return;
+            }
             if let Some(write) = dflash2_session_ring_write(
                 &self.run_fence,
                 sp.contract.as_ref(),
@@ -5646,6 +6213,31 @@ mod cuda_part {
             }
         }
 
+        fn raw_static_capture<B>(
+            &self,
+            tokens: &[i32],
+            spans: CaptureSpans,
+            buf: B,
+        ) -> RawCapturedSessionState<B> {
+            let num_full_layers = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.attn, AttnGpu::Full(_)))
+                .count();
+            RawCapturedSessionState {
+                buf,
+                spans,
+                tool_id: "auto_static_system".to_string(),
+                release: "runtime".to_string(),
+                prompt_tokens: tokens.to_vec(),
+                next_rope_pos: self.next_rope_pos,
+                kv_dtype: self.kv_cache_dtype,
+                num_full_layers,
+                num_linear_layers: self.layers.len() - num_full_layers,
+                weights_fingerprint: self.weights_fingerprint,
+            }
+        }
+
         pub(in crate::gpu_engine) fn save_static_prefix_state(
             &mut self,
             ext: &GenerateRequestExt,
@@ -5665,7 +6257,8 @@ mod cuda_part {
             {
                 return;
             }
-            let (buf, spans) = match self.capture_live_state_pinned_raw(tokens.len(), false) {
+            let memory_only = self.config.state_dir.is_none() && self.tool_state_bank.is_none();
+            let capture = match self.capture_live_state_bytes(tokens.len(), false, memory_only) {
                 Ok(captured) => captured,
                 Err(err) => {
                     warn!(error = %err, "failed to capture static system prefix state");
@@ -5682,24 +6275,14 @@ mod cuda_part {
             if let Err(err) = self.dflash2_snapshot_ring(write) {
                 warn!(error = %err, "failed to snapshot DFlash2 ring for static system prefix");
             }
-            let num_full_layers = self
-                .layers
-                .iter()
-                .filter(|l| matches!(l.attn, AttnGpu::Full(_)))
-                .count();
-            let raw = RawCapturedSessionState {
-                buf,
-                spans,
-                tool_id: "auto_static_system".to_string(),
-                release: "runtime".to_string(),
-                prompt_tokens: tokens.to_vec(),
-                next_rope_pos: self.next_rope_pos,
-                kv_dtype: self.kv_cache_dtype,
-                num_full_layers,
-                num_linear_layers: self.layers.len() - num_full_layers,
-                weights_fingerprint: self.weights_fingerprint,
+            let (state, pinned) = if let Some((prompt, payload)) = capture.streamed {
+                let raw = self.raw_static_capture(tokens, capture.spans, payload);
+                (raw.finish_memory_capture(prompt), capture.pinned)
+            } else {
+                let raw = self.raw_static_capture(tokens, capture.spans, capture.pinned);
+                (raw.build_static_prefix(self.config.state_dir.as_deref(), self.tool_state_bank.as_ref()), raw.buf)
             };
-            match raw.build_state() {
+            match state {
                 Ok(state) => {
                     let state = Arc::new(state);
                     let now = Instant::now();
@@ -5731,7 +6314,7 @@ mod cuda_part {
             }
             super::push_pinned_buf_reaped(
                 &mut self.capture_pinned_pool,
-                raw.buf.into_reusable(),
+                pinned.into_reusable(),
                 SESSION_PINNED_POOL_MAX_IDLE,
                 &self.pinned_reaper,
             );
@@ -5818,7 +6401,7 @@ mod cuda_part {
                 num_linear_layers: self.layers.len() - num_full_layers,
                 weights_fingerprint: self.weights_fingerprint,
             };
-            match raw.build_state() {
+            match raw.build_memory_prefix() {
                 Ok(state) => {
                     let aligned_pages = tokens.len() / qwen4_core::DEFAULT_PAGE_SIZE;
                     if aligned_pages > 0 {
@@ -5902,7 +6485,7 @@ mod cuda_part {
                 weights_fingerprint: self.weights_fingerprint,
             };
             let mut saved = false;
-            match raw.build_state() {
+            match raw.build_static_prefix(self.config.state_dir.as_deref(), self.tool_state_bank.as_ref()) {
                 Ok(state) => {
                     let state = Arc::new(state);
                     let now = Instant::now();
@@ -5978,31 +6561,54 @@ mod cuda_part {
             stats
         }
 
-        pub(in crate::gpu_engine) fn upload_snapshot_from_host(&mut self, state: &FrozenToolState) -> Result<()> {
-            let hdr = state.header();
+        fn take_restore_staging(&mut self, len: usize) -> Result<Arc<PinnedHostBuffer>> {
+            if let Some(mut buf) = self.restore_pinned_buf.take() {
+                if buf.len() >= len && Arc::get_mut(&mut buf).is_some() {
+                    return Ok(buf);
+                }
+                if let Some(old) = Arc::into_inner(buf) {
+                    self.pinned_reaper.retire(old);
+                }
+            }
+            self.backend.alloc_pinned_host_bytes(len)
+                .map(Arc::new)
+                .context("alloc pinned restore buffer")
+        }
+
+        fn upload_snapshot_from_host(
+            &mut self,
+            hdr: &qwen4_cache::StateSnapshotHeader,
+            payload: &[u8],
+            sanitize: bool,
+        ) -> Result<()> {
             self.backend.make_current()?;
             self.ensure_single_stream_kv_mapped(hdr.prompt_token_len)?;
-            let payload = state.payload();
-            let mut staging = match self.restore_pinned_buf.take() {
-                Some(buf) if buf.len() >= payload.len() => buf,
-                old => {
-                    if let Some(old_buf) = old {
-                        self.pinned_reaper.retire(old_buf);
-                    }
-                    self.backend
-                        .alloc_pinned_host_bytes(payload.len())
-                        .context("alloc pinned restore buffer")?
-                }
-            };
-            let uploaded = upload_via_staging(&mut staging, payload, state.zeroizes_on_drop(), |staged| {
-                let copied = self.upload_snapshot_sections(hdr, staged);
+            let already_staged = !sanitize && self.restore_pinned_buf.as_ref().is_some_and(|buf| {
+                payload.as_ptr() == buf.as_ptr() && payload.len() <= buf.len()
+            });
+            let upload = |engine: &mut Self, bytes: &[u8], staging: Option<&mut [u8]>| {
+                let copied = engine.upload_snapshot_sections(hdr, bytes, staging);
                 if copied.is_err() {
-                    let _ = self.backend.synchronize();
+                    let _ = engine.backend.synchronize();
+                    engine.invalidate_qsa();
                 }
                 copied
-            });
-            self.restore_pinned_buf = Some(staging);
-            let qsa_restored = uploaded?;
+            };
+            let qsa_restored = if already_staged {
+                upload(self, payload, None)?
+            } else {
+                let mode = SnapshotStaging::new(&self.hardware_profile, sanitize);
+                let capacity = mode.capacity(payload.len());
+                let mut staging = self.take_restore_staging(capacity)?;
+                let unique = Arc::get_mut(&mut staging).expect("unique pinned restore buffer");
+                let result = if capacity < payload.len() {
+                    upload(self, payload, Some(&mut unique.as_mut()[..capacity]))
+                } else {
+                    upload_via_staging(unique, payload, mode, |bytes| upload(self, bytes, None))
+                };
+                self.restore_pinned_buf = Some(staging);
+                result?
+            };
             self.cur_pos = hdr.prompt_token_len as i32;
             self.mtp_kv_valid_len =
                 if hdr.has_mtp_kv && hdr.mtp_last_hc_bytes.len == HC_STREAM_BYTES {
@@ -6017,42 +6623,36 @@ mod cuda_part {
             Ok(())
         }
 
-        pub(in crate::gpu_engine) fn upload_snapshot_sections(
+        fn upload_snapshot_sections(
             &mut self,
             hdr: &qwen4_cache::StateSnapshotHeader,
-            pinned_slice: &[u8],
+            payload: &[u8],
+            mut staging: Option<&mut [u8]>,
         ) -> Result<bool> {
             let (kv_data_bytes, kv_scale_bytes) =
                 kv_layer_data_and_scale_bytes(hdr.prompt_token_len, hdr.kv_dtype);
-            let kv_layer_bytes = kv_layer_snapshot_bytes(hdr.prompt_token_len, hdr.kv_dtype);
+            let kv_layer_bytes = kv_data_bytes + kv_scale_bytes;
             let stream = self.backend.raw_stream();
             let ssm_bank0_ptr = self.ssm_pool_ptr_for_bank(0);
-
-            let ssm_span = hdr.ssm_bytes;
-            let conv_span = hdr.conv_bytes;
+            let mut copy = |dst, src: &[u8]| {
+                upload_snapshot_region(
+                    staging.as_deref_mut(),
+                    dst,
+                    src,
+                    self.single_stop.as_ref(),
+                    |address, chunk| unsafe {
+                        self.backend.copy_htod_async_on_stream(address, chunk, stream).map_err(Into::into)
+                    },
+                    || self.backend.synchronize().map_err(Into::into),
+                )
+            };
+            let section = |span: qwen4_cache::SectionSpan| &payload[span.offset..span.offset + span.len];
             self.active_ssm_bank = 0;
-            unsafe {
-                self.backend.copy_htod_async_on_stream(
-                    ssm_bank0_ptr,
-                    &pinned_slice[ssm_span.offset..ssm_span.offset + ssm_span.len],
-                    stream,
-                )?;
-                self.backend.copy_htod_async_on_stream(
-                    self.conv_state_pool.device_ptr(),
-                    &pinned_slice[conv_span.offset..conv_span.offset + conv_span.len],
-                    stream,
-                )?;
-            }
+            copy(ssm_bank0_ptr, section(hdr.ssm_bytes))?;
+            copy(self.conv_state_pool.device_ptr(), section(hdr.conv_bytes))?;
             if let Some(ref ple) = self.ple_layer1 {
-                let ple_span = hdr.ple_conv_bytes;
-                if hdr.has_ple_conv && ple_span.len == PLE_CONV_STATE_BYTES {
-                    unsafe {
-                        self.backend.copy_htod_async_on_stream(
-                            ple.conv_state.device_ptr(),
-                            &pinned_slice[ple_span.offset..ple_span.offset + ple_span.len],
-                            stream,
-                        )?;
-                    }
+                if hdr.has_ple_conv && hdr.ple_conv_bytes.len == PLE_CONV_STATE_BYTES {
+                    copy(ple.conv_state.device_ptr(), section(hdr.ple_conv_bytes))?;
                 } else {
                     self.mem_ops.memset_zero_async(
                         ple.conv_state.device_ptr(),
@@ -6061,110 +6661,43 @@ mod cuda_part {
                     )?;
                 }
             }
-            let fk_base = hdr.full_k_bytes.offset;
-            let fv_base = hdr.full_v_bytes.offset;
-            let mut full_idx = 0usize;
-            for layer in &self.layers {
-                if let AttnGpu::Full(fa) = &layer.attn {
-                    let off = full_idx * kv_layer_bytes;
-                    unsafe {
-                        self.backend.copy_htod_async_on_stream(
-                            fa.k_cache.device_ptr(),
-                            &pinned_slice[fk_base + off..fk_base + off + kv_data_bytes],
-                            stream,
-                        )?;
-                        self.backend.copy_htod_async_on_stream(
-                            fa.v_cache.device_ptr(),
-                            &pinned_slice[fv_base + off..fv_base + off + kv_data_bytes],
-                            stream,
-                        )?;
-                        if kv_scale_bytes > 0
-                            && let (Some(ks), Some(vs)) = (&fa.k_scales, &fa.v_scales)
-                        {
-                            self.backend.copy_htod_async_on_stream(
-                                ks.device_ptr(),
-                                &pinned_slice
-                                    [fk_base + off + kv_data_bytes..fk_base + off + kv_layer_bytes],
-                                stream,
-                            )?;
-                            self.backend.copy_htod_async_on_stream(
-                                vs.device_ptr(),
-                                &pinned_slice
-                                    [fv_base + off + kv_data_bytes..fv_base + off + kv_layer_bytes],
-                                stream,
-                            )?;
-                        }
-                    }
-                    full_idx += 1;
+            let layers = self.layers.iter().filter_map(|layer| match &layer.attn {
+                AttnGpu::Full(fa) => Some(fa),
+                AttnGpu::Linear(_) => None,
+            });
+            let mtp = self.mtp.as_ref().and_then(|mtp| match &mtp.layer0.attn {
+                AttnGpu::Full(fa) if hdr.has_mtp_kv
+                    && hdr.mtp_k_bytes.len == kv_layer_bytes
+                    && hdr.mtp_v_bytes.len == kv_layer_bytes =>
+                {
+                    Some((hdr.mtp_k_bytes.offset, hdr.mtp_v_bytes.offset, fa))
+                }
+                _ => None,
+            });
+            let regions = layers.enumerate().map(|(i, fa)| {
+                let off = i * kv_layer_bytes;
+                (hdr.full_k_bytes.offset + off, hdr.full_v_bytes.offset + off, fa)
+            });
+            for (k, v, fa) in regions.chain(mtp) {
+                copy(fa.k_cache.device_ptr(), &payload[k..k + kv_data_bytes])?;
+                copy(fa.v_cache.device_ptr(), &payload[v..v + kv_data_bytes])?;
+                if kv_scale_bytes > 0
+                    && let (Some(ks), Some(vs)) = (&fa.k_scales, &fa.v_scales)
+                {
+                    copy(ks.device_ptr(), &payload[k + kv_data_bytes..k + kv_layer_bytes])?;
+                    copy(vs.device_ptr(), &payload[v + kv_data_bytes..v + kv_layer_bytes])?;
                 }
             }
-            if let Some(ref mtp) = self.mtp
-                && let AttnGpu::Full(fa) = &mtp.layer0.attn
-                && hdr.has_mtp_kv
-                && hdr.mtp_k_bytes.len == kv_layer_bytes
-                && hdr.mtp_v_bytes.len == kv_layer_bytes
+            let span = hdr.qsa_pooled_k_bytes;
+            let qsa_restored = if let Some(qsa) = self.wave3c.qsa.as_mut()
+                && let Some(src) = payload.get(span.offset..span.offset.saturating_add(span.len))
             {
-                let mk_base = hdr.mtp_k_bytes.offset;
-                let mv_base = hdr.mtp_v_bytes.offset;
-                unsafe {
-                    self.backend.copy_htod_async_on_stream(
-                        fa.k_cache.device_ptr(),
-                        &pinned_slice[mk_base..mk_base + kv_data_bytes],
-                        stream,
-                    )?;
-                    self.backend.copy_htod_async_on_stream(
-                        fa.v_cache.device_ptr(),
-                        &pinned_slice[mv_base..mv_base + kv_data_bytes],
-                        stream,
-                    )?;
-                    if kv_scale_bytes > 0
-                        && let (Some(ks), Some(vs)) = (&fa.k_scales, &fa.v_scales)
-                    {
-                        self.backend.copy_htod_async_on_stream(
-                            ks.device_ptr(),
-                            &pinned_slice[mk_base + kv_data_bytes..mk_base + kv_layer_bytes],
-                            stream,
-                        )?;
-                        self.backend.copy_htod_async_on_stream(
-                            vs.device_ptr(),
-                            &pinned_slice[mv_base + kv_data_bytes..mv_base + kv_layer_bytes],
-                            stream,
-                        )?;
-                    }
-                }
-            }
-            let mut qsa_restored = false;
-            if hdr.qsa_valid_len > 0 && hdr.qsa_pooled_k_bytes.len > 0 {
-                let qspan = hdr.qsa_pooled_k_bytes;
-                if qspan.offset + qspan.len <= pinned_slice.len() {
-                    let cur_cap = self.qsa_compact_scratch.as_ref().map_or(0, DeviceBuffer::bytes);
-                    if cur_cap < qspan.len {
-                        let alloc_bytes = qspan.len.div_ceil(4096) * 4096;
-                        self.qsa_compact_scratch = Some(
-                            self.backend
-                                .alloc_device_bytes_raw(alloc_bytes)
-                                .context("alloc qsa_compact_scratch for restore")?,
-                        );
-                    }
-                    if let Some(ref scratch_qsa) = self.qsa_compact_scratch {
-                        let dst_ptr = scratch_qsa.device_ptr();
-                        unsafe {
-                            self.backend.copy_htod_async_on_stream(
-                                dst_ptr,
-                                &pinned_slice[qspan.offset..qspan.offset + qspan.len],
-                                stream,
-                            )?;
-                        }
-                        qsa_restored = self.restore_qsa_pooled_k_from_dev(
-                            dst_ptr,
-                            qspan.len,
-                            hdr.qsa_valid_len.min(hdr.prompt_token_len),
-                        )?;
-                    }
-                }
-            }
-
+                qsa.restore(hdr.prompt_token_len, hdr.qsa_valid_len, src.len(), |dst, r| copy(dst, &src[r]))?
+            } else {
+                false
+            };
             self.backend.synchronize()?;
+            check_snapshot_upload(self.single_stop.as_ref())?;
             Ok(qsa_restored)
         }
     }

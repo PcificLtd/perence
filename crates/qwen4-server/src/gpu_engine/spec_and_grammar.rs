@@ -4162,7 +4162,7 @@ pub fn dflash2_dir_source_fingerprint(dir: &std::path::Path) -> anyhow::Result<u
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "config.json" || name.ends_with(".safetensors") {
-            let meta = entry.metadata()?;
+            let meta = entry.path().metadata()?;
             entries.push((name, meta.len()));
         }
     }
@@ -4189,29 +4189,122 @@ pub fn write_dflash2_fp8_cache(
     fp8_weights: &[u8],
     fp8_scales: &[f32],
 ) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let tmp = path.with_extension(format!("q4bin.tmp.{}", std::process::id()));
-    let mut f = std::fs::File::create(&tmp)
-        .map_err(|err| anyhow::anyhow!("create {}: {err}", tmp.display()))?;
-    f.write_all(DFLASH2_FP8_CACHE_MAGIC)?;
-    f.write_all(&DFLASH2_FP8_CACHE_VERSION.to_le_bytes())?;
-    f.write_all(&source_fingerprint.to_le_bytes())?;
-    f.write_all(&cfg.rms_norm_eps.to_bits().to_le_bytes())?;
-    f.write_all(&cfg.rope_theta.to_bits().to_le_bytes())?;
-    f.write_all(&(compact_bf16.len() as u64).to_le_bytes())?;
-    f.write_all(&(fp8_weights.len() as u64).to_le_bytes())?;
-    f.write_all(&(fp8_scales.len() as u64).to_le_bytes())?;
-    f.write_all(compact_bf16)?;
-    f.write_all(fp8_weights)?;
-    let scale_bytes = unsafe {
-        std::slice::from_raw_parts(fp8_scales.as_ptr().cast::<u8>(), std::mem::size_of_val(fp8_scales))
-    };
-    f.write_all(scale_bytes)?;
-    f.flush()?;
-    drop(f);
-    std::fs::rename(&tmp, path)
-        .map_err(|err| anyhow::anyhow!("rename {} -> {}: {err}", tmp.display(), path.display()))?;
+    qwen4_weights::flat_image::write_weight_cache_atomic(path, |f| {
+        f.write_all(DFLASH2_FP8_CACHE_MAGIC)?;
+        f.write_all(&DFLASH2_FP8_CACHE_VERSION.to_le_bytes())?;
+        f.write_all(&source_fingerprint.to_le_bytes())?;
+        f.write_all(&cfg.rms_norm_eps.to_bits().to_le_bytes())?;
+        f.write_all(&cfg.rope_theta.to_bits().to_le_bytes())?;
+        f.write_all(&(compact_bf16.len() as u64).to_le_bytes())?;
+        f.write_all(&(fp8_weights.len() as u64).to_le_bytes())?;
+        f.write_all(&(fp8_scales.len() as u64).to_le_bytes())?;
+        f.write_all(compact_bf16)?;
+        f.write_all(fp8_weights)?;
+        f.write_all(bytemuck::cast_slice(fp8_scales))
+    })?;
     Ok(())
+}
+
+#[cfg(any(feature = "cuda", test))]
+const DRAFT_STAGING_BYTES: usize = 8 << 20;
+
+struct Dflash2CacheReader {
+    file: std::fs::File,
+    sizes: [usize; 3],
+}
+
+impl Dflash2CacheReader {
+    fn open(
+        path: &std::path::Path,
+        expected_fingerprint: u64,
+        expected_cfg: &Dflash2Config,
+        expected_compact_bytes: usize,
+        expected_fp8_weight_bytes: usize,
+        expected_fp8_scales_len: usize,
+    ) -> anyhow::Result<Option<Self>> {
+        use std::io::Read as _;
+        const HEADER_BYTES: usize = 8 + 4 + 8 + 4 + 4 + 8 + 8 + 8;
+        let mut f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(anyhow::anyhow!("open {}: {err}", path.display())),
+        };
+        let Some(scale_bytes) = expected_fp8_scales_len.checked_mul(4) else {
+            return Ok(None);
+        };
+        let sizes = [
+            expected_compact_bytes,
+            expected_fp8_weight_bytes,
+            scale_bytes,
+        ];
+        let expected_total = sizes.into_iter().try_fold(HEADER_BYTES, usize::checked_add);
+        if expected_total.map(|bytes| bytes as u64) != Some(f.metadata()?.len()) {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; HEADER_BYTES];
+        if f.read_exact(&mut hdr).is_err() {
+            return Ok(None);
+        }
+        if &hdr[0..8] != DFLASH2_FP8_CACHE_MAGIC {
+            return Ok(None);
+        }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let fp = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+        let eps = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
+        let theta = u32::from_le_bytes(hdr[24..28].try_into().unwrap());
+        let c_len = u64::from_le_bytes(hdr[28..36].try_into().unwrap());
+        let w_len = u64::from_le_bytes(hdr[36..44].try_into().unwrap());
+        let s_len = u64::from_le_bytes(hdr[44..52].try_into().unwrap());
+        if version != DFLASH2_FP8_CACHE_VERSION
+            || fp != expected_fingerprint
+            || eps != expected_cfg.rms_norm_eps.to_bits()
+            || theta != expected_cfg.rope_theta.to_bits()
+            || c_len != expected_compact_bytes as u64
+            || w_len != expected_fp8_weight_bytes as u64
+            || s_len != expected_fp8_scales_len as u64
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self { file: f, sizes }))
+    }
+
+    fn read(mut self) -> anyhow::Result<Dflash2Fp8CachePayload> {
+        use std::io::Read as _;
+        let [compact, weights, scales] = self.sizes;
+        let mut compact_bf16 = vec![0u8; compact];
+        let mut fp8_weights = vec![0u8; weights];
+        let mut fp8_scales = vec![0f32; scales / 4];
+        self.file.read_exact(&mut compact_bf16)?;
+        self.file.read_exact(&mut fp8_weights)?;
+        self.file
+            .read_exact(bytemuck::cast_slice_mut(&mut fp8_scales))?;
+        #[cfg(target_endian = "big")]
+        for x in &mut fp8_scales {
+            *x = f32::from_bits(x.to_bits().swap_bytes());
+        }
+        Ok(Dflash2Fp8CachePayload {
+            compact_bf16,
+            fp8_weights,
+            fp8_scales,
+        })
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn stream(
+        mut self,
+        mut copy: impl FnMut(usize, usize, &[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        use std::io::Read as _;
+        let mut buf = vec![0; DRAFT_STAGING_BYTES.min(self.sizes.into_iter().max().unwrap_or(0))];
+        for (part, len) in self.sizes.into_iter().enumerate() {
+            for offset in (0..len).step_by(DRAFT_STAGING_BYTES) {
+                let n = (len - offset).min(buf.len());
+                self.file.read_exact(&mut buf[..n])?;
+                copy(part, offset, &buf[..n])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn read_dflash2_fp8_cache(
@@ -4222,60 +4315,137 @@ pub fn read_dflash2_fp8_cache(
     expected_fp8_weight_bytes: usize,
     expected_fp8_scales_len: usize,
 ) -> anyhow::Result<Option<Dflash2Fp8CachePayload>> {
-    use std::io::Read as _;
-    const HEADER_BYTES: usize = 8 + 4 + 8 + 4 + 4 + 8 + 8 + 8;
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(anyhow::anyhow!("open {}: {err}", path.display())),
+    Dflash2CacheReader::open(
+        path,
+        expected_fingerprint,
+        expected_cfg,
+        expected_compact_bytes,
+        expected_fp8_weight_bytes,
+        expected_fp8_scales_len,
+    )?
+    .map(Dflash2CacheReader::read)
+    .transpose()
+}
+
+#[cfg(any(feature = "cuda", test))]
+enum Dflash2Source {
+    Bf16(Vec<u8>),
+    Fp8(std::sync::Arc<Dflash2Fp8CachePayload>),
+    Cache(Dflash2CacheReader),
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl Dflash2Source {
+    fn from_cache(reader: Dflash2CacheReader, bounded: bool) -> anyhow::Result<Self> {
+        if bounded && cfg!(target_endian = "little") {
+            Ok(Self::Cache(reader))
+        } else {
+            Ok(Self::Fp8(std::sync::Arc::new(reader.read()?)))
+        }
+    }
+
+    fn has_fp8(&self) -> bool {
+        !matches!(self, Self::Bf16(_))
+    }
+
+    fn copy_to(
+        self,
+        mut copy: impl FnMut(usize, usize, &[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Bf16(bytes) => copy(0, 0, &bytes),
+            Self::Fp8(data) => {
+                copy(0, 0, &data.compact_bf16)?;
+                copy(1, 0, &data.fp8_weights)?;
+                copy(2, 0, bytemuck::cast_slice(&data.fp8_scales))
+            }
+            Self::Cache(reader) => reader.stream(copy),
+        }
+    }
+}
+
+#[inline]
+pub(in crate::gpu_engine) fn bf16_max_abs(raw: &[u8]) -> f32 {
+    let mut maximum = 0u16;
+    for &pair in raw.as_chunks::<2>().0 {
+        let abs = u16::from_le_bytes(pair) & 0x7fff;
+        maximum = maximum.max(if abs <= 0x7f80 { abs } else { 0 });
+    }
+    f32::from_bits(u32::from(maximum) << 16)
+}
+
+#[inline]
+fn draft_fp8_byte(value: f32) -> u8 {
+    const DROP: u32 = 23 - 3;
+    const HALF: u32 = 1 << (DROP - 1);
+    const BIAS: u32 = (127 - 7) << 3;
+    const SUBNORMAL_OFFSET: f32 = 16384.0;
+    let bits = value.to_bits();
+    let abs = bits & 0x7fff_ffff;
+    let odd = (abs >> DROP) & 1;
+    let rounded = (abs + (HALF - 1) + odd) >> DROP;
+    let code = if abs < (1.0f32 / 64.0).to_bits() {
+        (f32::from_bits(abs) + SUBNORMAL_OFFSET).to_bits() as u8
+    } else {
+        (rounded - BIAS).min(126) as u8
     };
-    let file_len = f.metadata()?.len() as usize;
-    let expected_total = HEADER_BYTES
-        + expected_compact_bytes
-        + expected_fp8_weight_bytes
-        + expected_fp8_scales_len * 4;
-    if file_len != expected_total {
-        return Ok(None);
+    let sign = ((bits >> 24) & 0x80) as u8;
+    if abs > f32::INFINITY.to_bits() {
+        0x7f
+    } else if code == 0 {
+        0
+    } else {
+        code | sign
     }
-    let mut hdr = [0u8; HEADER_BYTES];
-    if f.read_exact(&mut hdr).is_err() {
-        return Ok(None);
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn quantize_draft_matrices(
+    copies: &[Dflash2Copy],
+    specs: &[(usize, usize, usize, usize, usize)],
+    weights: &mut [u8],
+    scales: &mut [f32],
+    mut read: impl FnMut(&Dflash2Copy, &mut [u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    const MAX_ELEMENTS: usize = 2 * DFLASH2_INTERMEDIATE * DFLASH2_HIDDEN;
+    let mut capacity = 0;
+    for &(start, rows, width, weight, scale) in specs {
+        let count = rows
+            .checked_mul(width)
+            .filter(|n| (1..=MAX_ELEMENTS).contains(n))
+            .ok_or_else(|| anyhow::anyhow!("invalid DFlash2 matrix shape {rows}x{width}"))?;
+        anyhow::ensure!(
+            start.checked_add(count * 2).is_some()
+                && weight.checked_add(count).is_some_and(|end| end <= weights.len())
+                && scale.checked_add(rows).is_some_and(|end| end <= scales.len()),
+            "invalid DFlash2 matrix offsets at byte {start}"
+        );
+        capacity = capacity.max(count * 2);
     }
-    if &hdr[0..8] != DFLASH2_FP8_CACHE_MAGIC {
-        return Ok(None);
+    let mut buf = vec![0u8; capacity];
+    for &(start, rows, width, weight, scale) in specs {
+        let src = &mut buf[..rows * width * 2];
+        let first = copies.partition_point(|c| c.dst < start);
+        let mut used = 0;
+        for c in &copies[first..] {
+            if used == src.len() {
+                break;
+            }
+            anyhow::ensure!(
+                c.dst == start + used && c.bytes <= src.len() - used,
+                "inconsistent DFlash2 matrix source at {}",
+                c.name
+            );
+            read(c, &mut src[used..used + c.bytes])?;
+            used += c.bytes;
+        }
+        anyhow::ensure!(
+            used == src.len(),
+            "incomplete DFlash2 matrix at byte {start}"
+        );
+        quantize_dflash2_fp8_parallel(src, &[(0, rows, width, weight, scale)], weights, scales);
     }
-    let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-    let fp = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
-    let eps = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
-    let theta = u32::from_le_bytes(hdr[24..28].try_into().unwrap());
-    let c_len = u64::from_le_bytes(hdr[28..36].try_into().unwrap()) as usize;
-    let w_len = u64::from_le_bytes(hdr[36..44].try_into().unwrap()) as usize;
-    let s_len = u64::from_le_bytes(hdr[44..52].try_into().unwrap()) as usize;
-    if version != DFLASH2_FP8_CACHE_VERSION
-        || fp != expected_fingerprint
-        || eps != expected_cfg.rms_norm_eps.to_bits()
-        || theta != expected_cfg.rope_theta.to_bits()
-        || c_len != expected_compact_bytes
-        || w_len != expected_fp8_weight_bytes
-        || s_len != expected_fp8_scales_len
-    {
-        return Ok(None);
-    }
-    let mut compact_bf16 = vec![0u8; c_len];
-    let mut fp8_weights = vec![0u8; w_len];
-    let mut scale_bytes = vec![0u8; s_len * 4];
-    f.read_exact(&mut compact_bf16)?;
-    f.read_exact(&mut fp8_weights)?;
-    f.read_exact(&mut scale_bytes)?;
-    let fp8_scales: Vec<f32> = scale_bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    Ok(Some(Dflash2Fp8CachePayload {
-        compact_bf16,
-        fp8_weights,
-        fp8_scales,
-    }))
+    Ok(())
 }
 
 pub fn quantize_dflash2_fp8_parallel(
@@ -4288,28 +4458,6 @@ pub fn quantize_dflash2_fp8_parallel(
     if total_rows == 0 {
         return;
     }
-    let mut q_slices: Vec<&mut [u8]> = Vec::with_capacity(specs.len());
-    let mut s_slices: Vec<&mut [f32]> = Vec::with_capacity(specs.len());
-    let mut q_rem = out_q;
-    let mut s_rem = out_scales;
-    let mut q_cursor = 0usize;
-    let mut s_cursor = 0usize;
-    for &(_, n, k, w_off, s_idx) in specs {
-        let q_skip = w_off - q_cursor;
-        let (_, q_after) = q_rem.split_at_mut(q_skip);
-        let (q_mat, q_rest) = q_after.split_at_mut(n * k);
-        q_slices.push(q_mat);
-        q_rem = q_rest;
-        q_cursor = w_off + n * k;
-
-        let s_skip = s_idx - s_cursor;
-        let (_, s_after) = s_rem.split_at_mut(s_skip);
-        let (s_mat, s_rest) = s_after.split_at_mut(n);
-        s_slices.push(s_mat);
-        s_rem = s_rest;
-        s_cursor = s_idx + n;
-    }
-
     struct Fp8QuantChunk<'a> {
         src: &'a [u8],
         k: usize,
@@ -4321,10 +4469,17 @@ pub fn quantize_dflash2_fp8_parallel(
         .map_or(1, usize::from)
         .min(16);
     let target_chunk_rows = total_rows.div_ceil(threads * 2).max(64);
-    let mut work: Vec<Fp8QuantChunk<'_>> = Vec::new();
-    for (&(src_off, n, k, _, _), (q_mat, s_mat)) in
-        specs.iter().zip(q_slices.into_iter().zip(s_slices))
-    {
+    let mut work = Vec::with_capacity(threads * 2 + specs.len());
+    let (mut q_rem, mut s_rem) = (out_q, out_scales);
+    let (mut q_cursor, mut s_cursor) = (0, 0);
+    for &(src_off, n, k, w_off, s_idx) in specs {
+        if n == 0 {
+            continue;
+        }
+        let (q_mat, q_rest) = q_rem[w_off - q_cursor..].split_at_mut(n * k);
+        let (s_mat, s_rest) = s_rem[s_idx - s_cursor..].split_at_mut(n);
+        (q_rem, s_rem) = (q_rest, s_rest);
+        (q_cursor, s_cursor) = (w_off + n * k, s_idx + n);
         let src_mat = &src_bf16[src_off..src_off + n * k * 2];
         for ((src, q), scales) in src_mat
             .chunks(target_chunk_rows * k * 2)
@@ -4337,12 +4492,7 @@ pub fn quantize_dflash2_fp8_parallel(
 
     let chunks_per_worker = work.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
-        let mut iter = work.into_iter();
-        loop {
-            let batch: Vec<_> = iter.by_ref().take(chunks_per_worker).collect();
-            if batch.is_empty() {
-                break;
-            }
+        for batch in work.chunks_mut(chunks_per_worker) {
             scope.spawn(move || {
                 for chunk in batch {
                     for ((src_row, q_row), scale_out) in chunk
@@ -4351,13 +4501,10 @@ pub fn quantize_dflash2_fp8_parallel(
                         .zip(chunk.q.chunks_mut(chunk.k))
                         .zip(chunk.scales.iter_mut())
                     {
-                        let val = |c: &[u8]| {
-                            f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)
-                        };
-                        let absmax = src_row.chunks(2).fold(0.0f32, |m, c| m.max(val(c).abs()));
-                        let scale = (absmax / DFLASH2_FP8_MAX).max(1e-12);
-                        for (dst, c) in q_row.iter_mut().zip(src_row.chunks(2)) {
-                            *dst = qwen4_weights::f32_to_fp8_e4m3(val(c) / scale);
+                        let scale = (bf16_max_abs(src_row) / DFLASH2_FP8_MAX).max(1e-12);
+                        for (dst, &pair) in q_row.iter_mut().zip(src_row.as_chunks::<2>().0) {
+                            let bits = u32::from(u16::from_le_bytes(pair)) << 16;
+                            *dst = draft_fp8_byte(f32::from_bits(bits) / scale);
                         }
                         *scale_out = scale;
                     }
@@ -4583,6 +4730,14 @@ pub fn v17_tc_gemv_launch(n: usize) -> LaunchDims {
 
 pub fn v36_tc_gemv_splitk_cluster4_launch(n: usize) -> LaunchDims {
     (((n as u32).div_ceil(V17_TC_ROWS_PER_BLOCK) * 4, 1, 1), (128, 1, 1))
+}
+
+pub fn tc_gemv_splitk_launch(n: usize, single_block: bool) -> LaunchDims {
+    if single_block {
+        (((n as u32).div_ceil(V17_TC_ROWS_PER_BLOCK), 1, 1), (512, 1, 1))
+    } else {
+        v36_tc_gemv_splitk_cluster4_launch(n)
+    }
 }
 
 pub fn v17_gdn_4way_tc_launch(n_qkv: usize, n_z: usize, n_a: usize, n_b: usize) -> LaunchDims {
@@ -5596,23 +5751,21 @@ mod cuda_part {
     pub(in crate::gpu_engine) const DFLASH2_CTRL_CTX_START_BYTE_OFF: u64 = 8;
     pub(in crate::gpu_engine) const DFLASH2_RNG_SUBSTREAM: u32 = 300;
 
-    pub(in crate::gpu_engine) struct Dflash2HostFp8 {
-        pub(in crate::gpu_engine) weights: Vec<u8>,
-        pub(in crate::gpu_engine) scales: Vec<f32>,
-        pub(in crate::gpu_engine) layout: Dflash2Fp8Layout,
-    }
-
     pub(in crate::gpu_engine) struct Dflash2HostPayload {
-        pub(in crate::gpu_engine) cfg: Dflash2Config,
-        pub(in crate::gpu_engine) layout: Dflash2Layout,
-        pub(in crate::gpu_engine) host_bf16: Vec<u8>,
-        pub(in crate::gpu_engine) fp8: Option<Dflash2HostFp8>,
+        cfg: Dflash2Config,
+        layout: Dflash2Layout,
+        source: Dflash2Source,
         pub(in crate::gpu_engine) prepare_ms: f64,
         pub(in crate::gpu_engine) fp8_cache_hit: bool,
     }
 
     impl Dflash2HostPayload {
-        pub(in crate::gpu_engine) fn prepare(dir: &Path, fp8: bool, enable_fp8_cache: bool) -> Result<Self> {
+        pub(in crate::gpu_engine) fn prepare(
+            dir: &Path,
+            fp8: bool,
+            enable_fp8_cache: bool,
+            bounded: bool,
+        ) -> Result<Self> {
             let t0 = Instant::now();
             let cfg = Dflash2Config::load(dir)?;
             let source_fp = if fp8 && enable_fp8_cache {
@@ -5621,8 +5774,12 @@ mod cuda_part {
                 None
             };
             let cache_path = dir.join(DFLASH2_FP8_CACHE_FILENAME);
-            let idx = SafetensorsIndex::open_dir(dir, LoadFilter::all())
-                .with_context(|| format!("open DFlash2 safetensors in {}", dir.display()))?;
+            let idx = if bounded {
+                SafetensorsIndex::open_for_packing(dir, LoadFilter::all())
+            } else {
+                SafetensorsIndex::open_dir(dir, LoadFilter::all())
+            }
+            .with_context(|| format!("open DFlash2 safetensors in {}", dir.display()))?;
             let layout = plan_dflash2_layout(|name| {
                 idx.tensor_meta(name).map(|m| (m.dtype, m.shape.clone()))
             })?;
@@ -5630,30 +5787,27 @@ mod cuda_part {
             if let Some(fp) = source_fp {
                 let fp8_layout = plan_dflash2_fp8_layout();
                 let compact = compact_dflash2_layout_for_fp8(&layout, true);
-                match read_dflash2_fp8_cache(
+                let cached = Dflash2CacheReader::open(
                     &cache_path,
                     fp,
                     &cfg,
                     compact.total_bytes,
                     fp8_layout.weight_bytes,
                     fp8_layout.scale_bytes / 4,
-                ) {
-                    Ok(Some(hit)) => {
+                ).and_then(|reader| reader.map(|r| Dflash2Source::from_cache(r, bounded)).transpose());
+                match cached {
+                    Ok(Some(source)) => {
                         let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         info!(
                             path = %cache_path.display(),
                             ms = format_args!("{prepare_ms:.1}"),
-                            "loaded pre-packed DFlash2 FP8 cache"
+                            streaming = matches!(source, Dflash2Source::Cache(_)),
+                            "opened pre-packed DFlash2 FP8 cache"
                         );
                         return Ok(Self {
                             cfg,
                             layout: compact,
-                            host_bf16: hit.compact_bf16,
-                            fp8: Some(Dflash2HostFp8 {
-                                weights: hit.fp8_weights,
-                                scales: hit.fp8_scales,
-                                layout: fp8_layout,
-                            }),
+                            source,
                             prepare_ms,
                             fp8_cache_hit: true,
                         });
@@ -5667,20 +5821,14 @@ mod cuda_part {
                 }
             }
 
-            let mut host = vec![0u8; layout.total_bytes];
-            for c in &layout.copies {
-                let src = idx.tensor_bytes(&c.name)?;
-                if src.len() != c.bytes {
-                    bail!(
-                        "DFlash2 tensor `{}` holds {} bytes, expected {}",
-                        c.name,
-                        src.len(),
-                        c.bytes
-                    );
+            let read_layout = |plan: &Dflash2Layout| -> Result<_> {
+                let mut bytes = vec![0; plan.total_bytes];
+                for c in &plan.copies {
+                    idx.read_tensor_into(&c.name, &mut bytes[c.dst..c.dst + c.bytes])?;
                 }
-                host[c.dst..c.dst + c.bytes].copy_from_slice(src);
-            }
-            let fp8 = if fp8 {
+                Ok(bytes)
+            };
+            let (layout, source) = if fp8 {
                 let fp8_layout = plan_dflash2_fp8_layout();
                 let mut q = vec![0u8; fp8_layout.weight_bytes];
                 let mut sc = vec![0f32; fp8_layout.scale_bytes / 4];
@@ -5703,45 +5851,48 @@ mod cuda_part {
                     fp8_layout.fc.w_off,
                     fp8_layout.fc.s_off / 4,
                 ));
-                quantize_dflash2_fp8_parallel(&host, &specs, &mut q, &mut sc);
-                Some(Dflash2HostFp8 {
-                    weights: q,
-                    scales: sc,
-                    layout: fp8_layout,
-                })
-            } else {
-                None
-            };
-            let (layout, host_bf16) = if fp8.is_some() {
                 let compact = compact_dflash2_layout_for_fp8(&layout, true);
-                let mut packed = vec![0u8; compact.total_bytes];
-                let kept = layout
-                    .copies
-                    .iter()
-                    .filter(|c| !dflash2_drops_from_bf16(&c.name, true));
-                for (new, old) in compact.copies.iter().zip(kept) {
-                    packed[new.dst..new.dst + new.bytes]
-                        .copy_from_slice(&host[old.dst..old.dst + old.bytes]);
-                }
-                (compact, packed)
+                let packed = if bounded {
+                    quantize_draft_matrices(&layout.copies, &specs, &mut q, &mut sc, |c, dst| {
+                        Ok(idx.read_tensor_into(&c.name, dst)?)
+                    })?;
+                    read_layout(&compact)?
+                } else {
+                    let host = read_layout(&layout)?;
+                    quantize_dflash2_fp8_parallel(&host, &specs, &mut q, &mut sc);
+                    let mut packed = vec![0u8; compact.total_bytes];
+                    let kept = layout.copies.iter()
+                        .filter(|c| !dflash2_drops_from_bf16(&c.name, true));
+                    for (new, old) in compact.copies.iter().zip(kept) {
+                        packed[new.dst..new.dst + new.bytes]
+                            .copy_from_slice(&host[old.dst..old.dst + old.bytes]);
+                    }
+                    packed
+                };
+                let data = Arc::new(Dflash2Fp8CachePayload {
+                    compact_bf16: packed,
+                    fp8_weights: q,
+                    fp8_scales: sc,
+                });
+                (compact, Dflash2Source::Fp8(data))
             } else {
-                (layout, host)
+                let host = read_layout(&layout)?;
+                (layout, Dflash2Source::Bf16(host))
             };
+            drop(idx);
 
-            if let (Some(fp), Some(fp8_host)) = (source_fp, fp8.as_ref()) {
+            if let (Some(fp), Dflash2Source::Fp8(data)) = (source_fp, &source) {
                 let cfg_bg = cfg.clone();
-                let compact_bg = host_bf16.clone();
-                let weights_bg = fp8_host.weights.clone();
-                let scales_bg = fp8_host.scales.clone();
+                let data = Arc::clone(data);
                 let _ = std::thread::Builder::new()
                     .name("dflash2-fp8-cache-writer".to_string())
                     .spawn(move || match write_dflash2_fp8_cache(
                         &cache_path,
                         fp,
                         &cfg_bg,
-                        &compact_bg,
-                        &weights_bg,
-                        &scales_bg,
+                        &data.compact_bf16,
+                        &data.fp8_weights,
+                        &data.fp8_scales,
                     ) {
                         Ok(()) => info!(path = %cache_path.display(), "saved pre-packed DFlash2 FP8 cache"),
                         Err(err) => info!(path = %cache_path.display(), error = %err, "skipped saving DFlash2 FP8 cache"),
@@ -5752,8 +5903,7 @@ mod cuda_part {
             Ok(Self {
                 cfg,
                 layout,
-                host_bf16,
-                fp8,
+                source,
                 prepare_ms,
                 fp8_cache_hit: false,
             })
@@ -5770,39 +5920,34 @@ mod cuda_part {
             let Dflash2HostPayload {
                 cfg,
                 layout,
-                host_bf16,
-                fp8: host_fp8,
+                source,
                 ..
             } = payload;
-            let fp8 = match host_fp8 {
-                Some(h) => {
-                    let mut weights = backend
-                        .alloc_device_bytes_raw(h.layout.weight_bytes)
-                        .context("alloc DFlash2 FP8 weights")?;
-                    weights
-                        .copy_from_host(&h.weights)
-                        .context("upload DFlash2 FP8 weights")?;
-                    let mut scales = backend
-                        .alloc_device_bytes_raw(h.layout.scale_bytes)
-                        .context("alloc DFlash2 FP8 row scales")?;
-                    scales
-                        .copy_from_host(f32_slice_as_bytes(&h.scales))
-                        .context("upload DFlash2 FP8 row scales")?;
-                    Some(Dflash2Fp8Weights {
-                        weights,
-                        scales,
-                        layout: h.layout,
-                    })
-                }
-                None => None,
-            };
             let mut weights = backend
                 .alloc_device_bytes_raw(layout.total_bytes)
                 .context("alloc DFlash2 weights")?;
-            weights
-                .copy_from_host(&host_bf16)
-                .context("upload DFlash2 weights")?;
-            drop(host_bf16);
+            let mut fp8 = if source.has_fp8() {
+                let layout = plan_dflash2_fp8_layout();
+                Some(Dflash2Fp8Weights {
+                    weights: backend.alloc_device_bytes_raw(layout.weight_bytes)
+                        .context("alloc DFlash2 FP8 weights")?,
+                    scales: backend.alloc_device_bytes_raw(layout.scale_bytes)
+                        .context("alloc DFlash2 FP8 row scales")?,
+                    layout,
+                })
+            } else {
+                None
+            };
+            source.copy_to(|part, offset, bytes| {
+                let dst = match (part, fp8.as_mut()) {
+                    (0, _) => &mut weights,
+                    (1, Some(buffers)) => &mut buffers.weights,
+                    (2, Some(buffers)) => &mut buffers.scales,
+                    _ => bail!("invalid DFlash2 upload section {part}"),
+                };
+                dst.copy_from_host_at(offset, bytes)
+                    .with_context(|| format!("upload DFlash2 section {part} at byte {offset}"))
+            })?;
 
             let max_tap_b = max_tap_b.max(DFLASH2_BLOCK_SIZE);
             let raw = |bytes: usize, what: &str| {
@@ -9066,8 +9211,8 @@ mod cuda_part {
                         )
                     };
                 let mut out = Vec::with_capacity(hybrid.drafts.len());
-                for r in 0..n {
-                    let len = (lens_i32[r].max(0) as usize).min(LMHEAD_TOPK_MAX_K);
+                for (r, &len) in lens_i32[..n].iter().enumerate() {
+                    let len = (len.max(0) as usize).min(LMHEAD_TOPK_MAX_K);
                     let base = r * LMHEAD_TOPK_MAX_K;
                     let entries: Vec<(i32, f32)> = (0..len)
                         .map(|j| (ids_i32[base + j], probs_f32[base + j]))
@@ -9292,4 +9437,411 @@ mod cuda_part {
 #[cfg(feature = "cuda")]
 pub(super) mod cuda_reexports {
     pub(in crate::gpu_engine) use super::cuda_part::*;
+}
+
+#[cfg(test)]
+mod draft_cache_tests {
+    use super::*;
+
+    fn with_cache(test: impl FnOnce(&std::path::Path, &Dflash2Config)) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("draft-cache-{}-{nonce}.q4bin", std::process::id()));
+        let cfg = Dflash2Config {
+            target_layer_ids: DFLASH2_TARGET_LAYER_IDS,
+            mask_token_id: DFLASH2_MASK_TOKEN_ID,
+            block_size: DFLASH2_BLOCK_SIZE,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1e7,
+        };
+        test(&path, &cfg);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bounded_draft_upload_reuses_one_buffer_preserving_the_legacy_cache_bytes() {
+        with_cache(|path, cfg| {
+            assert_eq!(DRAFT_STAGING_BYTES, 8 << 20);
+            let mut compact = vec![81u8; DRAFT_STAGING_BYTES + 5];
+            compact[DRAFT_STAGING_BYTES..].fill(231);
+            let mut weights = vec![32u8; 2 * DRAFT_STAGING_BYTES + 21];
+            weights[DRAFT_STAGING_BYTES..].fill(5);
+            weights[2 * DRAFT_STAGING_BYTES..].fill(79);
+            let scales = [0.125f32, -0.0, f32::from_bits(1), 16.0];
+            write_dflash2_fp8_cache(path, 37, cfg, &compact, &weights, &scales).unwrap();
+            let expected = [
+                compact.as_slice(),
+                weights.as_slice(),
+                bytemuck::cast_slice(&scales),
+            ];
+            let mut next = [0; 3];
+            let mut seen = Vec::new();
+            let mut addr = None;
+            let reader =
+                Dflash2CacheReader::open(path, 37, cfg, compact.len(), weights.len(), scales.len())
+                    .unwrap()
+                    .unwrap();
+            reader
+                .stream(|part, offset, bytes| {
+                    assert_eq!(offset, next[part]);
+                    assert_eq!(bytes, &expected[part][offset..offset + bytes.len()]);
+                    assert!((1..=DRAFT_STAGING_BYTES).contains(&bytes.len()));
+                    assert_eq!(*addr.get_or_insert(bytes.as_ptr()), bytes.as_ptr());
+                    next[part] += bytes.len();
+                    seen.push(part);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, [0, 0, 1, 1, 1, 2]);
+            assert_eq!(next, expected.map(<[u8]>::len));
+            let old =
+                read_dflash2_fp8_cache(path, 37, cfg, compact.len(), weights.len(), scales.len())
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(old.compact_bf16, compact);
+            assert_eq!(old.fp8_weights, weights);
+            assert_eq!(old.fp8_scales, scales);
+        });
+    }
+
+    #[test]
+    fn bounded_draft_upload_stops_on_copy_or_read_error_and_rejects_invalid_lengths() {
+        with_cache(|path, cfg| {
+            write_dflash2_fp8_cache(path, 6, cfg, &[1, 4], &[3, 5, 8], &[0.25]).unwrap();
+            let open = || {
+                Dflash2CacheReader::open(path, 6, cfg, 2, 3, 1)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert!(
+                Dflash2CacheReader::open(path, 6, cfg, 2, 3, usize::MAX)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                Dflash2CacheReader::open(path, 6, cfg, usize::MAX, 3, 1)
+                    .unwrap()
+                    .is_none()
+            );
+            let mut writes = Vec::new();
+            let failed = open().stream(|part, _, _| {
+                writes.push(part);
+                anyhow::ensure!(part != 1, "copy failed");
+                Ok(())
+            });
+            assert_eq!(failed.unwrap_err().to_string(), "copy failed");
+            assert_eq!(writes, [0, 1]);
+            let ready = open();
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+            writes.clear();
+            let failed = ready.stream(|part, _, bytes| {
+                writes.push(part);
+                assert_eq!(bytes, [&[1, 4][..], &[3, 5, 8][..]][part]);
+                Ok(())
+            });
+            assert!(failed.is_err());
+            assert_eq!(writes, [0, 1]);
+            assert!(
+                read_dflash2_fp8_cache(path, 6, cfg, 2, 3, 1)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn cached_and_new_draft_uploads_share_the_device_layout_without_an_extra_owned_copy() {
+        with_cache(|path, cfg| {
+            let data = std::sync::Arc::new(Dflash2Fp8CachePayload {
+                compact_bf16: vec![1, 2, 3, 4],
+                fp8_weights: vec![23, 56],
+                fp8_scales: vec![1.0, -0.0],
+            });
+            write_dflash2_fp8_cache(
+                path,
+                8,
+                cfg,
+                &data.compact_bf16,
+                &data.fp8_weights,
+                &data.fp8_scales,
+            )
+            .unwrap();
+            let read = |bounded| {
+                Dflash2Source::from_cache(
+                    Dflash2CacheReader::open(path, 8, cfg, 4, 2, 2)
+                        .unwrap()
+                        .unwrap(),
+                    bounded,
+                )
+                .unwrap()
+            };
+            let prepared = Dflash2Source::Fp8(data.clone());
+            assert_eq!(std::sync::Arc::strong_count(&data), 2);
+            let expected = [
+                data.compact_bf16.as_slice(),
+                data.fp8_weights.as_slice(),
+                bytemuck::cast_slice(&data.fp8_scales),
+            ];
+            let bounded = read(true);
+            let fallback = read(false);
+            assert_eq!(
+                matches!(bounded, Dflash2Source::Cache(_)),
+                cfg!(target_endian = "little")
+            );
+            assert!(matches!(fallback, Dflash2Source::Fp8(_)));
+            for source in [prepared, bounded, fallback] {
+                assert!(source.has_fp8());
+                let mut actual = [vec![], vec![], vec![]];
+                source
+                    .copy_to(|part, offset, bytes| {
+                        assert_eq!(actual[part].len(), offset);
+                        actual[part].extend_from_slice(bytes);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(actual.each_ref().map(Vec::as_slice), expected);
+            }
+            assert_eq!(std::sync::Arc::strong_count(&data), 1);
+            let source = Dflash2Source::Bf16(vec![1, 7]);
+            assert!(!source.has_fp8());
+            let mut writes = 0;
+            source
+                .copy_to(|part, offset, bytes| {
+                    assert_eq!((part, offset), (0, 0));
+                    assert_eq!(bytes, [1, 7]);
+                    writes += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(writes, 1);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn draft_cache_links_follow_target_lengths_and_reject_missing_targets() {
+        use std::os::unix::fs::symlink;
+        with_cache(|marker, _| {
+            std::fs::write(marker, []).unwrap();
+            let root = marker.with_extension("data");
+            let links = marker.with_extension("links");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&links).unwrap();
+            let cfg = root.join("config.json");
+            let weights = root.join("real.safetensors");
+            std::fs::write(&cfg, b"{}").unwrap();
+            std::fs::write(&weights, b"draft").unwrap();
+            let linked_cfg = links.join("config.json");
+            let linked_weights = links.join("real.safetensors");
+            symlink(&cfg, &linked_cfg).unwrap();
+            symlink(&weights, &linked_weights).unwrap();
+            let original = dflash2_dir_source_fingerprint(&root).unwrap();
+            let linked = dflash2_dir_source_fingerprint(&links).unwrap();
+            std::fs::write(&weights, b"draft with a different length").unwrap();
+            let changed = dflash2_dir_source_fingerprint(&links).unwrap();
+            std::fs::remove_file(&weights).unwrap();
+            let broken = dflash2_dir_source_fingerprint(&links);
+            std::fs::remove_file(cfg).unwrap();
+            std::fs::remove_file(linked_cfg).unwrap();
+            std::fs::remove_file(linked_weights).unwrap();
+            std::fs::remove_dir(root).unwrap();
+            std::fs::remove_dir(links).unwrap();
+            assert_eq!(original, linked);
+            assert_ne!(changed, linked);
+            assert!(broken.is_err());
+        });
+    }
+
+    #[test]
+    fn draft_rounding_preserves_table_ties_saturation_nonfinite_and_unsigned_zero() {
+        let check = |x: f32| {
+            assert_eq!(
+                draft_fp8_byte(x),
+                qwen4_weights::f32_to_fp8_e4m3(x),
+                "{:#010x}",
+                x.to_bits()
+            );
+        };
+        for code in 0u8..126 {
+            let a = qwen4_weights::fp8_e4m3_to_f32(code);
+            let b = qwen4_weights::fp8_e4m3_to_f32(code + 1);
+            let tie = (a + b) * 0.5;
+            for v in [a, tie.next_down(), tie, tie.next_up(), b] {
+                check(v);
+                check(-v);
+            }
+        }
+        for bits in 0..=u16::MAX {
+            let x = f32::from_bits(u32::from(bits) << 16);
+            check(x);
+            check(x / 0.015625);
+            check(x / 0.027351);
+            check(x / 1e-12);
+        }
+    }
+
+    #[test]
+    fn draft_row_scale_handles_nonfinite_inputs_and_odd_widths_like_the_reference() {
+        for width in [1usize, 7, 16, 31, 128, 501, 2048, 6144, 10240] {
+            let mut source = vec![0; 5 * width * 2];
+            for (i, pair) in source.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let x = match i / width {
+                    0 => f32::from_bits(((i * 9187) as u32) << 16),
+                    1 => -0.0,
+                    2 => (i as f32 * 0.19).sin() * 0.075,
+                    3 if i % 3 == 0 => f32::NAN,
+                    3 => f32::NEG_INFINITY,
+                    _ => f32::from_bits(0x8001_0000),
+                };
+                pair.copy_from_slice(&((x.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            let mut expected = vec![0; 5 * width];
+            let mut scales = vec![0f32; 5];
+            for (row, src) in source.chunks_exact(width * 2).enumerate() {
+                let values = src
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| f32::from_bits(u32::from(u16::from_le_bytes(*p)) << 16))
+                    .collect::<Vec<_>>();
+                scales[row] = (values.iter().fold(0f32, |m, x| m.max(x.abs())) / 448.).max(1e-12);
+                for (col, v) in values.iter().enumerate() {
+                    expected[row * width + col] = qwen4_weights::f32_to_fp8_e4m3(*v / scales[row]);
+                }
+            }
+            let mut dst = vec![255; 5 * width + 6];
+            let mut actual = [-1f32; 9];
+            quantize_dflash2_fp8_parallel(&source, &[(0, 5, width, 3, 2)], &mut dst, &mut actual);
+            assert_eq!(&dst[3..3 + 5 * width], expected);
+            assert_eq!(&dst[..3], &[255; 3]);
+            assert_eq!(&dst[3 + 5 * width..], &[255; 3]);
+            assert_eq!(&actual[2..7], scales);
+            assert_eq!(&actual[..2], &[-1.; 2]);
+            assert_eq!(&actual[7..], &[-1.; 2]);
+        }
+    }
+
+    #[test]
+    fn draft_packing_reads_only_contiguous_parts_of_the_current_projection() {
+        let copy = |dst: usize, bytes| Dflash2Copy {
+            name: dst.to_string(),
+            dst,
+            bytes,
+        };
+        let copies = [
+            copy(0, 8),
+            copy(8, 6),
+            copy(14, 4),
+            copy(18, 8),
+            copy(26, 12),
+        ];
+        let specs = [(14, 3, 2, 0, 0), (26, 2, 3, 6, 3), (0, 1, 4, 12, 5)];
+        let input = (0..19)
+            .flat_map(|i| (((i as f32 * 0.25 - 1.5).to_bits() >> 16) as u16).to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut reference = ([0u8; 16], [0f32; 6]);
+        quantize_dflash2_fp8_parallel(&input, &specs, &mut reference.0, &mut reference.1);
+        let mut out = ([0u8; 16], [0f32; 6]);
+        let mut reads = vec![];
+        let mut addr = None;
+        quantize_draft_matrices(&copies, &specs, &mut out.0, &mut out.1, |c, dst| {
+            assert_eq!(c.bytes, dst.len());
+            if c.dst != 18 {
+                assert_eq!(*addr.get_or_insert(dst.as_ptr()), dst.as_ptr());
+            }
+            reads.push(c.dst);
+            dst.copy_from_slice(&input[c.dst..c.dst + c.bytes]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(reads, [14, 18, 26, 0]);
+        assert_eq!(reference, out);
+        for bad in [&copies[0..3], &copies[1..], &copies[0..0]] {
+            let err = quantize_draft_matrices(bad, &specs, &mut out.0, &mut out.1, |_, _| Ok(()));
+            assert!(err.is_err());
+        }
+        let mut count = 0;
+        let err = quantize_draft_matrices(&copies, &specs, &mut out.0, &mut out.1, |_, _| {
+            count += 1;
+            anyhow::ensure!(count != 2, "short source");
+            Ok(())
+        });
+        assert_eq!(err.unwrap_err().to_string(), "short source");
+        assert_eq!(count, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn draft_writer_never_follows_a_stale_temporary_link_and_publishes_owner_only() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        with_cache(|path, cfg| {
+            let link = path.with_extension(format!("q4bin.tmp.{}", std::process::id()));
+            let victim = path.with_extension("other");
+            std::fs::write(&victim, b"unchanged").unwrap();
+            symlink(&victim, &link).unwrap();
+            write_dflash2_fp8_cache(path, 123, cfg, &[1, 2], &[3], &[-0., 0.125]).unwrap();
+            let data = std::fs::read(&victim).unwrap();
+            let published = std::fs::symlink_metadata(path).unwrap();
+            let preserved = std::fs::read_link(&link).ok();
+            let _ = std::fs::remove_file(&link);
+            std::fs::remove_file(&victim).unwrap();
+            assert_eq!(data, b"unchanged");
+            assert_eq!(preserved, Some(victim));
+            assert!(published.is_file());
+            assert_eq!(published.permissions().mode() & 0o077, 0);
+            let result = read_dflash2_fp8_cache(path, 123, cfg, 2, 1, 2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.fp8_scales[0].to_bits(), (-0f32).to_bits());
+            assert_eq!(result.fp8_scales[1], 0.125);
+        });
+    }
+
+    #[test]
+    fn draft_packing_rejects_oversized_shapes_and_offsets_before_reading_or_mutating() {
+        let copies = [Dflash2Copy {
+            name: "first".into(),
+            dst: 0,
+            bytes: 2,
+        }];
+        for bad in [
+            (0, usize::MAX, 2, 0, 0),
+            (0, usize::MAX / 2, 2, 0, 0),
+            (usize::MAX, 1, 1, 0, 0),
+            (0, 1, 1, usize::MAX, 0),
+            (0, 1, 1, 0, usize::MAX),
+            (0, 1, 0, 0, 0),
+            (0, 0, 1, 0, 0),
+            (0, 1, 3, 0, 0),
+            (0, 1, 1, 2, 0),
+            (0, 1, 1, 0, 2),
+        ] {
+            let mut weights = [17; 2];
+            let mut scales = [-3.; 2];
+            let result = quantize_draft_matrices(
+                &copies,
+                &[(0, 1, 1, 0, 0), bad],
+                &mut weights,
+                &mut scales,
+                |_, _| panic!("read before validating {bad:?}"),
+            );
+            assert!(result.is_err(), "{bad:?}");
+            assert_eq!(weights, [17; 2]);
+            assert_eq!(scales, [-3.; 2]);
+        }
+    }
+
+    #[test]
+    fn empty_projection_does_not_expand_or_advance_unrelated_row_ranges() {
+        let src = [0, 0, 0, 64, 128, 63];
+        let mut q = [9; 6];
+        let mut s = [-1.; 6];
+        let specs = [(4, 1, 1, 1, 1), (0, 0, usize::MAX, 2, 2), (2, 1, 1, 4, 3)];
+        quantize_dflash2_fp8_parallel(&src, &specs, &mut q, &mut s);
+        assert_eq!(q, [9, 126, 9, 9, 126, 9]);
+        assert_eq!(s, [-1., 1. / 448., -1., 2. / 448., -1., -1.]);
+    }
 }

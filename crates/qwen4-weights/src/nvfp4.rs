@@ -154,7 +154,7 @@ impl Nvfp4Tensor {
         let mut packed = Vec::with_capacity(expected_elems / 2);
         let mut block_scales = Vec::with_capacity(expected_elems / NVFP4_GROUP_SIZE);
 
-        for block in data.chunks_exact(NVFP4_GROUP_SIZE) {
+        for block in data.as_chunks::<NVFP4_GROUP_SIZE>().0 {
             let amax_block = block.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
             let raw_block_scale = if amax_block > 0.0 {
                 amax_block / (FP4_E2M1_MAX * tensor_scale)
@@ -171,7 +171,7 @@ impl Nvfp4Tensor {
                 0.0
             };
 
-            for pair in block.chunks_exact(2) {
+            for pair in block.as_chunks::<2>().0 {
                 let lo = f32_to_e2m1_nibble(pair[0] * inv_scale);
                 let hi = f32_to_e2m1_nibble(pair[1] * inv_scale);
                 packed.push((hi << 4) | (lo & 0x0F));
@@ -239,7 +239,9 @@ impl Nvfp4Tensor {
         let mut out = Vec::with_capacity(self.rows * self.cols);
         for (packed_block, &scale_fp8) in self
             .packed
-            .chunks_exact(NVFP4_GROUP_SIZE / 2)
+            .as_chunks::<{ NVFP4_GROUP_SIZE / 2 }>()
+            .0
+            .iter()
             .zip(&self.block_scales)
         {
             let eff_scale = fp8_e4m3_to_f32(scale_fp8) * self.tensor_scale;

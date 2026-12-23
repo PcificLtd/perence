@@ -1305,6 +1305,32 @@ extern "C" __global__ __launch_bounds__(256, 3) void gemv_nvfp4_lmhead_topk_b4_s
 ;
 }
 
+template<int Offset>
+__device__ __forceinline__ void topk_winner(float& score, int32_t& id, int& src) {
+#if defined(QWEN4_PRO6000_SM120A)
+    const int bits = __float_as_int(score);
+    const int key = bits < 0 ? -(bits & 0x7fffffff) : bits;
+    const int peak = __reduce_max_sync(0xffffffffu, key);
+    const int best = __reduce_min_sync(0xffffffffu, key == peak ? id : 0x7fffffff);
+    const int lane = __ffs(__ballot_sync(0xffffffffu, key == peak && id == best)) - 1;
+    score = __shfl_sync(0xffffffffu, score, lane);
+    id = best;
+    src = __shfl_sync(0xffffffffu, src, lane);
+#else
+    #pragma unroll
+    for (int off = Offset; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, score, off);
+        const int32_t oi = __shfl_down_sync(0xffffffffu, id, off);
+        const int ot = __shfl_down_sync(0xffffffffu, src, off);
+        if (ov > score || (ov == score && oi < id)) {
+            score = ov;
+            id = oi;
+            src = ot;
+        }
+    }
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_reduce(
     const float* __restrict__ partial_vals,
     const int32_t* __restrict__ partial_ids,
@@ -1374,17 +1400,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
             float bv = my_v;
             int32_t bi = my_i;
             int bt = tid;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-                const int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
-                const int ot = __shfl_down_sync(0xffffffffu, bt, off);
-                if ((ov > bv) || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                    bt = ot;
-                }
-            }
+            topk_winner<16>(bv, bi, bt);
             if (lane == 0) {
                 s_wv[warp_id] = bv;
                 s_wi[warp_id] = bi;
@@ -1396,17 +1412,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
                 float wv = (tid < 8) ? s_wv[tid] : neg_inf;
                 int32_t wi = (tid < 8) ? s_wi[tid] : 0x7fffffff;
                 int wt = (tid < 8) ? s_wt[tid] : -1;
-                #pragma unroll
-                for (int off = 4; off > 0; off >>= 1) {
-                    const float ov = __shfl_down_sync(0xffffffffu, wv, off);
-                    const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
-                    const int ot = __shfl_down_sync(0xffffffffu, wt, off);
-                    if ((ov > wv) || (ov == wv && oi < wi)) {
-                        wv = ov;
-                        wi = oi;
-                        wt = ot;
-                    }
-                }
+                topk_winner<4>(wv, wi, wt);
                 if (tid == 0) {
                     s_top_v[r] = wv;
                     s_top_i[r] = wi;
@@ -1469,17 +1475,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
             if ((v2 > bv) || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; bt = tid + 512; }
             if ((v3 > bv) || (v3 == bv && i3 < bi)) { bv = v3; bi = i3; bt = tid + 768; }
 
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-                const int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
-                const int ot = __shfl_down_sync(0xffffffffu, bt, off);
-                if ((ov > bv) || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                    bt = ot;
-                }
-            }
+            topk_winner<16>(bv, bi, bt);
             if (lane == 0) {
                 s_wv[warp_id] = bv;
                 s_wi[warp_id] = bi;
@@ -1491,17 +1487,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void gpu_topk_softmax_filter_red
                 float wv = (tid < 8) ? s_wv[tid] : neg_inf;
                 int32_t wi = (tid < 8) ? s_wi[tid] : 0x7fffffff;
                 int wt = (tid < 8) ? s_wt[tid] : -1;
-                #pragma unroll
-                for (int off = 4; off > 0; off >>= 1) {
-                    const float ov = __shfl_down_sync(0xffffffffu, wv, off);
-                    const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
-                    const int ot = __shfl_down_sync(0xffffffffu, wt, off);
-                    if ((ov > wv) || (ov == wv && oi < wi)) {
-                        wv = ov;
-                        wi = oi;
-                        wt = ot;
-                    }
-                }
+                topk_winner<4>(wv, wi, wt);
                 if (tid == 0) {
                     s_top_v[r] = wv;
                     s_top_i[r] = wi;
@@ -2274,15 +2260,23 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_lmhead_topk_fast
             int32_t i[8][8][32];
         } m;
     } smem;
+#if defined(QWEN4_PRO6000_SM120A)
+    float candidates[8] = {};
+    constexpr bool sorted = true;
+#else
     __shared__ float s_cur_min[8][8];
+    constexpr bool sorted = false;
+#endif
 
     pdl_wait_primary();
     pdl_launch_dependents();
 
+#if !defined(QWEN4_PRO6000_SM120A)
     if (lane < 8) {
         s_cur_min[warp_id][lane] = neg_inf;
     }
     __syncwarp();
+#endif
 
     if (K <= 2048) {
         const int tile_u4 = K >> 3;
@@ -2487,14 +2481,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_lmhead_topk_fast
                 if (lane == 0) argmax_update_sm120(tk_v7, tk_i7, val7, row);
             }
         } else {
+#if defined(QWEN4_PRO6000_SM120A)
+            const int stride = gridDim.x * num_warps;
+            const bool flush = fill_cnt == 31 || row + stride >= N;
+            const int id = row + (lane - fill_cnt) * stride;
+#endif
             auto insert_tok = [&](float acc_v, int bi, float& tk_v, int32_t& tk_i) {
                 const float val = warp_reduce_sum_all_sm120(acc_v) * tensor_scale;
+#if defined(QWEN4_PRO6000_SM120A)
+                if (lane == fill_cnt) candidates[bi] = val;
+                if (flush) {
+                    float threshold = neg_inf;
+                    warp_topk32_merge_chunk_v36(candidates[bi], id, lane <= fill_cnt, lane, tk_v, tk_i, threshold);
+                }
+#else
                 float cm = s_cur_min[warp_id][bi];
                 if (fill_cnt < eff_k || val > cm) {
                     int fc = fill_cnt;
                     warp_topk_insert_sm120(val, row, eff_k, lane, tk_v, tk_i, cm, fc);
                     if (lane == 0) s_cur_min[warp_id][bi] = cm;
                 }
+#endif
             };
             insert_tok(acc0, 0, tk_v0, tk_i0);
             if (B > 1) insert_tok(acc1, 1, tk_v1, tk_i1);
@@ -2504,8 +2511,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_lmhead_topk_fast
             if (B > 5) insert_tok(acc5, 5, tk_v5, tk_i5);
             if (B > 6) insert_tok(acc6, 6, tk_v6, tk_i6);
             if (B > 7) insert_tok(acc7, 7, tk_v7, tk_i7);
+#if defined(QWEN4_PRO6000_SM120A)
+            fill_cnt = (fill_cnt + 1) & 31;
+#else
             __syncwarp();
             if (fill_cnt < eff_k) ++fill_cnt;
+#endif
         }
     }
 
@@ -2525,7 +2536,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_lmhead_topk_fast
         const size_t out_off = ((size_t)b * gridDim.x + blockIdx.x) * (size_t)top_k;
         lmhead_warp_merge_v19_sm120(
             smem.m.v[b], smem.m.i[b], eff_k, top_k, lane, num_warps,
-            partial_vals + out_off, partial_ids + out_off
+            partial_vals + out_off, partial_ids + out_off, sorted
         );
     }
 }

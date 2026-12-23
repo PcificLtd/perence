@@ -219,10 +219,12 @@ fn projection_groups_and_sorted_ngram_shards_are_contiguous() {
     assert_eq!(ple.shape, [128, 128]);
     assert_eq!(ple.offset + ple.bytes, image.data().len());
     for (i, row) in bytemuck::cast_slice::<u8, bf16>(data(&image, PLE_TABLE))
-        .chunks_exact(128)
+        .as_chunks::<128>()
+        .0
+        .iter()
         .enumerate()
     {
-        assert_eq!(row, [bf16::from_f32(i as f32); 128]);
+        assert_eq!(*row, [bf16::from_f32(i as f32); 128]);
     }
     assert_eq!(
         bytemuck::cast_slice::<u8, i64>(data(&image, &format!("{PLE}.layer_multipliers"))),

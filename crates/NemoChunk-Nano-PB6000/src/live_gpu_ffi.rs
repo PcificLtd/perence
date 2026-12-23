@@ -163,8 +163,11 @@ impl VisionEncoderClient {
         let mut raw = vec![0u8; n_u16 * 2];
         guard.2.read_exact(&mut raw)?;
         let embeds_bf16_u16: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         let encoded = EncodedVisionImage {
             span: VisionImageSpan {
@@ -2768,8 +2771,8 @@ unsafe fn avx2_mix_bytes(bytes: &[u8]) -> u64 {
             0x517c_c1b7_2722_0a95u64 as i64,
         );
         let mul = _mm256_set1_epi32(0x85eb_ca6bu32 as i32);
-        let mut chunks = bytes.chunks_exact(32);
-        for c in &mut chunks {
+        let (chunks, rem) = bytes.as_chunks::<32>();
+        for c in chunks {
             let v = _mm256_loadu_si256(c.as_ptr() as *const __m256i);
             acc = _mm256_xor_si256(acc, v);
             let rot = _mm256_or_si256(_mm256_slli_epi64(acc, 13), _mm256_srli_epi64(acc, 51));
@@ -2779,7 +2782,6 @@ unsafe fn avx2_mix_bytes(bytes: &[u8]) -> u64 {
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
         let mut h = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(31) ^ lanes[3].rotate_left(47);
         h ^= bytes.len() as u64;
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             h ^= crate::ncbin_loader::fast_hash_bytes_portable(rem);
         }
@@ -3227,14 +3229,14 @@ fn fnv_mix_u64(h: u64, v: u64) -> u64 {
 
 fn hash_vision_embed_slice(embed: &[u16]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for chunk in embed.chunks_exact(4) {
+    let (chunks, rem) = embed.as_chunks::<4>();
+    for chunk in chunks {
         let word = u64::from(chunk[0])
             | (u64::from(chunk[1]) << 16)
             | (u64::from(chunk[2]) << 32)
             | (u64::from(chunk[3]) << 48);
         h = fnv_mix_u64(h, word);
     }
-    let rem = embed.chunks_exact(4).remainder();
     if !rem.is_empty() {
         let mut word = 0u64;
         for (i, &v) in rem.iter().enumerate() {

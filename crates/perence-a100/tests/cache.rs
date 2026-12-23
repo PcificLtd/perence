@@ -101,8 +101,8 @@ fn lexical_blocks_match_each_row_across_slots_and_irregular_tails() {
         .map(|i| Row::from_history((i * 7) % 64, &ids, i).unwrap())
         .collect::<Vec<_>>();
     let mut expected = vec![0; rows.len() * WORDS];
-    for (row, out) in rows.iter().zip(expected.chunks_exact_mut(WORDS)) {
-        for (chunk, id) in out.chunks_exact_mut(128).zip(reference(&groups, row)) {
+    for (row, out) in rows.iter().zip(expected.as_chunks_mut::<WORDS>().0) {
+        for (chunk, id) in out.as_chunks_mut::<128>().0.iter_mut().zip(reference(&groups, row)) {
             chunk.copy_from_slice(&source[id * 128..id * 128 + 128]);
         }
     }
@@ -166,7 +166,7 @@ fn lexical_workers_preserve_row_order_and_cancel_from_the_caller() {
             assert!(dst[64 * WORDS..].iter().all(|&v| v == 0xffff));
         }
         assert!(groups.gather_rows(rows, &source, dst, || false));
-        for (r, out) in rows.iter().zip(dst.chunks_exact(WORDS)) {
+        for (r, out) in rows.iter().zip(dst.as_chunks::<WORDS>().0) {
             for (h, id) in reference(&groups, r).into_iter().enumerate() {
                 assert_eq!(
                     &out[h * 128..h * 128 + 128],

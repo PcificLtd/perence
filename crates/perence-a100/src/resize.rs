@@ -54,9 +54,9 @@ fn resample(src: &RgbImage, width: u32, height: u32) -> RgbImage {
                 *y += x as f32 * w;
             }
         }
-        for ((k, taps), rgb) in xs.iter().zip(out.chunks_exact_mut(3)) {
+        for ((k, taps), rgb) in xs.iter().zip(out.as_chunks_mut::<3>().0) {
             let mut pixel = [0f32; 3];
-            for (&w, p) in taps.iter().zip(row[k * 3..].chunks_exact(3)) {
+            for (&w, p) in taps.iter().zip(row[k * 3..].as_chunks::<3>().0) {
                 for c in 0..3 {
                     pixel[c] += w * p[c];
                 }

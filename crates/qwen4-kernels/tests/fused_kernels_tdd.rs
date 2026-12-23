@@ -756,9 +756,12 @@ fn tdd_pdl_launch_attrs_and_cuda_attribute_id() {
 #[test]
 fn tdd_partial_rope_ptx_synchronizes_cta_between_partner_load_and_inplace_store() {
     let ptx = qwen4_kernels::PTX_FUSED_PARTIAL_ROPE_KV_SCATTER;
+    let partner_index = ptx.find("xor.b32 %r10, %r3, 32;").unwrap();
+    let partner_ptr = ptx.find("add.u64 %rd16, %rd1, %rd15;").unwrap();
     let partner_load = ptx
-        .find("partner k[d ^ 32]")
+        .find("ld.global.f32 %f5, [%rd16];")
         .expect("missing partner k load in partial RoPE PTX");
+    assert!(partner_index < partner_ptr && partner_ptr < partner_load);
     let bar_sync = ptx
         .find("bar.sync 0;")
         .expect("missing bar.sync 0 between partner load and in-place global K store");

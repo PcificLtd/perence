@@ -10,8 +10,6 @@ pub const PTX_FUSED_RMSNORM_HC_MIX: &str = r#".version 8.8
 .target sm_121
 .address_size 64
 
-// Qwen4-35B-A3B fused RMSNorm + 4-stream Hyper-Connections mix
-// Compile-time geometry: HIDDEN_SIZE = 2048, HC_COUNT = 4, BLOCK_THREADS = 256
 .visible .entry fused_rmsnorm_hc_mix_h2048(
     .param .u64 ptr_streams,
     .param .u64 ptr_hc_weights,
@@ -34,10 +32,9 @@ pub const PTX_FUSED_RMSNORM_HC_MIX: &str = r#".version 8.8
     ld.param.u64 %rd4, [ptr_out];
     ld.param.f32 %f1, [eps];
 
-    mov.u32 %r1, %ctaid.x;      // token index t
-    mov.u32 %r2, %tid.x;        // thread index 0..255
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
 
-    // Load 4 Hyper-Connection mixing weights for token t
     mul.lo.u32 %r3, %r1, 4;
     cvt.u64.u32 %rd5, %r3;
     shl.b64 %rd5, %rd5, 2;
@@ -47,14 +44,13 @@ pub const PTX_FUSED_RMSNORM_HC_MIX: &str = r#".version 8.8
     ld.global.nc.f32 %f4, [%rd6+8];
     ld.global.nc.f32 %f5, [%rd6+12];
 
-    // Base byte offset for token t across 4 streams * 2048 floats = 8192 floats = 32768 bytes
     mul.lo.u32 %r4, %r1, 8192;
     cvt.u64.u32 %rd7, %r4;
     shl.b64 %rd7, %rd7, 2;
     add.u64 %rd8, %rd1, %rd7;
 
-    mov.f32 %f6, 0f00000000;    // per-thread sum of squares
-    mov.u32 %r5, %r2;           // d = tid
+    mov.f32 %f6, 0f00000000;
+    mov.u32 %r5, %r2;
 
 L_MIX_LOOP:
     setp.ge.u32 %p1, %r5, 2048;
@@ -64,7 +60,6 @@ L_MIX_LOOP:
     shl.b64 %rd9, %rd9, 2;
     add.u64 %rd10, %rd8, %rd9;
 
-    // 2048 floats = 8192 bytes stride between Hyper-Connections streams
     ld.global.f32 %f7, [%rd10];
     ld.global.f32 %f8, [%rd10+8192];
     ld.global.f32 %f9, [%rd10+16384];
@@ -75,7 +70,6 @@ L_MIX_LOOP:
     fma.rn.f32 %f11, %f4, %f9, %f11;
     fma.rn.f32 %f11, %f5, %f10, %f11;
 
-    // Store mixed[d] into shared memory
     mov.u64 %rd11, smem_mixed;
     add.u64 %rd11, %rd11, %rd9;
     st.shared.f32 [%rd11], %f11;
@@ -85,7 +79,6 @@ L_MIX_LOOP:
     bra L_MIX_LOOP;
 
 L_MIX_DONE:
-    // Intra-warp butterfly reduction for sum of squares
     shfl.sync.bfly.b32 %f12, %f6, 16, 31, 0xffffffff;
     add.f32 %f6, %f6, %f12;
     shfl.sync.bfly.b32 %f12, %f6, 8, 31, 0xffffffff;
@@ -97,8 +90,8 @@ L_MIX_DONE:
     shfl.sync.bfly.b32 %f12, %f6, 1, 31, 0xffffffff;
     add.f32 %f6, %f6, %f12;
 
-    and.b32 %r6, %r2, 31;       // lane_id
-    shr.u32 %r7, %r2, 5;        // warp_id
+    and.b32 %r6, %r2, 31;
+    shr.u32 %r7, %r2, 5;
     setp.eq.u32 %p2, %r6, 0;
     @%p2 cvt.u64.u32 %rd12, %r7;
     @%p2 shl.b64 %rd12, %rd12, 2;
@@ -107,7 +100,6 @@ L_MIX_DONE:
     @%p2 st.shared.f32 [%rd13], %f6;
     bar.sync 0;
 
-    // Warp 0 reduces the 8 warp sums and computes inv_rms = rsqrt(sum_sq / 2048 + eps)
     setp.eq.u32 %p3, %r2, 0;
     @!%p3 bra L_WAIT_RMS;
     mov.u64 %rd14, smem_warp_sq;
@@ -126,7 +118,7 @@ L_MIX_DONE:
     add.f32 %f13, %f13, %f14;
     ld.shared.f32 %f14, [%rd14+28];
     add.f32 %f13, %f13, %f14;
-    mul.f32 %f13, %f13, 0f3a000000;   // * (1.0 / 2048.0)
+    mul.f32 %f13, %f13, 0f3a000000;
     add.f32 %f13, %f13, %f1;
     rsqrt.approx.f32 %f13, %f13;
     st.shared.f32 [%rd14], %f13;
@@ -134,9 +126,8 @@ L_MIX_DONE:
 L_WAIT_RMS:
     bar.sync 0;
     mov.u64 %rd14, smem_warp_sq;
-    ld.shared.f32 %f15, [%rd14];      // inv_rms
+    ld.shared.f32 %f15, [%rd14];
 
-    // Normalize and write out[t * 2048 + d]
     mul.lo.u32 %r8, %r1, 2048;
     cvt.u64.u32 %rd15, %r8;
     shl.b64 %rd15, %rd15, 2;
@@ -169,7 +160,6 @@ pub const PTX_FUSED_PLE_GATE_VALUE: &str = r#".version 8.8
 .target sm_121
 .address_size 64
 
-// Qwen4-35B-A3B PLE gate * value kernel with HIDDEN_SIZE = 2048
 .visible .entry fused_ple_gate_value_h2048(
     .param .u64 ptr_gate,
     .param .u64 ptr_value,
@@ -187,9 +177,9 @@ pub const PTX_FUSED_PLE_GATE_VALUE: &str = r#".version 8.8
     ld.param.u64 %rd3, [ptr_out];
     ld.param.f32 %f1, [clamp_eps];
 
-    mov.u32 %r1, %ctaid.x;      // token t
-    mov.u32 %r2, %tid.x;        // 0..255
-    mul.lo.u32 %r3, %r1, 2048;  // HIDDEN_SIZE = 2048
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    mul.lo.u32 %r3, %r1, 2048;
     mov.u32 %r4, %r2;
 
 L_PLE_LOOP:
@@ -203,23 +193,21 @@ L_PLE_LOOP:
     add.u64 %rd6, %rd2, %rd4;
     add.u64 %rd7, %rd3, %rd4;
 
-    ld.global.cs.f32 %f2, [%rd5];     // g
-    ld.global.cs.f32 %f3, [%rd6];     // v
+    ld.global.cs.f32 %f2, [%rd5];
+    ld.global.cs.f32 %f3, [%rd6];
 
     abs.f32 %f4, %f2;
-    max.f32 %f4, %f4, %f1;            // clamp(abs(g), eps)
-    sqrt.approx.f32 %f5, %f4;         // sqrt(...)
+    max.f32 %f4, %f4, %f1;
+    sqrt.approx.f32 %f5, %f4;
 
-    // sign(g): +1 if g > 0, -1 if g < 0, 0 if g == 0
     mov.f32 %f6, 0f00000000;
     setp.gt.f32 %p2, %f2, 0f00000000;
     setp.lt.f32 %p3, %f2, 0f00000000;
     @%p2 mov.f32 %f6, %f5;
     @%p3 neg.f32 %f6, %f5;
 
-    // sigmoid(x) = 1 / (1 + exp2(-x * log2(e)))
     neg.f32 %f7, %f6;
-    mul.f32 %f7, %f7, 0f3fb8aa3b;     // log2(e) = 1.44269504
+    mul.f32 %f7, %f7, 0f3fb8aa3b;
     ex2.approx.f32 %f8, %f7;
     add.f32 %f8, %f8, 0f3f800000;
     rcp.approx.f32 %f9, %f8;
@@ -238,7 +226,6 @@ pub const PTX_FUSED_PARTIAL_ROPE_KV_SCATTER: &str = r#".version 8.8
 .target sm_121
 .address_size 64
 
-// Qwen4-35B-A3B Partial RoPE (64/256) + BF16 Paged KV Scatter (HIDDEN_SIZE = 2048 context)
 .visible .entry fused_partial_rope_kv_scatter_d256_r64(
     .param .u64 ptr_k,
     .param .u64 ptr_v,
@@ -261,17 +248,15 @@ pub const PTX_FUSED_PARTIAL_ROPE_KV_SCATTER: &str = r#".version 8.8
     ld.param.u64 %rd5, [ptr_k_cache_bf16];
     ld.param.u64 %rd6, [ptr_v_cache_bf16];
 
-    mov.u32 %r1, %ctaid.x;      // token t
-    mov.u32 %r2, %ctaid.y;      // kv_head in 0..2
-    mov.u32 %r3, %tid.x;        // dim d in 0..255
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ctaid.y;
+    mov.u32 %r3, %tid.x;
 
-    // Load destination slot = slot_mapping[t]
     cvt.u64.u32 %rd7, %r1;
     shl.b64 %rd7, %rd7, 3;
     add.u64 %rd8, %rd4, %rd7;
     ld.global.nc.u64 %rd9, [%rd8];
 
-    // src index = ((t * 2 + kv_head) * 256 + d)
     mul.lo.u32 %r4, %r1, 2;
     add.u32 %r4, %r4, %r2;
     mul.lo.u32 %r5, %r4, 256;
@@ -281,31 +266,28 @@ pub const PTX_FUSED_PARTIAL_ROPE_KV_SCATTER: &str = r#".version 8.8
 
     add.u64 %rd11, %rd1, %rd10;
     add.u64 %rd12, %rd2, %rd10;
-    ld.global.f32 %f1, [%rd11];       // k[d]
-    ld.global.f32 %f2, [%rd12];       // v[d]
+    ld.global.f32 %f1, [%rd11];
+    ld.global.f32 %f2, [%rd12];
 
-    // Partial RoPE applies only to d < 64 (half = 32).
-    // All 256 threads converge at bar.sync 0 before writing rotated K back in-place so
-    // warp 0 (d in 0..31) and warp 1 (d in 32..63) never race on partner k[d ^ 32].
     setp.lt.u32 %p1, %r3, 64;
     @!%p1 bra L_BARRIER;
 
-    and.b32 %r7, %r3, 31;             // pair index i in 0..31
-    mul.lo.u32 %r8, %r1, 64;          // cos/sin pair table per token
+    and.b32 %r7, %r3, 31;
+    mul.lo.u32 %r8, %r1, 64;
     shl.b32 %r9, %r7, 1;
     add.u32 %r8, %r8, %r9;
     cvt.u64.u32 %rd13, %r8;
     shl.b64 %rd13, %rd13, 2;
     add.u64 %rd14, %rd3, %rd13;
-    ld.global.nc.f32 %f3, [%rd14];    // cos
-    ld.global.nc.f32 %f4, [%rd14+4];  // sin
+    ld.global.nc.f32 %f3, [%rd14];
+    ld.global.nc.f32 %f4, [%rd14+4];
 
-    xor.b32 %r10, %r3, 32;            // partner index d ^ 32
+    xor.b32 %r10, %r3, 32;
     add.u32 %r11, %r5, %r10;
     cvt.u64.u32 %rd15, %r11;
     shl.b64 %rd15, %rd15, 2;
     add.u64 %rd16, %rd1, %rd15;
-    ld.global.f32 %f5, [%rd16];       // partner k[d ^ 32]
+    ld.global.f32 %f5, [%rd16];
 
     setp.lt.u32 %p2, %r3, 32;
     mul.f32 %f6, %f1, %f3;
@@ -318,7 +300,6 @@ L_BARRIER:
     @%p1 st.global.f32 [%rd11], %f1;
 
 L_SCATTER_BF16:
-    // dst bf16 offset = ((slot * 2 + kv_head) * 256 + d) * 2
     shl.b64 %rd17, %rd9, 1;
     cvt.u64.u32 %rd18, %r2;
     add.u64 %rd17, %rd17, %rd18;

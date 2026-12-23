@@ -262,6 +262,8 @@ fn ptx_target_helper_parameterizes_target_without_mutating_defaults() {
     assert_eq!(specs.len(), 3);
     for spec in specs {
         assert_eq!(spec.target_arch, "sm_121");
+        assert!(!spec.ptx_source.contains("//"));
+        assert!(!spec.ptx_source.contains("/*"));
         assert!(spec.ptx_source.contains(".target sm_121"));
         let sm120 = spec.with_target("sm_120a");
         assert!(sm120.contains(".target sm_120a"));

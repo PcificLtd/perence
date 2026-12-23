@@ -245,15 +245,27 @@ fn live_engine_config_resolves_rtx5090_and_gb10_profiles_and_overrides() {
     assert!(cfg.enable_json_lookahead);
     assert!(!cfg.swizzle_nvfp4_scales);
 
-    let rtx = cfg.resolve_runtime_settings(&HardwareProfile::rtx_5090());
-    assert_eq!(rtx.kv_cache_dtype, KvCacheDType::FP8E4M3);
     let rtx_profile = HardwareProfile::rtx_5090();
+    let rtx = cfg.resolve_runtime_settings(&rtx_profile);
+    assert_eq!(rtx.kv_cache_dtype, KvCacheDType::FP8E4M3);
     assert_eq!(resolve_prefill_chunk(None, &rtx_profile, 32 << 30), 2048);
     assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::rtx_pro_6000(), 96 << 30), 2048);
     assert_eq!(resolve_prefill_chunk(None, &rtx_profile, 24 << 30), 1024);
     assert!(rtx.use_cuda_graphs);
     assert!(rtx.pin_ssm_in_l2);
-    assert_eq!(rtx.engram_cache_policy, EngramCachePolicy::RetainInHostRam);
+    assert_eq!(
+        rtx.engram_cache_policy,
+        resolve_engram_cache_policy(&rtx_profile, detect_host_ram_bytes())
+    );
+    let retain_threshold = 64_u64 << 30;
+    assert_eq!(
+        resolve_engram_cache_policy(&rtx_profile, Some(retain_threshold - 1)),
+        EngramCachePolicy::TrimHostRss
+    );
+    assert_eq!(
+        resolve_engram_cache_policy(&rtx_profile, Some(retain_threshold)),
+        EngramCachePolicy::RetainInHostRam
+    );
 
     let gb10 = cfg.resolve_runtime_settings(&HardwareProfile::gb10_spark());
     assert_eq!(gb10.kv_cache_dtype, KvCacheDType::FP8E4M3);

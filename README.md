@@ -8,7 +8,8 @@
 </p>
 
 <p align="center">
-  <strong>Bare-metal LLM inference in Rust and CUDA for NVIDIA Blackwell GPUs.</strong><br>
+  <strong>Run language models on NVIDIA Blackwell, Hopper and Ampere with Rust and CUDA.</strong><br>
+  <strong>Hopper</strong> &middot; Mistral 5 Flash on two H200 SXM cards &nbsp; | &nbsp; <strong>Ampere</strong> &middot; Qwen4 on one A100 SXM4<br>
   <strong>0.89 s</strong> engine boot (port ready, Muse Glimmer) &middot; <strong>203.5 tok/s</strong> realistic C=1 w/ DFlash-2 &middot; <strong>3.66 s</strong> 2x Spark TP=2 boot w/ vision &middot; <strong>99.11%</strong> coding cache hit &middot; <strong>1M</strong> token needles &middot; <strong>0 MiB</strong> telemetry overhead
 </p>
 
@@ -31,7 +32,7 @@
 
 Most inference stacks wrap GPU math inside a Python runtime, trading milliseconds of CPU scheduling overhead, memory fragmentation, and coarse kernel launches for convenience. When short interactive chats share a GPU with long document prefills, that overhead turns into stalled streams, tail-latency spikes, and wasted VRAM.
 
-Perence is an open-source, MIT-licensed native inference engine built from scratch in Rust and CUDA (`libcuda` + `cuBLASLt`) with zero Python on the serving hot path. It originated as **Pcific Inference** inside Pcific Marketplaces Ltd and was spun out and open-sourced to squeeze real throughput, predictable latency, L2 persistence, Green Context SM isolation, RoCE v2 RDMA, and NVMe `O_DIRECT` I/O out of NVIDIA Blackwell hardware.
+Perence is an open-source, MIT-licensed inference engine built in Rust and CUDA (NVIDIA’s toolkit for running code on graphics cards). It started as **Pcific Inference** at Pcific Marketplaces Ltd. Each runtime targets a specific model and hardware configuration. The Hopper runtime uses a Python bridge to Mistral’s official tokenizer (the software that converts text into tokens).
 
 > **Project maturity:** Perence is fast-moving bare-metal software under active development. Expect rough edges as kernels, hardware profiles, and model coverage evolve. Reproducible bug reports and benchmark regressions are welcome in GitHub Issues (credited in the fix PR), and feature/model requests live in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions).
 
@@ -43,13 +44,17 @@ Perence is an open-source, MIT-licensed native inference engine built from scrat
 
 | Model | GPU Target | Crate | Cold Boot (labeled) | Realistic `C=1` Decode | Batched / Real-Suite Speed | Context & Features |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Mistral 5 Flash** | Hopper, 2x H200 SXM (`sm_90a`) | [`mistral-5-flash-2x-h200`](crates/mistral-5-flash-2x-h200) | Unpublished | Unpublished | Unpublished | Two-card serving, vision, selectable cache precision, [hardware checks](https://github.com/PcificLtd/perence/pull/21) |
+| **Qwen4-35B-A3B** (`INT8` + `DFlash2`) | Ampere, 1x A100 SXM4 80 GB (`sm_80`) | [`perence-a100`](crates/perence-a100) | **9.54 s** ready after clearing the host file cache, **1.90 s** on repeat | **370.1 tok/s** generation, **367.3 tok/s** end to end (one request) | **1,204.4 validated tok/s** pooled across PCIFIC Quick groups | 1,048,576 tokens shared across up to 64 requests, vision, [results and limitations](https://github.com/PcificLtd/perence/pull/22) |
 | **Muse Glimmer 1.5 30B** (`NVFP4`, ~16 GB dense) | 1x RTX 5090 (`sm_120a`, `1,792 GB/s`) | [`crates/muse-glimmer-5090`](crates/muse-glimmer-5090) | **`0.89 s`** engine boot (PR #15; `2.18 s` H2 first token on v6) | **`203.5 tok/s` wall / `211.1` dec** (`DFlash-2`, Meta `T=1.0`, `1.65` acc/round; plain ceiling ~`110 tok/s`) | **`1,092.6 tok/s`** `C=8`, **`1,652.2`** `C=16` wall (`v6` Meta defaults); `424.9` agg valid HTTP | `512K x 32`, `DFlash-2`, ViT-G/14 vision, `97.33%` coding cache, `6.29 s` `N128K` prefill, WebSockets |
 | **NemoChonk 5 Nano 95B-A7B** (`NVFP4`, ~4.6 GB active) | 2x DGX Spark GB10 (`sm_121a`, `TP=2`) | [`crates/nemochonk`](crates/nemochonk) | **`3.63 s`** (`3.66 s` w/ parallel vision, vs `8.44 s` 1x) | **`102.96 tok/s`** plain (`C=1`); **`110.7 to 126.3`** B-tree prose MTP `d=3..1` (`162.0` Rust code) | **`2,108.3 tok/s`** `C=64` engine FP32 (`2,593.0` opt-in BF16); **`1,044.5`** live HTTP SSE (`T=1.0`) | `2x 321.5K` active (`1M` prefix cap), RoCE v2 RDMA, Pixtral 30L vision, WS prefill v2 |
 | **NemoChonk 5 Nano 95B-A7B** (`NVFP4`, ~4.6 GB active) | 1x RTX PRO 6000 (`sm_120a`, `1,792 GB/s`) | [`crates/NemoChunk-Nano-PB6000`](crates/NemoChunk-Nano-PB6000) | **`2.30 s`** (`53.85 GiB` + Pixtral 30L vision) | **`258.1 tok/s`** prose (`H4`), **`295.5 to 311.3`** HTML+JS (`T=1.0`), **`297.6 / 304.5`** JSON (`MTP`, `1.41` acc/step) | **`793.0 tok/s`** `B2 C=12` HTTP / **`744.6`** WS valid goodput; **`281.8`** agg valid HTTP | `1M` capable, `3.84 s` `N128K` cold prefill, Pixtral 30L vision, `1.24 J/tok` |
 | **Qwen4-35B-A3B** (`NVFP4` + `DFlash2`, ~2.4 GB active) | 1x RTX PRO 6000 SE (`sm_120a`, `1,792 GB/s`) | [`crates/perence-pro6000`](crates/perence-pro6000) / [`-v51`](crates/perence-pro6000-v51) | **`3.41 s`** READY (`/dev/shm` + `O_DIRECT`, from `7.94 s`) | **`388.2 tok/s`** (`final_r2` `sectors` `C=1`, plain ceiling ~`746 tok/s`) | **`991.5 tok/s`** `pcific-bench quick` agg wave; **`2,904.5`** `C=32`, **`4,081.2`** `C=64` | `1M x 64` slots (`1,000,053t` needle in `35.88 s`), `99.11%` coding cache, `0.489 J/tok` |
 | **Qwen4-35B-A3B** (`NVFP4` + `DFlash2`, ~2.4 GB active) | 1x RTX 5090 (`sm_120a`, `1,792 GB/s`) | [`crates/perence-5090`](crates/perence-5090) | **`0.88 s`** `.q4bin` load (`1.37 s` ready; `4.79 s` 4-way full boot) | **`458.0 tok/s`** (`sectors` `C=1`, `T=0`, plain ceiling ~`746 tok/s`) | **`2,124 tok/s`** 4-way `C=32` (`3,095` `sectors` `C=32` w/ `DFlash2`) | `128K x 32` (`262K` needles 3/3), `99.11%` coding cache, `100%` JSON & vision |
 
-*All targets run `NVFP4` weights with `FP8 E4M3` default KV cache (`BF16` opt-in; never 4-bit KV). On Qwen4, `~2.4 GB`/token active weights gives a theoretical plain `C=1` ceiling of `~746 tok/s` on `1,792 GB/s` GDDR7; on NemoChonk (`~4.6 GB`/token), `~390 tok/s` on 1x PRO 6000 and `~118 tok/s` across 2x GB10 Sparks; on dense Muse Glimmer 30B (`~16 GB`/token), only `~110 tok/s` without speculative drafting.*
+The A100 uses INT8 (signed eight-bit integers) and keeps attention history in BF16 (16-bit floating point). The A100 load test counts generated tokens (pieces of text), including thinking. With profiling enabled, 10 of 127 visible replies changed at 32 or 64 simultaneous requests. PCIFIC Bench declined to rank the different hardware configurations.
+
+*The Blackwell targets above use `NVFP4` weights with `FP8 E4M3` default KV cache (`BF16` opt-in; never 4-bit KV). On Blackwell Qwen4, `~2.4 GB`/token active weights gives a theoretical plain `C=1` ceiling of `~746 tok/s` on `1,792 GB/s` GDDR7; on NemoChonk (`~4.6 GB`/token), `~390 tok/s` on 1x PRO 6000 and `~118 tok/s` across 2x GB10 Sparks; on dense Muse Glimmer 30B (`~16 GB`/token), only `~110 tok/s` without speculative drafting.*
 
 ---
 
@@ -160,6 +165,24 @@ Full **PCIFIC-Bench** `default-neutral` (HTTP/SSE) and `realtime` (WebSocket `/v
 
 ## Quick Start by GPU
 
+### Hopper | Two H200 SXM cards
+
+Build the [Mistral 5 Flash runtime](crates/mistral-5-flash-2x-h200) on the two-card host. The commands below show the available packing and serving options. The [tokenizer bridge](crates/mistral-5-flash-2x-h200/scripts/official_tekken.py) requires Python and `mistral_common`.
+
+```sh
+cargo build --release --locked -p mistral-5-flash-2x-h200 --features cuda --bins
+target/release/pack_h200 --help
+target/release/mistral-5-flash-2x-h200 --help
+```
+
+### Ampere | One A100 SXM4 80 GB
+
+Build on Linux with CUDA 12.8. Follow the [A100 setup guide](crates/perence-a100/README.md) to download the matching Qwen4 and DFlash2 weights, pack them and verify the resulting file before starting the server.
+
+```sh
+cargo build --release --locked -p perence-a100 --features ampere --bins
+```
+
 ### RTX 5090 (`sm_120a`, 32 GiB)
 
 ```bash
@@ -239,9 +262,9 @@ cargo test --manifest-path benchmarks/pcific-bench/Cargo.toml --workspace
 ## Key Defaults & Silicon Policy
 
 - **KV cache precision:** We run **`FP8 E4M3`** KV cache by default on Blackwell (`--kv-dtype fp8`) for 2x capacity and lower memory bandwidth. If you notice any quality degradation on sensitive workloads, opt in to **`BF16`** (`--kv-dtype bf16` on Qwen4/NemoChonk, `--kv-bf16` on Muse Glimmer). **4-bit KV cache is never used or permitted.**
-- **Weights & sampling:** All flagship engines run **`NVFP4`** E2M1 block-16 weights. NemoChonk keeps Mistral's official sampling defaults (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`) and exact `FP32` GDP state (`BF16` GDP state opt-in only).
+- **Weights & sampling:** The Blackwell engines run **`NVFP4`** E2M1 block-16 weights. NemoChonk keeps Mistral's official sampling defaults (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`) and exact `FP32` GDP state (`BF16` GDP state opt-in only).
 - **Blackwell `sm_120a` vs `sm_121a` rules:** Discrete Blackwell (`sm_120a`) uses Programmatic Dependent Launch (PDL) and wide L2 arenas; DGX Spark GB10 (`sm_121a`) strictly disables PDL (`__CUDA_ARCH__ != 1210`) and enforces zero register spills (`STACK:0`).
-- **Prefix caching & privacy:** Multi-turn prefix snapshots and WebSocket prefill (`/v1/ws/prefill`, `/v1/realtime`) cut coding warm TTFT to `21 to 45 ms`; NemoChonk clamps caching strictly before the first image token so different screenshots never collide. Qwen4 additionally ships an encrypted blind RAM cache (`HKDF-SHA256` + `AES-256-GCM`) with cryptographic erasure.
+- **Prefix caching & privacy:** Multi-turn prefix snapshots and WebSocket prefill (`/v1/ws/prefill`, `/v1/realtime`) cut coding warm TTFT to `21 to 45 ms`; NemoChonk clamps caching strictly before the first image token so different screenshots never collide. Blackwell Qwen4 additionally ships an encrypted blind RAM cache (`HKDF-SHA256` + `AES-256-GCM`) with cryptographic erasure.
 
 ---
 
@@ -259,6 +282,8 @@ crates/
   qwen4-rdma/             # Optional 1P1D RoCE v2 RDMA transport
   qwen4-model/            # 40-layer Qwen4 forward pass & 5-layer DFlash2 verifier
   qwen4-server/           # Continuous-batching scheduler, OpenAI HTTP/SSE & WS server
+  mistral-5-flash-2x-h200/ # Hopper, Mistral 5 Flash on two H200 SXM cards
+  perence-a100/           # Ampere, Qwen4 INT8 and DFlash2 on one A100 SXM4
   perence-5090/           # RTX 5090 Green Context runtime for Qwen4 (170 SMs, 60 MiB L2)
   perence-pro6000/        # RTX PRO 6000 Green Context runtime for Qwen4 (188 SMs, 128 MiB L2)
   perence-pro6000-v51/    # Experimental PRO 6000 v51 profile

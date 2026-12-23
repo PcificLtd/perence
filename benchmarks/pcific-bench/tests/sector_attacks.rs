@@ -832,3 +832,18 @@ async fn active_weight_gb_defaults_are_model_aware_and_flag_exceeds_peak() {
 
     let _ = tx.send(());
 }
+
+#[test]
+fn a100_uses_the_complete_pro_workloads_with_its_own_bandwidth() {
+    let gpu = GpuProfile::A100;
+    let peer = GpuProfile::Pro6000;
+    assert_eq!(gpu.concurrency_ladder(), peer.concurrency_ladder());
+    assert_eq!(gpu.long_context_ladder(), peer.long_context_ladder());
+    assert_eq!(gpu.peak_bw_range_gb_s(), (2039.0, 2039.0));
+    assert_eq!(gpu.vram_gib(), 80);
+    assert_eq!(gpu.as_str(), "a100");
+    assert_eq!(
+        default_active_weight_gb_for(gpu, "Qwen4-35B-A3B-INT8").0,
+        3.734163992
+    );
+}

@@ -36,8 +36,7 @@ pub async fn run_with_extension_and_args(
     server_impl::run_with_extension_and_args(ext, raw_args).await
 }
 
-#[cfg(any(feature = "cuda", test))]
-mod protocol {
+pub mod protocol {
     use std::borrow::Borrow;
     use std::path::PathBuf;
 

@@ -963,6 +963,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "perence-a100"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64",
+ "bytemuck",
+ "futures-util",
+ "half",
+ "image",
+ "libc",
+ "memmap2",
+ "qwen4-cache",
+ "qwen4-core",
+ "qwen4-server",
+ "qwen4-weights",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tower",
+ "zeroize",
+]
+
+[[package]]
 name = "perence-hub"
 version = "0.1.0"
 dependencies = [

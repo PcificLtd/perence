@@ -423,3 +423,22 @@ fn bootstrap_ci_no_contest_student_t_jain_power_and_hash_chained_ledger_work() {
     fs::write(&ledger, tampered).unwrap();
     assert!(verify_ledger_chain(&ledger).is_err());
 }
+
+#[test]
+fn skip_missing_energy_counters_invalid_samples_or_empty_denominators() {
+    use pcific_bench::metrics::power_from_counters;
+
+    for (start, end, n) in [
+        (None, None, 100),
+        (None, Some(1), 1),
+        (Some(3), None, 1),
+        (Some(3), Some(2), 1),
+        (Some(5), Some(5), 20),
+        (Some(2), Some(100), 0),
+    ] {
+        assert!(power_from_counters(start, end, 1., n).is_none());
+    }
+    let p = power_from_counters(Some(1000), Some(241000), 2., 120).unwrap();
+    assert!(matches!(p.power_source, PowerSource::GpuNvmlOnly));
+    assert_eq!(p.total_joules_per_valid_tok, 2.);
+}

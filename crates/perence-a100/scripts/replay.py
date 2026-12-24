@@ -94,10 +94,13 @@ def compare(bank, replies):
     return {**summary, "field_mismatches": dict(sorted(diff.items()))}
 
 
-def run(url, requests):
+DEFAULT_MODEL = "Qwen4-35B-A3B-INT8"
+
+
+def run(url, requests, model=DEFAULT_MODEL):
     for req in requests:
         r = urllib.request.Request(url + "/v1/chat/completions",
-                                   json.dumps({**req, "model":"Qwen4-35B-A3B-INT8"}).encode(),
+                                   json.dumps({**req, "model":model}).encode(),
                                    {"Content-Type":"application/json", "X-Perence-ZDR":"true"})
         try:
             with urllib.request.urlopen(r, timeout=180) as response:
@@ -115,12 +118,13 @@ def main():
         sp.add_argument("archives", nargs="+", type=Path)
     sp = sub.add_parser("run")
     sp.add_argument("url")
+    sp.add_argument("--model", default=DEFAULT_MODEL)
     sp.add_argument("file", type=Path)
     sp.add_argument("out", type=Path)
     args = p.parse_args()
     if args.mode == "run":
         with args.out.open("x") as f:
-            for obj in run(args.url, parse(args.file.read_text())):
+            for obj in run(args.url, parse(args.file.read_text()), args.model):
                 print(json.dumps(obj), file=f, flush=True)
         return
     bank = cases(pair for path in sorted(args.archives) for pair in parse(path.read_text()))

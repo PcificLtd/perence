@@ -9,6 +9,42 @@ use rand_core::{RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
+use std::sync::OnceLock;
+
+static PROSE: OnceLock<String> = OnceLock::new();
+
+pub(crate) fn custom_prose() -> bool {
+    PROSE.get().is_some()
+}
+
+pub fn prose_sha256() -> Option<String> {
+    PROSE.get().map(|text| hex::encode(Sha256::digest(text.as_bytes())))
+}
+
+pub fn set_prose(source: String) -> Result<()> {
+    if source.len() < 524_288 || !source.is_ascii() || source.bytes().any(|ch| ch.is_ascii_digit())
+    {
+        bail!("expected at least 524288 bytes of ASCII prose without digits");
+    }
+    if PROSE.set(source).is_err() {
+        bail!("prose already initialized");
+    }
+    Ok(())
+}
+
+pub(crate) fn check_prose_length(tokens: usize) -> Result<()> {
+    if PROSE.get().is_some_and(|text| tokens > text.len() / 4) {
+        bail!("source prose is shorter than requested context");
+    }
+    Ok(())
+}
+
+pub(crate) fn passage(rng: &mut DeterministicRng, len: usize) -> Option<&'static str> {
+    PROSE.get().map(|text| {
+        let begin = rng.gen_range_usize(0, text.len() - len + 1);
+        &text[begin..begin + len]
+    })
+}
 
 /// Deterministic domain-separated PRNG over ChaCha8 with custom range and float helpers
 /// so output streams never shift across `rand` crate upgrades.
@@ -148,6 +184,8 @@ pub struct ManifestEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpusManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prose_sha256: Option<String>,
     pub schema_version: String,
     pub seed: u64,
     pub calibrated_chars_per_token: f64,
@@ -252,6 +290,9 @@ const PROSE_SENTENCES: [&str; 12] = [
 /// Generates clean English business prose with ZERO digits for accurate long-context calibration
 /// under digit-splitting BPE tokenizers.
 fn pad_clean_prose(rng: &mut DeterministicRng, target_chars: usize) -> String {
+    if let Some(text) = passage(rng, target_chars) {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(target_chars + 256);
     while out.len() < target_chars {
         let s1 = rng.choose(&PROSE_SENTENCES);
@@ -282,6 +323,7 @@ fn pad_clean_prose(rng: &mut DeterministicRng, target_chars: usize) -> String {
 
 fn pad_enterprise_text(rng: &mut DeterministicRng, target_chars: usize, seed_tag: &str) -> String {
     let mut out = String::with_capacity(target_chars + 256);
+    let mut text = passage(&mut rng.clone(), target_chars);
     let mut sec = 1u32;
     let mut sub = 1u32;
     while out.len() < target_chars {
@@ -292,15 +334,28 @@ fn pad_enterprise_text(rng: &mut DeterministicRng, target_chars: usize, seed_tag
         let region = rng.choose(&REGIONS);
         let dept = rng.choose(&DEPTS);
         let prod = rng.choose(&PRODUCTS);
+        let days = 2 + (rng.next_u64() % 14);
         let line = format!(
             "[SEC-{:02}.{:02}] Record {seed_tag}: Division {dept} in {region} Hub logged shipment ORG-{org} for SKU-AX-{sku} ({prod}), quantity {qty} units, audited unit cost ${}.{:02}, lead time {} business days, compliance status VERIFIED.\n",
             sec,
             sub,
             cost_cents / 100,
             cost_cents % 100,
-            2 + (rng.next_u64() % 14),
+            days,
         );
-        out.push_str(&line);
+        if let Some(source) = text {
+            let record = format!(
+                "[SEC-{sec:02}.{sub:02}] {seed_tag} | {dept}/{region} | ORG-{org} SKU-AX-{sku} {prod} x {qty} | ${}.{:02} | {days} days VERIFIED\n",
+                cost_cents / 100,
+                cost_cents % 100,
+            );
+            out.push_str(&record);
+            let part = line.len().saturating_sub(record.len()).min(source.len());
+            out.push_str(&source[..part]);
+            text = Some(&source[part..]);
+        } else {
+            out.push_str(&line);
+        }
         sub += 1;
         if sub > 20 {
             sub = 1;
@@ -467,6 +522,7 @@ pub fn generate_item(
     target_tokens_override: Option<usize>,
     cold_nonce: bool,
 ) -> Result<WorkloadItem> {
+    check_prose_length(target_tokens_override.unwrap_or_default())?;
     let templates = default_category_templates();
     let template = templates[&category].clone();
     let mut rng = DeterministicRng::from_domain(seed, category.as_str(), item_id);
@@ -839,6 +895,7 @@ pub fn generate_h1_prefix_item(
     item_id: u64,
     cold: bool,
 ) -> Result<WorkloadItem> {
+    check_prose_length(prefix_tokens)?;
     let templates = default_category_templates();
     let template = templates[&CategoryId::Cat01BusinessChat].clone();
 
@@ -942,8 +999,15 @@ pub fn generate_n128k_item(
     let after_chars = total_chars.saturating_sub(before_chars);
 
     let system_prompt = shared_system_prefix(CategoryId::N128kNeedle, (item_id as usize) % 4);
-    let before = pad_clean_prose(&mut rng, before_chars);
-    let after = pad_clean_prose(&mut rng, after_chars);
+    let (before, after) = if let Some(text) = passage(&mut rng, total_chars) {
+        let (a, b) = text.split_at(before_chars);
+        (a.to_owned(), b.to_owned())
+    } else {
+        (
+            pad_clean_prose(&mut rng, before_chars),
+            pad_clean_prose(&mut rng, after_chars),
+        )
+    };
     let user_prompt = format!(
         "{before}\n[SEC-02.10] SUPERSEDED DRAFT FOR ORG-{org_id}: ${}.00.\n[{needle_sec}] AUTHORITATIVE FINAL AUDIT VALUE FOR ORG-{org_id} SKU-AX-{sku_id}: {answer_str}.\n[SEC-96.04] NON-BINDING ESTIMATE FOR ORG-{org_id}: ${}.50.\n{after}\nQuestion: Report the authoritative final audit value for ORG-{org_id} SKU-AX-{sku_id}. End with 'ANSWER: <value> [SEC-XX.YY]'.",
         val + 612,
@@ -1021,8 +1085,13 @@ pub fn generate_corpus_manifest(seed: u64, items_per_category: usize) -> Result<
         }
     }
 
+    let prose_sha256 = prose_sha256();
+    if let Some(digest) = &prose_sha256 {
+        overall_hasher.update(digest.as_bytes());
+    }
     let manifest_sha256 = hex::encode(overall_hasher.finalize());
     Ok(CorpusManifest {
+        prose_sha256,
         schema_version: "1.0.0".to_string(),
         seed,
         calibrated_chars_per_token: CALIBRATED_CHARS_PER_TOKEN,

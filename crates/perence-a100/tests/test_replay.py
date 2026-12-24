@@ -12,6 +12,25 @@ def reply(text):
 
 
 class Replay(unittest.TestCase):
+    def test_model_override_preserves_the_sampling_settings_and_privacy_header(self):
+        import json
+        from io import BytesIO
+        from unittest.mock import patch
+
+        from replay import run
+
+        request = {"model": "original", "seed": 81, "temperature": 0, "messages": []}
+        for args, model in [
+            ({}, "Qwen4-35B-A3B-INT8"),
+            ({"model": "google/gemma-4-31B-it"}, "google/gemma-4-31B-it"),
+        ]:
+            with patch("urllib.request.urlopen", return_value=BytesIO(b"{}")) as call:
+                self.assertEqual(list(run("http://localhost", [request], **args)), [{}])
+                sent = call.call_args.args[0]
+                self.assertEqual(json.loads(sent.data), {**request, "model": model})
+                self.assertEqual(sent.get_header("X-perence-zdr"), "true")
+                self.assertEqual(request["model"], "original")
+
     def test_unique_inputs_retain_every_historical_answer(self):
         a = {"seed": 3, "temperature": .6, "model": "original"}
         b = {**a, "seed": 7}

@@ -1,7 +1,10 @@
 use crate::config::PUBLIC_SEED;
 use crate::metrics::empirical_quantile;
 use crate::telemetry::{redact_string, run_command_with_timeout};
-use crate::workloads::{render_procedural_chart_png, DeterministicRng};
+use crate::workloads::{
+    check_prose_length, custom_prose, passage, prose_sha256, render_procedural_chart_png,
+    DeterministicRng,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use bytes::Bytes;
@@ -26,6 +29,7 @@ const STALL_GAP_MS: f64 = 250.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum GpuProfile {
+    V6e,
     A100,
     Pro6000,
     #[value(name = "rtx5090", alias = "5090")]
@@ -36,6 +40,7 @@ pub enum GpuProfile {
 impl GpuProfile {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::V6e => "v6e",
             Self::A100 => "a100",
             Self::Pro6000 => "pro6000",
             Self::Rtx5090 => "rtx5090",
@@ -45,7 +50,7 @@ impl GpuProfile {
 
     pub fn concurrency_ladder(&self) -> Vec<usize> {
         match self {
-            Self::A100 | Self::Pro6000 => vec![1, 2, 4, 8, 16, 32, 64],
+            Self::V6e | Self::A100 | Self::Pro6000 => vec![1, 2, 4, 8, 16, 32, 64],
             Self::Rtx5090 => vec![1, 2, 4, 8, 16, 32],
             Self::Spark => vec![1, 2, 4, 8, 16, 32],
         }
@@ -53,6 +58,7 @@ impl GpuProfile {
 
     pub fn long_context_ladder(&self) -> Vec<usize> {
         match self {
+            Self::V6e => vec![32_768, 131_072, 262_016],
             Self::A100 | Self::Pro6000 => vec![32_768, 131_072, 262_144, 524_288, 1_048_576],
             Self::Rtx5090 => vec![32_768, 131_072, 262_144],
             Self::Spark => vec![32_768, 131_072],
@@ -61,6 +67,7 @@ impl GpuProfile {
 
     pub fn peak_bw_range_gb_s(&self) -> (f64, f64) {
         match self {
+            Self::V6e => (1638.0, 1638.0),
             Self::A100 => (2039.0, 2039.0),
             Self::Pro6000 => (1600.0, 1792.0),
             Self::Rtx5090 => (1792.0, 1792.0),
@@ -76,13 +83,14 @@ impl GpuProfile {
         match self {
             Self::A100 => 80,
             Self::Pro6000 => 96,
-            Self::Rtx5090 => 32,
+            Self::V6e | Self::Rtx5090 => 32,
             Self::Spark => 128,
         }
     }
 
     pub fn default_active_weight_gb(&self) -> f64 {
         match self {
+            Self::V6e => 30.719304944,
             Self::A100 => 3.734163992,
             Self::Pro6000 | Self::Rtx5090 | Self::Spark => 2.4,
         }
@@ -349,7 +357,7 @@ pub fn build_sector_plan(
         SectorPlanStep {
             sector: SectorId::Concurrency.as_str().to_string(),
             estimated_secs: match gpu {
-                GpuProfile::A100 | GpuProfile::Pro6000 => 150,
+                GpuProfile::V6e | GpuProfile::A100 | GpuProfile::Pro6000 => 150,
                 GpuProfile::Rtx5090 | GpuProfile::Spark => 120,
             },
             detail: format!("Concurrency sweep {:?} plus mixed prefill/decode starvation", conc),
@@ -357,7 +365,7 @@ pub fn build_sector_plan(
         SectorPlanStep {
             sector: SectorId::LongContext.as_str().to_string(),
             estimated_secs: match gpu {
-                GpuProfile::A100 | GpuProfile::Pro6000 => 210,
+                GpuProfile::V6e | GpuProfile::A100 | GpuProfile::Pro6000 => 210,
                 GpuProfile::Rtx5090 => 150,
                 GpuProfile::Spark => 120,
             },
@@ -404,6 +412,7 @@ pub struct SectorRunConfig {
     pub ready_timeout_secs: u64,
     pub plain_base_url: Option<String>,
     pub plain_json_base_url: Option<String>,
+    pub coding_file: Option<PathBuf>,
     pub coding_prefix_tokens: usize,
     pub coding_turns: usize,
     pub c1_runs: usize,
@@ -440,6 +449,7 @@ impl SectorRunConfig {
             ready_timeout_secs: 90,
             plain_base_url: None,
             plain_json_base_url: None,
+            coding_file: None,
             coding_prefix_tokens: 4096,
             coding_turns: 8,
             c1_runs: 5,
@@ -613,6 +623,10 @@ pub struct SectorSuiteReport {
     pub model: String,
     pub engine_label: String,
     pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prose_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_sha256: Option<String>,
     pub kv_cache_policy: String,
     pub allow_4bit_kv: bool,
     pub cold_boot: Option<ColdBootReport>,
@@ -1065,6 +1079,9 @@ fn make_prose(rng: &mut DeterministicRng, target_tokens: usize) -> String {
         "Compliance analysts verify vendor documentation packets and audit records to keep procurement governance clear and repeatable.",
     ];
     let target_chars = target_tokens.saturating_mul(4);
+    if let Some(text) = passage(rng, target_chars) {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(target_chars + 128);
     while out.len() < target_chars {
         let s = rng.choose(&SENTENCES);
@@ -1081,12 +1098,23 @@ fn make_prose(rng: &mut DeterministicRng, target_tokens: usize) -> String {
     out
 }
 
-fn make_needle_prompt(rng: &mut DeterministicRng, target_tokens: usize, token: &str) -> (String, usize) {
+fn make_needle_prompt(
+    rng: &mut DeterministicRng,
+    target_tokens: usize,
+    token: &str,
+) -> (String, usize) {
     let overhead_tokens = 48usize;
     let body_tokens = target_tokens.saturating_sub(overhead_tokens).max(64);
     let half = body_tokens / 2;
-    let prefix = make_prose(rng, half);
-    let suffix = make_prose(rng, body_tokens.saturating_sub(half));
+    let (prefix, suffix) = if let Some(text) = passage(rng, body_tokens * 4) {
+        let (a, b) = text.split_at(half * 4);
+        (a.to_owned(), b.to_owned())
+    } else {
+        (
+            make_prose(rng, half),
+            make_prose(rng, body_tokens.saturating_sub(half)),
+        )
+    };
     let prompt = format!(
         "{prefix}\nAudit verification token is {token}.\n{suffix}\nReturn ONLY 'ANSWER: <token>'."
     );
@@ -1238,9 +1266,9 @@ async fn run_cold_boot(cfg: &SectorRunConfig) -> ColdBootReport {
     }
 }
 
-async fn run_coding_cache(cfg: &SectorRunConfig) -> CodingCacheReport {
+async fn run_coding_cache(cfg: &SectorRunConfig, source: Option<String>) -> CodingCacheReport {
     let mut rng = DeterministicRng::from_domain(cfg.seed, "coding-cache", 0);
-    let repo_body = make_prose(&mut rng, cfg.coding_prefix_tokens);
+    let repo_body = source.unwrap_or_else(|| make_prose(&mut rng, cfg.coding_prefix_tokens));
     let system_prompt = "You are a senior repository engineer. Keep edits minimal and cite exact module names.";
     let tools = vec![json!({
         "type": "function",
@@ -1897,10 +1925,11 @@ pub fn parse_metrics_endpoint_spec(body: &str) -> ParsedSpecMetrics {
     out
 }
 
-async fn run_speculative(cfg: &SectorRunConfig) -> SpeculativeReport {
-    let mut rng = DeterministicRng::from_domain(cfg.seed, "speculative", 0);
+fn speculative_request(cfg: &SectorRunConfig, idx: usize) -> Value {
+    let index = if custom_prose() { idx as u64 } else { 0 };
+    let mut rng = DeterministicRng::from_domain(cfg.seed, "speculative", index);
     let prompt = make_prose(&mut rng, 256);
-    let req = json!({
+    json!({
         "model": cfg.model,
         "messages": [
             { "role": "system", "content": "Produce a detailed factual continuation." },
@@ -1911,8 +1940,10 @@ async fn run_speculative(cfg: &SectorRunConfig) -> SpeculativeReport {
         "temperature": 0.0,
         "stream": true,
         "stream_options": { "include_usage": true }
-    });
+    })
+}
 
+async fn run_speculative(cfg: &SectorRunConfig) -> SpeculativeReport {
     let mut spec_tps_vals = Vec::new();
     let mut total_accepted = 0u64;
     let mut total_drafted = 0u64;
@@ -1924,7 +1955,8 @@ async fn run_speculative(cfg: &SectorRunConfig) -> SpeculativeReport {
     let mut header_rate = None;
     let mut source = "unavailable".to_string();
 
-    for _ in 0..cfg.c1_runs.max(1) {
+    for idx in 0..cfg.c1_runs.max(1) {
+        let req = speculative_request(cfg, idx);
         let out = send_sse_chat(&cfg.base_url, &req, cfg.request_timeout_secs).await;
         if out.ok {
             spec_tps_vals.push(out.decode_tps);
@@ -2021,7 +2053,8 @@ async fn run_speculative(cfg: &SectorRunConfig) -> SpeculativeReport {
 
     let plain_tps = if let Some(ref plain_url) = cfg.plain_base_url {
         let mut vals = Vec::new();
-        for _ in 0..cfg.c1_runs.max(1) {
+        for idx in 0..cfg.c1_runs.max(1) {
+            let req = speculative_request(cfg, idx);
             let out = send_sse_chat(plain_url, &req, cfg.request_timeout_secs).await;
             if out.ok {
                 vals.push(out.decode_tps);
@@ -2076,13 +2109,25 @@ async fn run_speculative(cfg: &SectorRunConfig) -> SpeculativeReport {
     }
 }
 
-async fn run_structured_vision(cfg: &SectorRunConfig) -> StructuredVisionReport {
+fn extraction_request(cfg: &SectorRunConfig, idx: usize) -> Value {
+    let prompt = if custom_prose() {
+        let mut rng = DeterministicRng::from_domain(cfg.seed, "extraction", idx as u64);
+        let region = rng.choose(&["Northern", "Eastern", "Southern", "Western"]);
+        let amount = rng.gen_range_u64(100, 10000) as f64 / 10.;
+        let compliant = rng.gen_range_u64(0, 2) == 1;
+        format!(
+            "Extract record REC-{}, region {region}, amount_usd {amount}, compliant {compliant}.",
+            1001 + idx
+        )
+    } else {
+        "Extract record REC-1001, region Northern, amount_usd 420.5, compliant true.".into()
+    };
     let schema = strict_extraction_schema();
-    let json_req = json!({
+    json!({
         "model": cfg.model,
         "messages": [
             { "role": "system", "content": "Return ONLY a valid JSON object matching the schema." },
-            { "role": "user", "content": "Extract record REC-1001, region Northern, amount_usd 420.5, compliant true." }
+            { "role": "user", "content": prompt }
         ],
         "reasoning_effort": "low",
         "response_format": {
@@ -2097,13 +2142,17 @@ async fn run_structured_vision(cfg: &SectorRunConfig) -> StructuredVisionReport 
         "temperature": 0.0,
         "stream": true,
         "stream_options": { "include_usage": true }
-    });
+    })
+}
 
+async fn run_structured_vision(cfg: &SectorRunConfig) -> StructuredVisionReport {
+    let schema = strict_extraction_schema();
     let jn = cfg.json_runs.max(1);
     let mut json_ok = 0usize;
     let mut json_ttfts = Vec::new();
     let mut json_tps = Vec::new();
-    for _ in 0..jn {
+    for idx in 0..jn {
+        let json_req = extraction_request(cfg, idx);
         let out = send_sse_chat(&cfg.base_url, &json_req, cfg.request_timeout_secs).await;
         if out.ok {
             json_ttfts.push(out.ttft_ms);
@@ -2119,7 +2168,8 @@ async fn run_structured_vision(cfg: &SectorRunConfig) -> StructuredVisionReport 
 
     let plain_json_tps_p50 = if let Some(ref plain_url) = cfg.plain_json_base_url {
         let mut vals = Vec::new();
-        for _ in 0..jn {
+        for idx in 0..jn {
+            let json_req = extraction_request(cfg, idx);
             let out = send_sse_chat(plain_url, &json_req, cfg.request_timeout_secs).await;
             if out.ok {
                 vals.push(out.decode_tps);
@@ -2346,6 +2396,24 @@ pub async fn run_sectors(cfg: &SectorRunConfig) -> Result<SectorSuiteReport> {
         .map(|s| (s.as_str().to_string(), true))
         .collect();
 
+    let coding = cfg.coding_file.as_ref().map(fs::read_to_string).transpose()?;
+    let coding_sha256 = coding.as_ref().map(|s| {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(s.as_bytes()))
+    });
+    if coding.is_none() {
+        check_prose_length(cfg.coding_prefix_tokens)?;
+    }
+    check_prose_length(cfg.mixed_prefill_tokens)?;
+    if active.contains_key(SectorId::LongContext.as_str()) {
+        let ladder = cfg
+            .context_ladder_override
+            .clone()
+            .unwrap_or_else(|| cfg.gpu.long_context_ladder());
+        for n in ladder {
+            check_prose_length(n)?;
+        }
+    }
     let cold_boot = if active.contains_key(SectorId::ColdBoot.as_str()) {
         println!("=== [1/7] Sector cold-boot & weight load ===");
         Some(run_cold_boot(cfg).await)
@@ -2354,7 +2422,7 @@ pub async fn run_sectors(cfg: &SectorRunConfig) -> Result<SectorSuiteReport> {
     };
     let coding_cache = if active.contains_key(SectorId::CodingCache.as_str()) {
         println!("=== [2/7] Sector coding-session 99% cache hit ===");
-        Some(run_coding_cache(cfg).await)
+        Some(run_coding_cache(cfg, coding).await)
     } else {
         None
     };
@@ -2395,6 +2463,8 @@ pub async fn run_sectors(cfg: &SectorRunConfig) -> Result<SectorSuiteReport> {
         model: cfg.model.clone(),
         engine_label: cfg.engine_label.clone(),
         seed: cfg.seed,
+        prose_sha256: prose_sha256(),
+        coding_sha256,
         kv_cache_policy: kv_policy,
         allow_4bit_kv: false,
         cold_boot,
@@ -2416,4 +2486,50 @@ pub async fn run_sectors(cfg: &SectorRunConfig) -> Result<SectorSuiteReport> {
     let json_text = redact_string(&serde_json::to_string_pretty(&report)?);
     fs::write(&out_path, json_text)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod trillium {
+    use super::*;
+    use crate::workloads::{prose_sha256, set_prose};
+
+    #[test]
+    fn single_chip_profile_and_distinct_replays() {
+        let gpu = GpuProfile::V6e;
+        assert_eq!(gpu.as_str(), "v6e");
+        assert_eq!(gpu.vram_gib(), 32);
+        assert_eq!(gpu.peak_bw_gb_s(), 1638.);
+        assert_eq!(gpu.concurrency_ladder(), [1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(gpu.long_context_ladder(), [32768, 131072, 262016]);
+        let cfg = SectorRunConfig::default_for(gpu, "http://localhost", "google/gemma-4-31B-it");
+        assert_eq!(cfg.active_weight_gb, 30.719304944);
+        assert!(prose_sha256().is_none());
+        set_prose("A short passage from the factory\n".repeat(40000)).unwrap();
+        assert_eq!(prose_sha256().unwrap().len(), 64);
+        let mut rng = DeterministicRng::from_domain(51, "test", 0);
+        let (long, _) = make_needle_prompt(&mut rng, 32768, "UNIQUE-TEST");
+        assert_eq!(long.matches("UNIQUE-TEST").count(), 1);
+        assert!(long.matches("factory").count() > 3000);
+        let peer = SectorRunConfig::default_for(
+            GpuProfile::A100,
+            "http://localhost",
+            "google/gemma-4-31B-it",
+        );
+        let a = speculative_request(&cfg, 0);
+        assert_eq!(a, speculative_request(&cfg, 0));
+        assert_ne!(a, speculative_request(&cfg, 1));
+        assert!(
+            a["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("factory")
+        );
+        let first = extraction_request(&cfg, 0);
+        let second = extraction_request(&cfg, 1);
+        assert_ne!(first["messages"], second["messages"]);
+        assert_eq!(speculative_request(&cfg, 1), speculative_request(&peer, 1));
+        assert_eq!(second, extraction_request(&peer, 1));
+        assert_eq!(first["response_format"], second["response_format"]);
+        assert_eq!(first["max_completion_tokens"], 64);
+    }
 }

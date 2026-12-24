@@ -35,6 +35,36 @@ def parse(lines):
 
 
 class Natural(unittest.TestCase):
+    def test_gemma_sizing_uses_actual_model_template_and_native_budget(self):
+        class Gemma:
+            def apply_chat_template(self, messages, *, add_generation_prompt, return_dict, enable_thinking, sanitize_control_tokens):
+                assert add_generation_prompt and not return_dict and sanitize_control_tokens
+                return [3] * ((31 if enable_thinking else 15) + len(messages[0]["content"].strip()))
+
+            def encode(self, text, *, add_special_tokens):
+                assert not add_special_tokens
+                return list(text)
+
+            def decode(self, ids, *, skip_special_tokens):
+                assert not skip_special_tokens
+                return "".join(ids)
+
+        enc = n.GemmaTokenizer(Gemma())
+        self.assertEqual(enc.size(" Question  ", "low"), 23)
+        self.assertEqual(n.overhead(enc, "low"), 15)
+        self.assertEqual(n.overhead(enc, "medium"), 31)
+        self.assertEqual(enc.decode(enc.encode_ordinary("é/苹"), errors="ignore"), "é/苹")
+        self.assertEqual(n.context_grid(enc), (32768, 131072, 262016))
+        self.assertEqual(n.context_grid(Characters()), n.CONTEXTS)
+        q = n.needle(enc, list("abcdefghijklmnopqrst"*150), 2048, 735, .5)
+        self.assertEqual(len(q.text)+31, 2048)
+        self.assertEqual(q.effort, "medium")
+        direct = n.needle(enc, list("abcdefghijklmnopqrst"*150), 2048, 735, .5, effort="low")
+        self.assertEqual(enc.size(direct.text, direct.effort), 2048)
+        self.assertEqual(direct.exact, q.exact)
+        self.assertEqual(direct.body("example")["reasoning_effort"], "low")
+        self.assertEqual(q.limit, direct.limit)
+
     def test_stream_times_exclude_role_and_usage_frames(self):
         content, row = parse(stream())
         self.assertEqual(content, "finished")

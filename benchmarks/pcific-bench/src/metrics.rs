@@ -619,6 +619,26 @@ pub struct PowerAttribution {
     pub tenant_joule_shares: Vec<f64>,
 }
 
+pub fn power_from_counters(
+    start_mj: Option<u64>,
+    end_mj: Option<u64>,
+    elapsed_secs: f64,
+    validated_tokens: u64,
+) -> Option<PowerAttribution> {
+    let delta = end_mj?.checked_sub(start_mj?)?;
+    if delta == 0 || validated_tokens == 0 {
+        return None;
+    }
+    Some(compute_power_attribution(
+        &CostModel::default(),
+        PowerSource::GpuNvmlOnly,
+        delta as f64 / 1000.,
+        elapsed_secs,
+        validated_tokens,
+        &[validated_tokens],
+    ))
+}
+
 pub fn compute_power_attribution(
     cost: &CostModel,
     power_source: PowerSource,

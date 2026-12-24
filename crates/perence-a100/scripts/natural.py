@@ -28,7 +28,33 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class GemmaTokenizer:
+    def __init__(self, tok):
+        self.tok = tok
+
+    def encode_ordinary(self, text):
+        return self.tok.encode(text, add_special_tokens=False)
+
+    def decode(self, ids, **kwargs):
+        return self.tok.decode(ids, skip_special_tokens=False)
+
+    def size(self, text, effort):
+        ids = self.tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True,
+                                           return_dict=False, enable_thinking=effort == "medium",
+                                           sanitize_control_tokens=True)
+        return len(ids)
+
+
+def context_grid(enc):
+    return (32768, 131072, 262016) if isinstance(enc, GemmaTokenizer) else CONTEXTS
+
+
 def tokenizer(folder):
+    config = folder / "config.json"
+    if config.is_file() and json.loads(config.read_text()).get("model_type") == "gemma4":
+        from transformers import AutoTokenizer
+        return GemmaTokenizer(AutoTokenizer.from_pretrained(folder, local_files_only=True))
+
     import tiktoken
     ranks = {base64.b64decode(token): int(rank)
              for token, rank in (line.split() for line in (folder / "tiktoken.model").read_bytes().splitlines() if line)}
@@ -40,6 +66,8 @@ def tokenizer(folder):
 
 
 def overhead(enc, effort):
+    if isinstance(enc, GemmaTokenizer):
+        return enc.size("", effort)
     label = {"low": "low", "medium": "high", "none": "off"}[effort]
     parts = ("system\n", f"Reasoning effort is set to {label}.", "\n", "user\n", "\n", "assistant\n")
     return 6 + (effort == "none") + sum(len(enc.encode_ordinary(s)) for s in parts)
@@ -99,7 +127,7 @@ class Case:
         return req
 
 
-def needle(enc, ids, size, seed, depth):
+def needle(enc, ids, size, seed, depth, effort="medium"):
     if len(ids) < size:
         raise ValueError("not enough unused source tokens")
     rng = random.Random(f"{seed}/{size}")
@@ -108,7 +136,7 @@ def needle(enc, ids, size, seed, depth):
     intro = f"{project} has a release note inside this source archive. Find the tracking code.\n\n"
     note = f"\n\nRelease note for {project}. The shipment tracking code is {answer}.\n\n"
     question = f"\n\nEnd of archive. What is the tracking code of {project}? Answer with the code only."
-    target = size - overhead(enc, "medium")
+    target = size - overhead(enc, effort)
     count = target - len(enc.encode_ordinary(intro + note + question))
     cut = int(count * depth)
     for start in range(16):
@@ -117,7 +145,7 @@ def needle(enc, ids, size, seed, depth):
                     + enc.decode(ids[cut:start+count], errors="ignore") + question)
             missing = target - len(enc.encode_ordinary(text))
             if not missing and text.count(answer) == 1:
-                return Case(text, effort="medium", size=size, exact=answer)
+                return Case(text, effort=effort, size=size, exact=answer)
             count += missing
         cut += 17
     raise ValueError(f"cannot produce exact {size}-token prompt")
@@ -341,9 +369,10 @@ def summary(rows):
     return stats
 
 
-def waves(texts, enc, seed, groups, levels, contexts, book=None):
+def waves(texts, enc, seed, groups, levels, contexts, book=None, needle_effort="medium"):
     def sized(text, **opts):
-        return Case(text, size=len(enc.encode_ordinary(text))+overhead(enc, "low"), **opts)
+        size = enc.size(text, "low") if isinstance(enc, GemmaTokenizer) else len(enc.encode_ordinary(text))+overhead(enc, "low")
+        return Case(text, size=size, **opts)
 
     if "single" in groups or "concurrency" in groups:
         items = prompts(texts, seed)
@@ -357,7 +386,7 @@ def waves(texts, enc, seed, groups, levels, contexts, book=None):
     if "mixed" in groups or "needles" in groups:
         source = enc.encode_ordinary(book)
     if "mixed" in groups:
-        pos = sum(CONTEXTS)
+        pos = sum(context_grid(enc))
         if len(source) < pos + 8192:
             raise ValueError("source corpus too short for disjoint mixed workload")
         long = enc.decode(source[pos:pos+8192], errors="ignore")
@@ -391,9 +420,9 @@ def waves(texts, enc, seed, groups, levels, contexts, book=None):
         )]
     if "needles" in groups:
         offset = 0
-        for size, depth in zip(CONTEXTS, DEPTHS):
+        for size, depth in zip(context_grid(enc), DEPTHS):
             if size in contexts:
-                yield f"needles.{size}", [needle(enc, source[offset:offset+size], size, seed, depth)]
+                yield f"needles.{size}", [needle(enc, source[offset:offset+size], size, seed, depth, needle_effort)]
             offset += size
 
 
@@ -488,11 +517,12 @@ def main(argv=None):
     p.add_argument("--tokenizer", type=Path)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, default=20270419)
+    p.add_argument("--needle-effort", choices=("none", "low", "medium"), default="medium")
     p.add_argument("--budget", type=int, help="Override the token limit and require complete answers")
     p.add_argument("--reference", type=Path, help="Output of the direct server's --groups spec pass")
     p.add_argument("--groups", nargs="+", choices=GROUPS, default=GROUPS)
     p.add_argument("--levels", nargs="+", type=int, choices=LEVELS, default=LEVELS)
-    p.add_argument("--contexts", nargs="+", type=int, choices=CONTEXTS, default=CONTEXTS)
+    p.add_argument("--contexts", nargs="+", type=int, choices=(*CONTEXTS, 262016))
     args = p.parse_args(argv)
     if args.budget is not None and args.budget <= 0:
         p.error("the completion budget must be positive")
@@ -502,6 +532,10 @@ def main(argv=None):
             p.error("--tokenizer is required for exact prompt lengths")
         texts = sources()
         enc = tokenizer(args.tokenizer)
+    if args.contexts is None:
+        args.contexts = context_grid(enc)
+    elif not set(args.contexts) <= set(context_grid(enc)):
+        p.error("unsupported context size for this model")
     book = archive(texts) if set(args.groups) & {"needles", "mixed"} else None
     if args.reference:
         for line in args.reference.read_text().splitlines():
@@ -511,13 +545,13 @@ def main(argv=None):
     failed = False
     with args.out.open("x") as out:
         manifest = dict(suite="natural", budget=args.budget, seed=args.seed, model=args.model, groups=args.groups, levels=args.levels,
-                        contexts=args.contexts, depths=dict(zip(CONTEXTS, DEPTHS)), temperature=0., script=digest(Path(__file__).read_bytes()),
+                        contexts=args.contexts, needle_effort=args.needle_effort, depths=dict(zip(context_grid(enc), DEPTHS)), temperature=0., script=digest(Path(__file__).read_bytes()),
                         corpus=digest("\n\n".join(texts).encode()) if texts else None, source_files=len(texts),
                         archive=digest(book.encode()) if book else None, dedup_lines=WINDOW if book else None,
-                        tokenizer=digest((args.tokenizer/"tiktoken.model").read_bytes()) if enc else None,
+                        tokenizer=digest((args.tokenizer/("tokenizer.json" if isinstance(enc, GemmaTokenizer) else "tiktoken.model")).read_bytes()) if enc else None,
                         reference=digest(args.reference.read_bytes()) if args.reference else None)
         print(json.dumps(manifest), file=out, flush=True)
-        for label, cases in waves(texts, enc, args.seed, args.groups, args.levels, args.contexts, book):
+        for label, cases in waves(texts, enc, args.seed, args.groups, args.levels, args.contexts, book, args.needle_effort):
             if args.budget:
                 for case in cases:
                     case.limit = args.budget

@@ -803,6 +803,8 @@ pub fn build_execution_plan(
     about = "Clean-room OpenAI-compatible HTTP/SSE & Realtime WebSocket inference benchmark"
 )]
 pub struct Cli {
+    #[arg(long, global = true)]
+    pub prose_file: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -1049,6 +1051,8 @@ pub struct SectorsCliArgs {
     pub plain_base_url: Option<String>,
     #[arg(long)]
     pub plain_json_base_url: Option<String>,
+    #[arg(long)]
+    pub coding_file: Option<PathBuf>,
     #[arg(long, default_value_t = 4096)]
     pub coding_prefix_tokens: usize,
     #[arg(long, default_value_t = 8)]
@@ -1081,6 +1085,9 @@ pub struct SectorsCliArgs {
 
 pub async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(path) = cli.prose_file {
+        crate::workloads::set_prose(std::fs::read_to_string(path)?)?;
+    }
     match cli.command {
         Command::Plan {
             profile,
@@ -1377,6 +1384,7 @@ pub async fn run_cli() -> Result<()> {
             cfg.ready_timeout_secs = args.ready_timeout_secs;
             cfg.plain_base_url = args.plain_base_url;
             cfg.plain_json_base_url = args.plain_json_base_url;
+            cfg.coding_file = args.coding_file;
             cfg.coding_prefix_tokens = args.coding_prefix_tokens;
             cfg.coding_turns = args.coding_turns;
             cfg.c1_runs = args.c1_runs;

@@ -4,11 +4,11 @@ use crate::adapter::{
 };
 use crate::config::{
     h1_prefix_lengths, h3_concurrency_ladder, parse_reasoning_effort_override, CategoryId,
-    CostModel, Lane, PowerSource, Profile, ReasoningEffort,
+    Lane, Profile, ReasoningEffort,
 };
 use crate::metrics::{
-    append_ledger_entry_with_all_digests, compute_power_attribution, empirical_quantile,
-    normalized_jain_index, sha256_file_hex, ArtifactDigests, PowerAttribution, RequestOutcome,
+    append_ledger_entry_with_all_digests, empirical_quantile, normalized_jain_index,
+    power_from_counters, sha256_file_hex, ArtifactDigests, PowerAttribution, RequestOutcome,
     RequestRecord, WaveSummary,
 };
 use crate::parity::{
@@ -1988,21 +1988,12 @@ pub async fn execute_run(cfg: &RunConfig) -> Result<PathBuf> {
                 .unwrap_or(r.content_tokens_client) as u64
         })
         .sum();
-    let (power_source, total_energy_j) = match (
+    let power_attribution = power_from_counters(
         nvml_start_mj,
         nvml_end.as_ref().and_then(|s| s.total_energy_mj),
-    ) {
-        (Some(s), Some(e)) if e >= s => (PowerSource::GpuNvmlOnly, ((e - s) as f64) / 1000.0),
-        _ => (PowerSource::TdpEstimated, 120.0 * elapsed_s),
-    };
-    let power_attribution = Some(compute_power_attribution(
-        &CostModel::default(),
-        power_source,
-        total_energy_j,
         elapsed_s,
-        validated_tokens.max(1),
-        &[validated_tokens.max(1)],
-    ));
+        validated_tokens,
+    );
 
     let aggregate_output_tok_s = (validated_tokens as f64) / elapsed_s;
     let (rich_telemetry_samples, ecu_events, thermal_summary) = telemetry_monitor

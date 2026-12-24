@@ -15,6 +15,7 @@ Runs >=3 repeats per point and reports median + min..max spread across:
 
 import base64
 import concurrent.futures
+import hashlib
 import http.client
 import json
 import os
@@ -123,7 +124,16 @@ def post_sse(base_url, payload, timeout=240):
     }
 
 
+CORPUS = None
+
+
+def prompt(tag, default):
+    return default if CORPUS is None else CORPUS[tag]
+
+
 def make_text_approx_tokens(target_tokens, tag):
+    if CORPUS is not None:
+        return CORPUS[tag]
     # ~16 tokens per sentence
     n = max(1, target_tokens // 16)
     return " ".join(
@@ -198,6 +208,13 @@ def cancel_request_after_ms(base_url, payload, abort_ms):
 
 
 def main():
+    global CORPUS
+    if len(sys.argv) > 6:
+        with open(sys.argv[6], "rb") as f:
+            source = f.read()
+        CORPUS = json.loads(source)
+        if not isinstance(CORPUS, dict) or not all(isinstance(v, str) and v.strip() for v in CORPUS.values()):
+            raise ValueError("invalid Stage 3 prompts")
     base_url = sys.argv[1].rstrip("/")
     model = sys.argv[2]
     label = sys.argv[3]
@@ -219,6 +236,9 @@ def main():
 
     out = {"label": label, "base_url": base_url, "model": model, "gpu_start": gpu_snapshot()}
 
+    if CORPUS is not None:
+        out["prompt_source_sha256"] = hashlib.sha256(source).hexdigest()
+
     # 1. TTFT ladder (128, 1024, 4096, 16384 tokens x 3 repeats, unique tag per rep to avoid prefix cache)
     print("--- [1/9] TTFT Ladder (128, 1024, 4096, 16384 tok x 3 reps) ---", flush=True)
     ttft_res = {}
@@ -226,7 +246,10 @@ def main():
         vals = []
         ptoks = []
         for rep in range(3):
-            txt = make_text_approx_tokens(depth, f"ttft-{depth}-r{rep}-{int(time.time()*1000)%100000}")
+            tag = f"ttft-{depth}-r{rep}"
+            if CORPUS is None:
+                tag += f"-{int(time.time()*1000)%100000}"
+            txt = make_text_approx_tokens(depth, tag)
             r = post_sse(
                 base_url,
                 {
@@ -299,7 +322,7 @@ def main():
             reqs = [
                 {
                     "model": model,
-                    "messages": [{"role": "user", "content": f"[lad-c{c}-r{rep}-i{i}] " + base_prompts[i % 8]}],
+                    "messages": [{"role": "user", "content": prompt(f"lad-c{c}-r{rep}-i{i}", f"[lad-c{c}-r{rep}-i{i}] " + base_prompts[i % 8])}],
                     "max_tokens": 128,
                     "temperature": 0.2,
                     "seed": 2000 + rep * 100 + i,
@@ -339,7 +362,7 @@ def main():
         def run_short():
             return post_sse(base_url, {
                 "model": model, "temperature": 0.0, "seed": 42 + rep, "max_tokens": 220, "reasoning_effort": "none",
-                "messages": [{"role": "user", "content": f"[mix-s-{rep}] Write a 200-word technical explanation of how SSD page caches interact with unified memory."}],
+                "messages": [{"role": "user", "content": prompt(f"mix-s-{rep}", f"[mix-s-{rep}] Write a 200-word technical explanation of how SSD page caches interact with unified memory.")}],
             })
         def run_long():
             time.sleep(0.35)
@@ -369,15 +392,15 @@ def main():
         jobs = []
         # Wave 1 (t=0): 4 short + 2 medium (1K); Wave 2 (t=0.4s): 4 short + 2 long (3K); Wave 3 (t=0.9s): 4 short
         for i in range(4):
-            jobs.append((0.0, {"model": model, "max_tokens": 96, "temperature": 0.2, "seed": 300+rep*50+i, "reasoning_effort": "none", "messages": [{"role": "user", "content": f"[b1s-{rep}-{i}] " + base_prompts[i]}]}))
+            jobs.append((0.0, {"model": model, "max_tokens": 96, "temperature": 0.2, "seed": 300+rep*50+i, "reasoning_effort": "none", "messages": [{"role": "user", "content": prompt(f"b1s-{rep}-{i}", f"[b1s-{rep}-{i}] " + base_prompts[i])}]}))
         for i in range(2):
             jobs.append((0.0, {"model": model, "max_tokens": 96, "temperature": 0.2, "seed": 310+rep*50+i, "reasoning_effort": "none", "messages": [{"role": "user", "content": make_text_approx_tokens(1024, f"b1m-{rep}-{i}") + "\nSummarize in 3 sentences."}]}))
         for i in range(4):
-            jobs.append((0.4, {"model": model, "max_tokens": 96, "temperature": 0.2, "seed": 320+rep*50+i, "reasoning_effort": "none", "messages": [{"role": "user", "content": f"[b2s-{rep}-{i}] " + base_prompts[i+4]}]}))
+            jobs.append((0.4, {"model": model, "max_tokens": 96, "temperature": 0.2, "seed": 320+rep*50+i, "reasoning_effort": "none", "messages": [{"role": "user", "content": prompt(f"b2s-{rep}-{i}", f"[b2s-{rep}-{i}] " + base_prompts[i+4])}]}))
         for i in range(2):
             jobs.append((0.4, {"model": model, "max_tokens": 64, "temperature": 0.2, "seed": 330+rep*50+i, "reasoning_effort": "none", "messages": [{"role": "user", "content": make_text_approx_tokens(3072, f"b2l-{rep}-{i}") + "\nList the final 3 clause numbers."}]}))
         for i in range(4):
-            jobs.append((0.9, {"model": model, "max_tokens": 96, "temperature": 0.2, "seed": 340+rep*50+i, "reasoning_effort": "none", "messages": [{"role": "user", "content": f"[b3s-{rep}-{i}] " + base_prompts[i]}]}))
+            jobs.append((0.9, {"model": model, "max_tokens": 96, "temperature": 0.2, "seed": 340+rep*50+i, "reasoning_effort": "none", "messages": [{"role": "user", "content": prompt(f"b3s-{rep}-{i}", f"[b3s-{rep}-{i}] " + base_prompts[i])}]}))
         def run_delayed(item):
             delay, p = item
             if delay > 0:
@@ -457,7 +480,7 @@ def main():
             reqs = [{
                 "model": model, "temperature": 0.2, "seed": 6000 + rep * 100 + i,
                 "max_tokens": 384, "reasoning_effort": "low", "response_format": schema,
-                "messages": [{"role": "user", "content": f"Audit order ORD-{6000+rep*100+i} for ${100+i*17}.50 from verified buyer #{i}."}],
+                "messages": [{"role": "user", "content": prompt(f"audit-{c}-{rep}-{i}", f"Audit order ORD-{6000+rep*100+i} for ${100+i*17}.50 from verified buyer #{i}.")}],
             } for i in range(c)]
             t0 = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
@@ -514,7 +537,7 @@ def main():
             reqs = [{
                 "model": model, "temperature": 0.0, "seed": 7000 + rep * 100 + i,
                 "max_tokens": 256, "reasoning_effort": "low", "tools": tools,
-                "messages": [{"role": "user", "content": f"Please issue a $45.00 refund (4500 cents) for order ORD-{7000+rep*100+i} due to damaged packaging."}],
+                "messages": [{"role": "user", "content": prompt(f"refund-{c}-{rep}-{i}", f"Please issue a $45.00 refund (4500 cents) for order ORD-{7000+rep*100+i} due to damaged packaging.")}],
             } for i in range(c)]
             t0 = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
@@ -547,7 +570,7 @@ def main():
         }, abort_ms=150)
         probe = post_sse(base_url, {
             "model": model, "max_tokens": 16, "temperature": 0.0, "reasoning_effort": "none",
-            "messages": [{"role": "user", "content": f"[post-cancel-pf-{rep}] Reply with OK."}],
+            "messages": [{"role": "user", "content": prompt(f"post-cancel-pf-{rep}", f"[post-cancel-pf-{rep}] Reply with OK.")}],
         })
         pf_rec_ms.append(probe["ttft_ms"])
 
@@ -556,7 +579,7 @@ def main():
         conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=60)
         body = json.dumps({
             "model": model, "stream": True, "max_tokens": 256, "temperature": 0.0, "reasoning_effort": "none",
-            "messages": [{"role": "user", "content": f"[cancel-dec-{rep}] Write a long essay on distributed consensus algorithms."}],
+            "messages": [{"role": "user", "content": prompt(f"cancel-dec-{rep}", f"[cancel-dec-{rep}] Write a long essay on distributed consensus algorithms.")}],
         }).encode()
         conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
@@ -569,7 +592,7 @@ def main():
         conn.close()
         probe2 = post_sse(base_url, {
             "model": model, "max_tokens": 16, "temperature": 0.0, "reasoning_effort": "none",
-            "messages": [{"role": "user", "content": f"[post-cancel-dec-{rep}] Reply with OK."}],
+            "messages": [{"role": "user", "content": prompt(f"post-cancel-dec-{rep}", f"[post-cancel-dec-{rep}] Reply with OK.")}],
         })
         dec_rec_ms.append(probe2["ttft_ms"])
     out["cancellations"] = {
@@ -605,6 +628,8 @@ def main():
         while time.perf_counter() < soak_end:
             local_idx += 1
             p_txt = base_prompts[(wid + local_idx) % 8]
+            if local_idx % 5:
+                p_txt = prompt(f"soak-w{wid}-{local_idx}", p_txt)
             if local_idx % 5 == 0:
                 p_txt = make_text_approx_tokens(1024, f"soak-w{wid}-{local_idx}") + "\nSummarize in 2 sentences."
             try:

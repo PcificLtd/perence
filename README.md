@@ -204,7 +204,7 @@ We tested the [H100 engine](https://github.com/PcificLtd/perence/pull/25) on top
 
 ### 6. Gemma 4 on Google TPU v6e
 
-One [Trillium chip](https://docs.cloud.google.com/tpu/docs/v6e) ran the full [Gemma 4 31B model](https://github.com/PcificLtd/perence/pull/26). Across five independent questions, median generation was **109.25 tokens per second** and the first words appeared after **55 milliseconds**. All 154 requests finished within the output limit. Across 64 simultaneous long replies, the chip generated **367.52 tokens per second** with a median wait of 42.4 seconds to start.
+One [Trillium chip](https://docs.cloud.google.com/tpu/docs/v6e) ran the full [Gemma 4 31B model](https://github.com/PcificLtd/perence/pull/26). Across five independent questions, median generation was **109.25 tokens per second** and median time to first token was **55 milliseconds**. All 154 requests finished within the output limit. Across 64 simultaneous long replies, the chip generated **367.52 tokens per second** with a median wait of 42.4 seconds to start.
 
 ---
 

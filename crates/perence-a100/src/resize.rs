@@ -79,6 +79,21 @@ impl Drop for Frame {
     }
 }
 
+pub fn batches(frames: &[Frame], hopper: bool) -> impl Iterator<Item = &[Frame]> {
+    frames
+        .chunk_by(|a, b| a.grid_thw == b.grid_thw)
+        .flat_map(move |group| {
+            let (_, h, w) = group[0].grid_thw;
+            let patches = h.saturating_mul(w);
+            let count = if hopper && (128..=1024).contains(&patches) {
+                (2048 / patches).min(4)
+            } else {
+                1
+            };
+            group.chunks(count)
+        })
+}
+
 pub fn prepare(bytes: &[u8]) -> Result<Frame> {
     let mut rgb = image::load_from_memory(bytes)?.into_rgb8();
     let (w, h) = rgb.dimensions();

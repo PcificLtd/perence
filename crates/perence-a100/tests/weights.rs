@@ -369,3 +369,57 @@ fn upload_reads_the_validated_file_after_path_replacement() {
     file.read_exact_at(&mut bytes, offset as u64).unwrap();
     assert_eq!(bytes, image.data());
 }
+
+#[test]
+fn hopper_rows_use_native_e4m3_from_original_bf16_and_reject_integer_images() {
+    use perence_a100::weights::Format;
+    let f = Fixture::new();
+    let path = f.0.join("hopper.h8");
+    Format::Fp8
+        .pack(&f.0.join("model"), &f.0.join("draft"), &path)
+        .unwrap();
+    assert!(Image::open(&path).is_err());
+    let image = Format::Fp8.open(&path).unwrap();
+    image.verify().unwrap();
+    assert_eq!(image.tensor(GU).unwrap().kind, Kind::E4M3);
+    assert_eq!(image.tensor("lm_head.weight").unwrap().kind, Kind::E4M3);
+    assert_eq!(
+        image
+            .tensor("model.language_model.layers.0.mlp.gate.weight")
+            .unwrap()
+            .kind,
+        Kind::BF16
+    );
+    assert_eq!(
+        image
+            .tensor("draft.layers.0.self_attn.q_proj.weight")
+            .unwrap()
+            .kind,
+        Kind::BF16
+    );
+    assert_eq!(image.tensor(PLE_TABLE).unwrap().kind, Kind::BF16);
+    let s: &[f32] = bytemuck::cast_slice(data(&image, &format!("{GU}.scale")));
+    assert_eq!(s, [127. / 448., 1., 254. / 448., 0.5 / 448.]);
+    let q = data(&image, GU);
+    assert_eq!(&q[..8], &[0xfe, 0xd1, 0xcb, 0x3e, 0x4b, 0x51, 0x54, 0x7e]);
+    assert_eq!(&q[8..16], &[0, 0, 0, 128, 0, 0, 0, 0]);
+    assert_eq!(&q[..8], &q[16..24]);
+    let audit = image.audit(&f.0.join("model"), &f.0.join("draft")).unwrap();
+    assert!(audit["total"]["normalized_rmse"].as_f64().unwrap() < 0.04);
+    f.pack();
+    assert!(Format::Fp8.open(&f.file()).is_err());
+}
+
+#[test]
+fn cache_precision_is_explicit_and_four_bit_is_never_valid() {
+    use perence_a100::weights::Format;
+    use qwen4_core::KvCacheDType::{BF16, FP8E4M3};
+    assert_eq!(Format::Fp8.cache(None).unwrap(), FP8E4M3);
+    assert_eq!(Format::Fp8.cache(Some("fp8")).unwrap(), FP8E4M3);
+    assert_eq!(Format::Fp8.cache(Some("bf16")).unwrap(), BF16);
+    assert_eq!(Format::Int8.cache(None).unwrap(), BF16);
+    assert!(Format::Int8.cache(Some("fp8")).is_err());
+    for invalid in ["nvfp4", "fp4", "int8", "e5m2", ""] {
+        assert!(Format::Fp8.cache(Some(invalid)).is_err());
+    }
+}

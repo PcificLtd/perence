@@ -18,8 +18,7 @@
 #include "attention.cuh"
 #include "block.cuh"
 #include "hyper.cuh"
-#include "linear.cuh"
-#include "experts.cuh"
+#include "target.cuh"
 
 inline void check(cudaError_t rc) {
     if (rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
@@ -83,8 +82,15 @@ struct Device {
         return p;
     }
 
+#ifdef PERENCE_HOPPER
+    static constexpr size_t upload_step=1536u<<10;
+    static constexpr int upload_lanes=10;
+    static constexpr unsigned host_flags=cudaHostAllocWriteCombined;
+#else
     static constexpr size_t upload_step=4ull<<20;
     static constexpr int upload_lanes=4;
+    static constexpr unsigned host_flags=cudaHostAllocDefault;
+#endif
     static constexpr size_t staging_bytes=2*upload_lanes*upload_step;
 
     template<class Read>
@@ -110,7 +116,7 @@ struct Device {
             throw std::invalid_argument("invalid weight image range");
         weights=alloc<uint8_t>(bytes);
         uint8_t *staging=nullptr;
-        check(cudaMallocHost(&staging,staging_bytes));
+        check(cudaHostAlloc(&staging,staging_bytes,host_flags));
         std::thread threads[upload_lanes];
         std::exception_ptr errors[upload_lanes+1];
         std::atomic<size_t> cursor{0};
@@ -150,13 +156,26 @@ struct Device {
         check(rc);
     }
 
+    void init_math() {
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        check(cublasCreate(&handle));
+        check(cublasSetStream(handle,stream));
+        check(cublasSetWorkspace(handle,alloc<uint8_t>(32<<20),32<<20));
+    }
+
     template<class Setup>
     void init(int fd,size_t offset,size_t bytes,const Entry *entries,int count,int n,int pages,int m,Setup setup) {
         cudaDeviceProp props;
         check(cudaGetDeviceProperties(&props,0));
+#ifdef PERENCE_HOPPER
+        if(props.major!=9 || props.minor!=0 || props.multiProcessorCount!=132 ||
+           props.totalGlobalMem<(78ull<<30) || !strstr(props.name,"H100 80GB HBM3"))
+            throw std::runtime_error("requires an entire H100 SXM 80GB HBM3");
+#else
         if(props.major!=8 || props.minor!=0 || props.multiProcessorCount!=108 ||
            props.totalGlobalMem<(78ull<<30) || !strstr(props.name,"A100-SXM4-80GB"))
             throw std::runtime_error("requires an entire A100-SXM4-80GB");
+#endif
         slots=n;
         capacity=pages*256;
         chunk=m;
@@ -167,11 +186,8 @@ struct Device {
             entry.name=nullptr;
             if(!tensors.emplace(v.name,entry).second) throw std::runtime_error("duplicate tensor");
         }
-        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
         upload(fd,offset,bytes,[&] {
-            check(cublasCreate(&handle));
-            check(cublasSetStream(handle,stream));
-            check(cublasSetWorkspace(handle,alloc<uint8_t>(32<<20),32<<20));
+            init_math();
             bf_input=alloc<BF>(size_t(m)*10240);
             xq=alloc<int8_t>(size_t(m)*8192);
             xs=alloc<float>(m);
@@ -191,7 +207,7 @@ struct Device {
     }
 
     Matrix matrix(const std::string &name,int n,int k) const {
-        return {reinterpret_cast<const int8_t*>(get(name,0,size_t(n)*k,k)),
+        return {reinterpret_cast<const int8_t*>(get(name,q4::weight_kind,size_t(n)*k,k)),
                 reinterpret_cast<const float*>(get(name+".scale",2,4ull*n)),n,k};
     }
 
@@ -257,6 +273,7 @@ struct Device {
     }
 
     void linear(const float *x,const Matrix &w,float *y,int m) {
-        check(a100_linear(stream,x,w.w,w.scale,y,m,w.n,w.k,xq,xs,nullptr));
+        check(q4::quantize(stream,x,xq,xs,m,w.k));
+        check(q4::linear_q(stream,xq,xs,w.w,w.scale,y,m,w.n,w.k));
     }
 };

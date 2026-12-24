@@ -141,6 +141,14 @@ static_assert(std::is_same_v<decltype(A100Draft::norm),BF*>);
 static_assert(std::is_same_v<decltype(A100Draft::residual),BF*>);
 static_assert(std::is_same_v<decltype(A100Draft::block),BF*>);
 
+static int8_t head_weight(int value) {
+#ifdef PERENCE_HOPPER
+    return int8_t(__nv_fp8_e4m3(float(value)).__x);
+#else
+    return int8_t(value);
+#endif
+}
+
 static void mapped_head(TestDevice &d,A100Draft draft,Row *anchors,int8_t *head) {
     constexpr int prefix=65536,count=prefix+276;
     std::vector<int> labels(count);
@@ -150,8 +158,8 @@ static void mapped_head(TestDevice &d,A100Draft draft,Row *anchors,int8_t *head)
     check(draft.set_shortlist(d,labels.data(),count));
     REQUIRE(d.memory.size()==before+1);
     int ids[]={labels.back(),labels[prefix+144],labels[prefix]};
-    for(int id:ids) put(head+id*2048,std::vector<int8_t>{63});
-    put(head+(prefix+3)*2048,std::vector<int8_t>{127});
+    for(int id:ids) put(head+id*2048,std::vector<int8_t>{head_weight(63)});
+    put(head+(prefix+3)*2048,std::vector<int8_t>{head_weight(127)});
     for(int batch:{1,2,9,64}) for(int steps:{1,7}) {
         int m=batch*steps;
         check(draft.propose(d,anchors,batch,steps,nullptr,nullptr,true));
@@ -219,7 +227,7 @@ static void full(TestDevice &d) {
     put(taps,std::vector<BF>{BF(1.f)});
     put(taps+10240,std::vector<BF>{BF(-1.f)});
     put(scales,std::vector<float>(248320,1.f/128.f));
-    for (int j=0;j<16;++j) put(head+2048*j,std::vector<int8_t>{int8_t(16-j)});
+    for (int j=0;j<16;++j) put(head+2048*j,std::vector<int8_t>{head_weight(16-j)});
     put(temperatures,std::vector<float>{0.f,1.f});
     put(uniforms,std::vector<float>(14,.875f));
     REQUIRE(draft.ingest(d,rows,taps,0)==cudaErrorInvalidValue);
@@ -973,6 +981,13 @@ int main(int argc,char **argv) {
         ranking(d);
         full_ranking(d);
         full(d);
+#ifdef PERENCE_HOPPER
+        int blocks=0;
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,draft80::gate,256,0));
+        REQUIRE(blocks>=6);
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,draft80::wide_gate<2>,256,0));
+        REQUIRE(blocks>=6);
+#endif
     }
     return 0;
 }

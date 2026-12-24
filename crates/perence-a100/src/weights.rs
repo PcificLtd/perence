@@ -15,7 +15,63 @@ use qwen4_weights::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 8] = b"PRCA8I01";
+use qwen4_kernels::{FP8_E4M3_MAX, decode_fp8_e4m3, encode_fp8_e4m3};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Int8,
+    Fp8,
+}
+
+impl Format {
+    pub fn cache(self, name: Option<&str>) -> Result<qwen4_core::KvCacheDType> {
+        use qwen4_core::KvCacheDType::{BF16, FP8E4M3};
+        match (self, name) {
+            (Self::Fp8, None | Some("fp8")) => Ok(FP8E4M3),
+            (Self::Int8, None) | (_, Some("bf16")) => Ok(BF16),
+            _ => bail!("unsupported attention cache precision {name:?} for {self:?}"),
+        }
+    }
+
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Int8 => b"PRCA8I01",
+            Self::Fp8 => b"PRCH8F01",
+        }
+    }
+
+    fn matrix(self) -> Kind {
+        match self {
+            Self::Int8 => Kind::I8,
+            Self::Fp8 => Kind::E4M3,
+        }
+    }
+
+    fn scale(self, peak: f32) -> f32 {
+        if peak == 0.0 {
+            return 1.0;
+        }
+        match self {
+            Self::Int8 => peak / 127.0,
+            Self::Fp8 => (peak / FP8_E4M3_MAX).max(f32::from_bits(1)),
+        }
+    }
+
+    fn encode(self, x: f32) -> u8 {
+        match self {
+            Self::Int8 => x.round_ties_even().clamp(-127., 127.) as i8 as u8,
+            Self::Fp8 => encode_fp8_e4m3(x),
+        }
+    }
+
+    fn decode(self, value: u8) -> f32 {
+        match self {
+            Self::Int8 => f32::from(value as i8),
+            Self::Fp8 => decode_fp8_e4m3(value),
+        }
+    }
+}
+
 const DATA_START: usize = 2 << 20;
 const BLOCK: usize = 8 << 20;
 const SHARD_PREFIX: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
@@ -25,6 +81,7 @@ pub const PLE_TABLE: &str =
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     I8,
+    E4M3,
     BF16,
     F32,
     I64,
@@ -50,11 +107,12 @@ pub struct Image {
     file: File,
     mapping: Mmap,
     header: Header,
+    format: Format,
 }
 
 fn byte_size(shape: &[usize], kind: Kind) -> Result<usize> {
     let width: usize = match kind {
-        Kind::I8 => 1,
+        Kind::I8 | Kind::E4M3 => 1,
         Kind::BF16 => 2,
         Kind::F32 => 4,
         Kind::I64 => 8,
@@ -93,7 +151,7 @@ fn projection(name: &str) -> bool {
     )
 }
 
-fn validate(tensors: &Tensors, size: usize) -> Result<()> {
+fn validate(format: Format, tensors: &Tensors, size: usize) -> Result<()> {
     let mut ordered: Vec<_> = tensors.iter().collect();
     ordered.sort_unstable_by_key(|(_, t)| t.offset);
     let mut end = 0;
@@ -112,10 +170,14 @@ fn validate(tensors: &Tensors, size: usize) -> Result<()> {
             .context("image offset overflow")?;
         ensure!(end <= size, "truncated tensor {name}");
         ensure!(
-            projection(name) == (t.kind == Kind::I8),
+            if projection(name) {
+                t.kind == format.matrix()
+            } else {
+                !matches!(t.kind, Kind::I8 | Kind::E4M3)
+            },
             "unexpected precision for {name}"
         );
-        if t.kind == Kind::I8 {
+        if t.kind == format.matrix() {
             ensure!(t.shape.len() >= 2, "invalid matrix {name}");
             let scales = tensors
                 .get(&format!("{name}.scale"))
@@ -139,28 +201,40 @@ fn validate(tensors: &Tensors, size: usize) -> Result<()> {
     Ok(())
 }
 
-impl Image {
-    pub fn open(path: &Path) -> Result<Self> {
+impl Format {
+    pub fn open(self, path: &Path) -> Result<Image> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let mapping = unsafe { Mmap::map(&file)? };
         ensure!(
-            mapping.len() >= DATA_START && &mapping[..8] == MAGIC,
-            "invalid A100 image"
+            mapping.len() >= DATA_START && &mapping[..8] == self.magic(),
+            "invalid {self:?} image"
         );
         let len = usize::try_from(u64::from_le_bytes(mapping[8..16].try_into()?))?;
         ensure!(len <= DATA_START - 48, "invalid image header length");
         let json = &mapping[48..48 + len];
         ensure!(
             Sha256::digest(json)[..] == mapping[16..48],
-            "A100 header checksum mismatch"
+            "model header checksum mismatch"
         );
         let header: Header = serde_json::from_slice(json)?;
-        validate(&header.tensors, mapping.len() - DATA_START)?;
-        Ok(Self {
+        validate(self, &header.tensors, mapping.len() - DATA_START)?;
+        Ok(Image {
+            format: self,
             file,
             mapping,
             header,
         })
+    }
+}
+
+impl Image {
+    pub fn open(path: &Path) -> Result<Self> {
+        Format::Int8.open(path)
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.header.digest
     }
 
     pub fn source(&self) -> (&File, usize) {
@@ -184,7 +258,7 @@ impl Image {
     pub fn verify(&self) -> Result<()> {
         ensure!(
             payload_digest(self.data())? == self.header.digest,
-            "A100 payload checksum mismatch"
+            "model payload checksum mismatch"
         );
         Ok(())
     }
@@ -319,6 +393,7 @@ fn reserve(
 }
 
 fn plan<'a>(
+    format: Format,
     base: &'a SafetensorsIndex,
     draft: &'a SafetensorsIndex,
 ) -> Result<(Tensors, Vec<Part<'a>>, usize)> {
@@ -348,7 +423,7 @@ fn plan<'a>(
                 continue;
             }
             let kind = match meta.dtype {
-                DType::BF16 if projection(&name) => Kind::I8,
+                DType::BF16 if projection(&name) => format.matrix(),
                 DType::BF16 => Kind::BF16,
                 DType::I64 => Kind::I64,
                 _ => bail!(
@@ -379,7 +454,7 @@ fn plan<'a>(
     for s in &sources {
         reserve(&mut tensors, &mut size, &s.name, s.kind, s.shape.clone())?;
     }
-    for s in sources.iter().filter(|s| s.kind == Kind::I8) {
+    for s in sources.iter().filter(|s| s.kind == format.matrix()) {
         ensure!(s.shape.len() >= 2, "expected a matrix for {}", s.name);
         let k = s.shape[s.shape.len() - 1];
         ensure!(k <= BLOCK / 2, "row too wide in {}", s.name);
@@ -401,18 +476,18 @@ fn plan<'a>(
             PLE_HEAD_DIM,
         ],
     )?;
-    validate(&tensors, size)?;
+    validate(format, &tensors, size)?;
     let mut parts = Vec::new();
     for s in sources {
         let t = &tensors[&s.name];
-        if s.kind == Kind::I8 {
+        if s.kind == format.matrix() {
             let k = s.shape[s.shape.len() - 1];
             let scales = &tensors[&format!("{}.scale", s.name)];
             let rows = BLOCK / (2 * k);
             for (i, data) in s.data.chunks(rows * 2 * k).enumerate() {
                 parts.push(Part {
                     data,
-                    kind: Kind::I8,
+                    kind: s.kind,
                     offset: t.offset + i * rows * k,
                     quant: Some((k, scales.offset + i * rows * 4)),
                 });
@@ -447,7 +522,7 @@ fn peak(bits: &[u16]) -> Result<f32> {
     Ok(f32::from_bits((max as u32) << 16))
 }
 
-fn write_part(file: &File, part: &Part<'_>) -> Result<()> {
+fn write_part(format: Format, file: &File, part: &Part<'_>) -> Result<()> {
     let write =
         |offset: usize, bytes: &[u8]| file.write_all_at(bytes, (DATA_START + offset) as u64);
     if part.kind == Kind::I64 {
@@ -457,19 +532,17 @@ fn write_part(file: &File, part: &Part<'_>) -> Result<()> {
     let bits: &[u16] =
         bytemuck::try_cast_slice(part.data).map_err(|_| anyhow!("unaligned BF16 tensor"))?;
     if let Some((k, scale_offset)) = part.quant {
-        let mut values = vec![0_i8; bits.len()];
+        let mut values = vec![0_u8; bits.len()];
         let mut scales = Vec::with_capacity(bits.len() / k);
         for (row, out) in bits.chunks_exact(k).zip(values.chunks_exact_mut(k)) {
             let maximum = peak(row)?;
-            let scale = if maximum == 0. { 1. } else { maximum / 127. };
+            let scale = format.scale(maximum);
             scales.push(scale);
             for (x, y) in row.iter().zip(out) {
-                *y = (f32::from_bits((*x as u32) << 16) / scale)
-                    .round_ties_even()
-                    .clamp(-127., 127.) as i8;
+                *y = format.encode(f32::from_bits((*x as u32) << 16) / scale);
             }
         }
-        write(part.offset, bytemuck::cast_slice(&values))?;
+        write(part.offset, &values)?;
         write(scale_offset, bytemuck::cast_slice(&scales))?;
     } else {
         peak(bits)?;
@@ -479,56 +552,63 @@ fn write_part(file: &File, part: &Part<'_>) -> Result<()> {
 }
 
 pub fn pack(model: &Path, dflash: &Path, output: &Path) -> Result<()> {
-    let start = Instant::now();
-    let base = open_source(model)?;
-    let draft = open_source(dflash)?;
-    if output.try_exists()? {
-        let target = output.canonicalize()?;
-        for path in base.shard_paths().iter().chain(draft.shard_paths()) {
-            ensure!(
-                path.canonicalize()? != target,
-                "output would overwrite source {}",
-                path.display()
-            );
+    Format::Int8.pack(model, dflash, output)
+}
+
+impl Format {
+    pub fn pack(self, model: &Path, dflash: &Path, output: &Path) -> Result<()> {
+        let start = Instant::now();
+        let base = open_source(model)?;
+        let draft = open_source(dflash)?;
+        if output.try_exists()? {
+            let target = output.canonicalize()?;
+            for path in base.shard_paths().iter().chain(draft.shard_paths()) {
+                ensure!(
+                    path.canonicalize()? != target,
+                    "output would overwrite source {}",
+                    path.display()
+                );
+            }
         }
+        let (tensors, mut parts, size) = plan(self, &base, &draft)?;
+        eprintln!("packing {} tensors into {size} bytes", tensors.len());
+        let mut path = output.as_os_str().to_os_string();
+        path.push(format!(".{}.partial", std::process::id()));
+        let tmp = Path::new(&path);
+        let file = File::options()
+            .create_new(true)
+            .mode(0o600)
+            .read(true)
+            .write(true)
+            .open(tmp)?;
+        let result = (|| -> Result<()> {
+            file.set_len(size.checked_add(DATA_START).context("image too large")? as u64)?;
+            parallel(&mut parts, |_, part| {
+                write_part(self, &file, part)
+                    .with_context(|| format!("packing byte {}", part.offset))
+            })?;
+            eprintln!(
+                "packed in {:.3}s, computing payload checksum",
+                start.elapsed().as_secs_f64()
+            );
+            let mapping = unsafe { Mmap::map(&file)? };
+            let digest = payload_digest(&mapping[DATA_START..])?;
+            drop(mapping);
+            let json = serde_json::to_vec(&Header { tensors, digest })?;
+            ensure!(json.len() <= DATA_START - 48, "image metadata overflow");
+            file.write_all_at(self.magic(), 0)?;
+            file.write_all_at(&(json.len() as u64).to_le_bytes(), 8)?;
+            file.write_all_at(&Sha256::digest(&json), 16)?;
+            file.write_all_at(&json, 48)?;
+            file.sync_all()?;
+            fs::rename(tmp, output)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
     }
-    let (tensors, mut parts, size) = plan(&base, &draft)?;
-    eprintln!("packing {} tensors into {size} bytes", tensors.len());
-    let mut path = output.as_os_str().to_os_string();
-    path.push(format!(".{}.partial", std::process::id()));
-    let tmp = Path::new(&path);
-    let file = File::options()
-        .create_new(true)
-        .mode(0o600)
-        .read(true)
-        .write(true)
-        .open(tmp)?;
-    let result = (|| -> Result<()> {
-        file.set_len(size.checked_add(DATA_START).context("image too large")? as u64)?;
-        parallel(&mut parts, |_, part| {
-            write_part(&file, part).with_context(|| format!("packing byte {}", part.offset))
-        })?;
-        eprintln!(
-            "packed in {:.3}s, computing payload checksum",
-            start.elapsed().as_secs_f64()
-        );
-        let mapping = unsafe { Mmap::map(&file)? };
-        let digest = payload_digest(&mapping[DATA_START..])?;
-        drop(mapping);
-        let json = serde_json::to_vec(&Header { tensors, digest })?;
-        ensure!(json.len() <= DATA_START - 48, "image metadata overflow");
-        file.write_all_at(MAGIC, 0)?;
-        file.write_all_at(&(json.len() as u64).to_le_bytes(), 8)?;
-        file.write_all_at(&Sha256::digest(&json), 16)?;
-        file.write_all_at(&json, 48)?;
-        file.sync_all()?;
-        fs::rename(tmp, output)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
 }
 
 #[derive(Default)]
@@ -595,7 +675,7 @@ impl Image {
         }
         let original: &[half::bf16] =
             bytemuck::try_cast_slice(raw).map_err(|_| anyhow!("invalid BF16 bytes"))?;
-        let weights: &[i8] = bytemuck::cast_slice(bytes);
+        let weights = bytes;
         let scales: &[f32] = bytemuck::cast_slice(self.bytes(&format!("{name}.scale"))?);
         ensure!(original.len() == weights.len(), "matrix length mismatch");
         let k = original.len() / scales.len();
@@ -605,16 +685,16 @@ impl Image {
             .enumerate()
         {
             let peak = row.iter().map(|x| x.to_f32().abs()).fold(0.0, f32::max);
-            let scale = if peak == 0. { 1. } else { peak / 127. };
+            let scale = self.format.scale(peak);
             ensure!(scales[r] == scale, "wrong scale at row {r}");
             for (c, (&source, &value)) in row.iter().zip(packed).enumerate() {
                 let x = source.to_f32();
                 ensure!(
-                    x.is_finite() && (x / scale).round_ties_even() == value as f32,
+                    x.is_finite() && self.format.encode(x / scale) == value,
                     "rounding mismatch at [{r},{c}]"
                 );
                 let x = x as f64;
-                let y = value as f64 * scale as f64;
+                let y = f64::from(self.format.decode(value)) * f64::from(scale);
                 let error = x - y;
                 stats.input_sq += x * x;
                 stats.output_sq += y * y;
@@ -668,5 +748,27 @@ impl Image {
             .map(|(key, stats)| (key, stats.report()))
             .collect();
         Ok(serde_json::json!({"layers":layers,"total":total.report()}))
+    }
+}
+
+impl Format {
+    pub fn run_packer(self, name: &str) -> Result<()> {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let start = Instant::now();
+        match args.as_slice() {
+            [flag, base, draft, path] if flag == "--audit" => {
+                let report = self
+                    .open(Path::new(path))?
+                    .audit(Path::new(base), Path::new(draft))?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            [flag, path] if flag == "--verify" => self.open(Path::new(path))?.verify()?,
+            [base, draft, out] => self.pack(Path::new(base), Path::new(draft), Path::new(out))?,
+            _ => bail!(
+                "usage: {name} <model-dir> <dflash-dir> <output> | --verify <image> | --audit <model-dir> <dflash-dir> <image>"
+            ),
+        }
+        eprintln!("completed in {:.3}s", start.elapsed().as_secs_f64());
+        Ok(())
     }
 }

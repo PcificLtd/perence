@@ -188,3 +188,34 @@ fn released_long_prompts_reuse_the_lowest_resident_page_first() {
     pool.release(1).unwrap();
     assert_eq!(pool.extend(2, 257).unwrap().pages, [0]);
 }
+
+#[test]
+fn hopper_keeps_full_context_distinct_from_shared_tail_storage() {
+    use perence_a100::cache::LIMIT;
+    let mut pool = Pool::hopper(76, LIMIT).unwrap();
+    let tokens = pool.available();
+    assert_eq!(tokens, LIMIT + 64 * PAGE);
+    let half = LIMIT / 2;
+    for i in 0..2 {
+        pool.extend(i, half + 29).unwrap();
+        let (a, b) = pool.fork(i, i + 2).unwrap().tail.unwrap();
+        assert_ne!(a, b);
+    }
+    assert!(pool.extend(0, LIMIT + 1).is_err());
+    assert_eq!(pool.available(), tokens - LIMIT - 4 * PAGE);
+    for i in 0..4 {
+        pool.release(i).unwrap();
+    }
+    assert_eq!(pool.available(), tokens);
+    assert_eq!(pool.extend(0, LIMIT).unwrap().pages.len(), 4096);
+    assert!(
+        pool.extend(1, 64 * PAGE)
+            .unwrap()
+            .pages
+            .iter()
+            .all(|&p| p >= 4096)
+    );
+    assert!(pool.extend(1, 65 * PAGE).is_err());
+    assert_eq!(Pool::hopper(2, 4 * PAGE).unwrap().available(), 4 * PAGE);
+    assert!(Pool::hopper(2, LIMIT + PAGE).is_err());
+}

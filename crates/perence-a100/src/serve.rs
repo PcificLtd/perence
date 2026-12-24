@@ -18,7 +18,9 @@ use crate::{
     policy::{Prefixes, active_budget, intermediate, next_piece},
 };
 
+#[derive(Clone, Copy)]
 pub struct Config {
+    pub format: crate::weights::Format,
     pub slots: usize,
     pub prefixes: usize,
     pub capacity: usize,
@@ -91,6 +93,7 @@ impl Worker {
                 if task.scope.as_deref() == Some(scope) {
                     task.cache_write = false;
                     task.scope.zeroize();
+                    task.visual.zeroize();
                 }
             }
             let _ = job.response.send(Event::Done {
@@ -164,7 +167,10 @@ impl Worker {
                 let candidate = job
                     .scope
                     .as_deref()
-                    .map(|k| self.cache.probe(k, &job.tokens[..n], Instant::now()))
+                    .map(|k| {
+                        self.cache
+                            .probe(k, job.visual, &job.tokens[..n], Instant::now())
+                    })
                     .unwrap_or_default();
                 let shared = candidate.hit.map_or(0, |(_, len)| len / PAGE * PAGE);
                 if reserved + need - shared <= self.dev.available() {
@@ -190,15 +196,25 @@ impl Worker {
             if let Some((src, len)) = found.hit {
                 self.dev.fork(src, slot)?;
                 s.cached = len;
+                s.job.clear_images();
             }
-            if s.job.cache_write && self.cfg.prefixes > 0 {
+            let reusable = s.job.cache_write && self.cfg.prefixes > 0;
+            let hopper = self.cfg.format == crate::weights::Format::Fp8;
+            if reusable || (hopper && n > 2048) {
                 if s.job.action == Action::Prewarm {
                     s.cuts.push(n);
                 } else if n >= 16 {
-                    if let Some(cut) = intermediate(s.cached, found.common, n) {
+                    let split = if hopper {
+                        crate::policy::hopper_intermediate
+                    } else {
+                        intermediate
+                    };
+                    if s.job.visual.is_none()
+                        && let Some(cut) = split(s.cached, found.common, n)
+                    {
                         s.cuts.push(cut);
                     }
-                    if n > s.cached {
+                    if reusable && n > s.cached {
                         s.cuts.push(n);
                     }
                 }
@@ -241,7 +257,7 @@ impl Worker {
         };
         self.dev.fork(s.slot, slot)?;
         self.cache
-            .insert(slot, scope, &s.job.tokens[..end], s.expiry);
+            .insert(slot, scope, s.job.visual, &s.job.tokens[..end], s.expiry);
         Ok(true)
     }
 
@@ -256,7 +272,12 @@ impl Worker {
             .enumerate()
             .filter(|(_, s)| !s.decoding() && !s.done && !s.cancelled())
             .collect();
-        let budget = if active {
+        let hopper = active
+            && self.cfg.format == crate::weights::Format::Fp8
+            && self.cfg.active_chunk.is_none();
+        let budget = if hopper {
+            crate::policy::hopper_window(space, self.dev.chunk - space)
+        } else if active {
             let shortest = pending
                 .iter()
                 .map(|(_, s)| s.prompt - self.dev.position(s.slot))
@@ -276,10 +297,16 @@ impl Worker {
         });
         for (index, s) in pending {
             let start = self.dev.position(s.slot);
+            let room = budget - work.prompt.rows;
+            let limit = if hopper {
+                crate::policy::hopper_budget(room, start, s.prompt)
+            } else {
+                room
+            };
             let Some(end) = next_piece(
                 start,
                 s.prompt,
-                budget - work.prompt.rows,
+                limit,
                 s.cuts.iter().copied().find(|&cut| cut > start),
                 work.prompt.rows,
             ) else {
@@ -297,7 +324,7 @@ impl Worker {
             } else {
                 Output::None
             };
-            let save = s.cuts.contains(&end);
+            let save = s.job.cache_write && self.cfg.prefixes > 0 && s.cuts.contains(&end);
             work.pieces.push(Piece {
                 index,
                 start,
@@ -380,11 +407,14 @@ impl Worker {
         let at = Instant::now();
         let out = work.output.unwrap();
         if first.start == 0 {
-            for image in &s.job.images {
+            for frames in crate::resize::batches(
+                &s.job.images,
+                self.cfg.format == crate::weights::Format::Fp8,
+            ) {
                 if s.cancelled() {
                     return Ok(());
                 }
-                self.dev.image(image)?;
+                self.dev.encode_images(frames)?;
             }
         }
         let mut rows = Vec::with_capacity(work.prompt.rows);
@@ -635,6 +665,13 @@ impl Worker {
             );
         }
         Ok(prompt.count > 0)
+    }
+
+    pub(crate) fn restore(&mut self, v: &mut crate::resume::Vault) -> Result<usize> {
+        v.load(&mut self.cache, &mut self.dev)
+    }
+    pub(crate) fn save(&mut self, v: &crate::resume::Vault) -> Result<usize> {
+        v.store(&self.cache, &mut self.dev)
     }
 
     pub async fn run(&mut self, mut rx: mpsc::Receiver<Job>) -> Result<()> {

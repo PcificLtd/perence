@@ -55,10 +55,13 @@ __device__ __forceinline__ void fill_page(BF *base,int src,int dst,int offset,in
     }
 }
 
-__global__ void page_copy(BF *cache,BF *raw,BF *compressed,int src,int dst,const int *ids,int span) {
+__global__ void page_copy(BF *cache,BF *raw,BF *compressed,int src,int dst,const int *ids,int span,float *scales) {
     int j=(blockIdx.x*256+threadIdx.x)*8;
     if(ids) dst=ids[blockIdx.z];
-    fill_page<1024>(cache,src,dst,j,span);
+    if(scales) {
+        fill_page<512>(cache,src,dst,j,span);
+        fill_page<8>(reinterpret_cast<BF*>(scales),src,dst,j,span);
+    } else fill_page<1024>(cache,src,dst,j,span);
     fill_page<raw_width>(raw,src,dst,j,span);
     fill_page<32>(compressed,src,dst,j,span);
 }
@@ -197,7 +200,7 @@ struct Engine:Device {
         if(drafting) rings.release(slot);
     }
 
-    void setup(bool use_graphs,bool use_draft) {
+    void setup(bool use_graphs,bool use_draft,bool fp8) {
         for(int i=0;i<40;i++) layers[i]=layer(i);
         std::string prefix="model.language_model.";
         embedding=bf(prefix+"embed_tokens.weight",size_t(vocab)*2048);
@@ -239,7 +242,7 @@ struct Engine:Device {
         ngrams=alloc<BF>(chunk*2048);
         pages=alloc<int>(slots*4096);
         freed=alloc<int>(4096);
-        kv=static_cast<BF*>(arena.init(capacity/256));
+        kv=static_cast<BF*>(arena.init(capacity/256,fp8));
         layer_span=std::min(capacity/256,64);
         raw_keys=work.raw;
         keys=static_cast<BF*>(index.init(capacity/256));
@@ -286,7 +289,7 @@ struct Engine:Device {
     }
 
     void mix(const HC &h,int m,const float *previous,int start=0,bool packed=false,
-             perence_a100_experts::Reduction pending={}) {
+             q4::experts::Reduction pending={}) {
         float *r=packed?mid:res+start*8192,*g=packed?ab:inj+start*4;
         if(a100_mix(stream,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,bf_input,previous,pending)) return;
         a100_mix_prompt(*this,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,previous,pending);
@@ -313,20 +316,47 @@ struct Engine:Device {
             fast_gdn<30>(stream,rows,batch,len,buf,l.conv,cv,aux,ab,l.decay,l.dt,memory,mid,workspace);
         }
         if(pack.count) {
+#ifdef PERENCE_HOPPER
+            packed_conv(stream,rows+n,pack.spans,pack.count,pack.width,buf+n*12288,l.conv,cv,aux+n*8192);
+#else
             conv_gate<true><<<dim3(32,pack.count),256,0,stream>>>(rows+n,0,buf+n*12288,l.conv,cv,aux+n*8192,nullptr,pack.spans);
+#endif
             packed_delta<30>(stream,rows+n,pack.spans,pack.count,pack.width,aux+n*8192,ab+n*64,l.decay,l.dt,
                 memory,mid+n*4096,workspace);
         } else if(tail) {
             fast_gdn<30>(stream,rows+n,1,tail,buf+n*12288,l.conv,cv,aux+n*8192,ab+n*64,
                 l.decay,l.dt,memory,mid+n*4096,workspace);
         }
+#ifdef PERENCE_HOPPER
+        hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
+        check(q4::linear_q(stream,xq,xs,l.out.w,l.out.scale,y,m,l.out.n,l.out.k));
+#else
         delta_norm<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,gated);
+        linear(gated,l.out,y,m);
+#endif
     }
 
     void attention(const Layer &l,int j,int m,int len,int tail,int stride,Group pack) {
-        BF *cache=kv+size_t(j)*layer_span*256*1024;
+        size_t first=size_t(j)*layer_span*256;
+#ifdef PERENCE_HOPPER
+        if(arena.scales()) {
+            hopper::History cache{reinterpret_cast<int8_t*>(kv)+first*1024,arena.scales()+first*4};
+            return attend(l,j,m,len,tail,stride,pack,cache);
+        }
+#endif
+        attend(l,j,m,len,tail,stride,pack,kv+first*1024);
+    }
+
+    template<class Cache>
+    void attend(const Layer &l,int j,int m,int len,int tail,int stride,Group pack,Cache cache) {
         BF *raw=raw_keys+size_t(j)*layer_span*256*raw_width;
         BF *blocks=keys+size_t(j)*layer_span*256*32;
+#ifdef PERENCE_HOPPER
+        if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
+            save_heads<<<dim3(19,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,ix,l.ikn,raw,blocks,len);
+            return sparse80::short_attention(stream,rows,pages,buf,aux,cache,top,gated,m,scores);
+        }
+#endif
         qkv_store<<<dim3(18,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache);
         int width=index_width(m,stride);
         auto run=[&](int i,int count,int length) {
@@ -341,17 +371,22 @@ struct Engine:Device {
         if(tail) run(m-tail,tail,pack.count?0:tail);
     }
 
-    void moe(const Layer &l,int m,perence_a100_experts::Reduction *pending) {
+    void moe(const Layer &l,int m,q4::experts::Reduction *pending) {
         a100_project(*this,x,l.router,low,m,256);
+        q4::Routes dispatch{ids};
+#ifdef PERENCE_HOPPER
+        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,xq,xs,hopper::experts::layout(workspace,m));
+        if(!dispatch.prepared)
+#endif
         router<<<a100_route_grid(m),256,0,stream>>>(low,ids,routing,x,l.shared,ab,xq,xs);
-        check(a100_experts_shared_q(stream,xq,xs,ids,routing,l.gu.w,l.gu.scale,l.down.w,l.down.scale,
+        check(q4::run_experts(stream,xq,xs,dispatch,routing,l.gu.w,l.gu.scale,l.down.w,l.down.scale,
             y,m,workspace,l.shared_gu.w,l.shared_gu.scale,l.shared_down.w,l.shared_down.scale,ab,pending));
     }
 
     bool forward(int batch,int len,int tail,int stride,int outputs,int mode,Group pack,Prefill *probe=nullptr) {
         int n=batch*len,m=n+tail;
         bool verify=mode&8,feed=mode&4;
-        perence_a100_experts::Reduction pending{};
+        q4::experts::Reduction pending{};
         embeddings<<<dim3(8,m),256,0,stream>>>(rows,embedding,images,res);
         for(int i=0;i<40;i++){
             if(probe && probe->stop(stream,i)) return false;
@@ -366,18 +401,19 @@ struct Engine:Device {
             auto side=sparse?l.index+(640-width)*2048:l.ab;
             auto output=sparse?ix:ab;
             bool tap=(verify || feed) && i>=20 && i<=36 && i%4==0;
-            if(m<=32) {
+            if(hc80::combined_projection(m,width)) {
                 hc80::project_quant(stream,x,bf_input+256*m,side,output,xq,xs,
                     tap?taps+2048*(i/4-5):nullptr,m,width);
-                check(a100_linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048,nullptr));
+                check(q4::linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048));
             } else {
                 if(tap) save_tap<<<dim3(2,m),256,0,stream>>>(x,taps,i/4-5);
                 linear(x,l.qkv,buf,m);
                 a100_project(*this,x,side,output,m,width);
             }
-            if(sparse) attention(l,i/4,m,len,tail,stride,pack);
-            else gdn(l,i-i/4,batch,len,tail,verify,pack);
-            linear(gated,l.out,y,m);
+            if(sparse) {
+                attention(l,i/4,m,len,tail,stride,pack);
+                linear(gated,l.out,y,m);
+            } else gdn(l,i-i/4,batch,len,tail,verify,pack);
             mix(l.mlp,m,y);
             moe(l,m,i>0 && i<39 ? &pending : nullptr);
         }
@@ -402,11 +438,13 @@ struct Engine:Device {
     }
 
     void readout(const float *values,int outputs,int mode) {
+#ifndef PERENCE_HOPPER
         if((mode&3)==1 && outputs>8) {
-            check(a100_quantize(stream,values,xq,xs,outputs,2048));
+            check(q4::quantize(stream,values,xq,xs,outputs,2048));
             check(a100_greedy_q(stream,xq,xs,head.w,head.scale,logits,tokens,outputs));
             return;
         }
+#endif
         linear(values,head,logits,outputs);
         if((mode&3)==1) {
             max_word<<<dim3(128,outputs),256,0,stream>>>(logits,nullptr,vocab,partial,choice);
@@ -450,8 +488,12 @@ struct Engine:Device {
         int max_pos=0;
         for(int i=0;i<m;i++) max_pos=std::max(max_pos,input[i].pos+1);
         int stride=512;
-        while(stride<max_pos/4) stride*=2;
-        stride=std::min(stride,capacity/4);
+#ifdef PERENCE_HOPPER
+        if(len>=256 && max_pos/4>8192) stride=((max_pos/4+4095)/4096)*4096;
+        else
+#endif
+            while(stride<max_pos/4) stride*=2;
+        stride=std::min({stride,capacity/4,1<<18});
         work.forward(m,stride,outputs,(mode&8)?n:0);
         if(drafting) check(transitions.begin(stream,input,(mode&8)?batch:0,len,ssm));
         record_usage();
@@ -490,14 +532,19 @@ template<class F> int guard(F f) {
     catch(const std::exception &e) {last_error=e.what();return -1;}
 }
 
-extern "C" const char *a100_error(){return last_error.c_str();}
+#include "resume.cuh"
 
-extern "C" int a100_create(Engine **out,int fd,size_t offset,size_t bytes,const Entry *entries,
+extern "C" const char *q4_native_error(){return last_error.c_str();}
+
+extern "C" int q4_native_create(Engine **out,int fd,size_t offset,size_t bytes,const Entry *entries,
                            int count,int slots,int pages,int chunk,int graphs,size_t *memory,size_t *reserved) {
     return guard([&]{
         auto e=std::make_unique<Engine>();
         e->init(fd,offset,bytes,entries,count,slots,pages,chunk,[&]{
-            e->setup(graphs&1,graphs&2);
+            e->setup(graphs&1,graphs&2,graphs&4);
+#ifdef PERENCE_HOPPER
+            if(graphs&1) hopper::prepare_projections<Device>(*e);
+#endif
             if(graphs&1) e->target_plans.prime(e->stream,[&]{
                 e->forward(1,std::min(chunk,64),0,std::min(512,e->capacity/4),1,e->drafting?5:1,{});
             });
@@ -513,7 +560,7 @@ extern "C" int a100_create(Engine **out,int fd,size_t offset,size_t bytes,const 
     });
 }
 
-extern "C" size_t a100_destroy(Engine *e,uint64_t *counts){
+extern "C" size_t q4_native_destroy(Engine *e,uint64_t *counts){
     counts[0]=e->target_plans.replays;
     counts[1]=e->draft_plans.replays;
     counts[2]=e->states.high_water();
@@ -524,7 +571,7 @@ extern "C" size_t a100_destroy(Engine *e,uint64_t *counts){
     return peak;
 }
 
-extern "C" int a100_map(Engine *e,int slot,int start,const int *pages,int count) {
+extern "C" int q4_native_map(Engine *e,int slot,int start,const int *pages,int count) {
     return guard([&]{
         if(count<1 || start<0 || count>4096-start) throw std::runtime_error("invalid attention map");
         int mapped[4096];
@@ -534,7 +581,7 @@ extern "C" int a100_map(Engine *e,int slot,int start,const int *pages,int count)
     });
 }
 
-extern "C" int a100_fork(Engine *e,int src,int dst,int old_page,int new_page) {
+extern "C" int q4_native_fork(Engine *e,int src,int dst,int old_page,int new_page) {
     return guard([&]{
         if(src>=0) {
             if(!e->states.active(src)) throw std::runtime_error("missing source state");
@@ -553,17 +600,17 @@ extern "C" int a100_fork(Engine *e,int src,int dst,int old_page,int new_page) {
             else check(cudaMemcpyAsync(dest,e->draft.ring+src*size,size*sizeof(BF),cudaMemcpyDeviceToDevice,e->stream));
         }
         if(new_page>=0) page_copy<<<dim3(128,10),256,0,e->stream>>>(
-            e->kv,e->raw_keys,e->keys,old_page,new_page,nullptr,e->layer_span);
+            e->kv,e->raw_keys,e->keys,old_page,new_page,nullptr,e->layer_span,e->arena.scales());
         check(cudaGetLastError());
         check(cudaStreamSynchronize(e->stream));
         if(src<0) e->release(dst);
     });
 }
 
-extern "C" int a100_scrub(Engine *e,const int *pages,int count) {
+extern "C" int q4_native_scrub(Engine *e,const int *pages,int count) {
     return guard([&]{
         check(cudaMemcpyAsync(e->freed,pages,count*4,cudaMemcpyHostToDevice,e->stream));
-        page_copy<<<dim3(128,10,count),256,0,e->stream>>>(e->kv,e->raw_keys,e->keys,-1,-1,e->freed,e->layer_span);
+        page_copy<<<dim3(128,10,count),256,0,e->stream>>>(e->kv,e->raw_keys,e->keys,-1,-1,e->freed,e->layer_span,e->arena.scales());
         check(cudaGetLastError());
         check(cudaStreamSynchronize(e->stream));
         e->arena.release(pages,count);
@@ -571,7 +618,7 @@ extern "C" int a100_scrub(Engine *e,const int *pages,int count) {
     });
 }
 
-extern "C" int a100_rank(Engine *e,const Filter *filters,int count,const unsigned *masks,int words,Ranked *out){
+extern "C" int q4_native_rank(Engine *e,const Filter *filters,int count,const unsigned *masks,int words,Ranked *out){
     return guard([&]{
         if(count>e->limit || words>count*(vocab/32)) throw std::runtime_error("invalid filter size");
         check(cudaMemcpyAsync(e->filters,filters,count*sizeof(Filter),cudaMemcpyHostToDevice,e->stream));
@@ -581,11 +628,11 @@ extern "C" int a100_rank(Engine *e,const Filter *filters,int count,const unsigne
     });
 }
 
-extern "C" int a100_step(Engine *e,const Row *rows,const BF *ng,int batch,int len,int tail,int outputs,int mode,void *result,Poll poll,const void *job){
+extern "C" int q4_native_step(Engine *e,const Row *rows,const BF *ng,int batch,int len,int tail,int outputs,int mode,void *result,Poll poll,const void *job){
     return guard([&]{e->execute(rows,ng,batch,len,tail,outputs,mode,result,poll,job);});
 }
 
-extern "C" int a100_shortlist(Engine *e,const int *ids,int count,size_t *bytes) {
+extern "C" int q4_native_shortlist(Engine *e,const int *ids,int count,size_t *bytes) {
     return guard([&]{
         if(!e->drafting) throw std::runtime_error("DFlash2 disabled");
         check(e->draft.set_shortlist(*e,ids,count));
@@ -593,7 +640,7 @@ extern "C" int a100_shortlist(Engine *e,const int *ids,int count,size_t *bytes) 
     });
 }
 
-extern "C" int a100_propose(Engine *e,const Row *anchors,int batch,int steps,int shortlist,
+extern "C" int q4_native_propose(Engine *e,const Row *anchors,int batch,int steps,int shortlist,
                             const float *temps,const float *uniforms,int *out,int *ids,float *probs) {
     return guard([&]{
         int n=batch*steps;
@@ -620,7 +667,7 @@ extern "C" int a100_propose(Engine *e,const Row *anchors,int batch,int steps,int
     });
 }
 
-extern "C" int a100_commit(Engine *e,const int *take,int batch,int len) {
+extern "C" int q4_native_commit(Engine *e,const int *take,int batch,int len) {
     return guard([&]{
         if(!e->drafting || batch<1 || batch>64 || batch>e->draft.max_batch || len<2 || len>8)
             throw std::runtime_error("invalid commit batch");
@@ -644,18 +691,19 @@ extern "C" int a100_commit(Engine *e,const int *take,int batch,int len) {
     });
 }
 
-extern "C" int a100_image(Engine *e,const uint8_t *rgb,int src_h,int src_w,int h,int w,int offset) {
+extern "C" int q4_native_image(Engine *e,const a100_vision::Frame *frames,int count,int h,int w,int offset) {
     return guard([&]{
         if(offset<0 || offset>8192) throw std::runtime_error("invalid image offset");
-        if(!rgb) {
+        if(!frames) {
             e->vision.scrub(*e);
             check(cudaMemsetAsync(e->images,0,offset*2048*sizeof(float),e->stream));
         } else {
-            if(h<2 || w<2 || h>4096/w || offset>8192-h*w/4) throw std::runtime_error("too many image tokens");
-            e->work.image(h*w,offset);
+            if(count<1 || count>4 || h<2 || w<2 || h>4096/w/count || offset>8192-count*h*w/4)
+                throw std::runtime_error("too many image tokens");
+            e->work.image(count*h*w,offset);
             e->record_usage();
-            e->vision.encode_rgb(*e,rgb,src_h,src_w,h,w);
-            check(cudaMemcpyAsync(e->images+offset*2048,e->vision.output,h*w*2048,cudaMemcpyDeviceToDevice,e->stream));
+            e->vision.encode_rgb(*e,frames,count,h,w);
+            check(cudaMemcpyAsync(e->images+offset*2048,e->vision.output,count*h*w*2048,cudaMemcpyDeviceToDevice,e->stream));
         }
         check(cudaStreamSynchronize(e->stream));
     });

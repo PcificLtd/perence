@@ -6,13 +6,29 @@ use qwen4_server::{
     qwen4_chat::compute_mrope_positions, qwen4_sampler::TokenDistribution,
     qwen4_tokenizer::IMAGE_PAD_ID,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 struct Snapshot {
     scope: String,
+    visual: Option<[u8; 32]>,
     ids: Zeroizing<Vec<i32>>,
     expiry: Option<Instant>,
     used: u64,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        self.scope.zeroize();
+        self.visual.zeroize();
+    }
+}
+
+#[cfg(any(test, feature = "native"))]
+pub(crate) struct Retained<'a> {
+    pub slot: usize,
+    pub scope: &'a str,
+    pub ids: &'a [i32],
+    pub expires: Instant,
 }
 
 pub struct Prefixes {
@@ -36,6 +52,34 @@ impl Prefixes {
         }
     }
 
+    #[cfg(any(test, feature = "native"))]
+    pub(crate) fn resumable(&self, now: Instant) -> Vec<Retained<'_>> {
+        let mut items = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let e = entry.as_ref()?;
+                let expires = e.expiry?;
+                (expires > now
+                    && e.visual.is_none()
+                    && !e.ids.is_empty()
+                    && e.ids.len().is_multiple_of(64))
+                .then_some((
+                    e.used,
+                    Retained {
+                        slot: i + self.base,
+                        scope: &e.scope,
+                        ids: &e.ids,
+                        expires,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+        items.sort_unstable_by_key(|(used, _)| std::cmp::Reverse(*used));
+        items.into_iter().map(|(_, item)| item).collect()
+    }
+
     pub fn slot(&self) -> Option<usize> {
         self.entries
             .iter()
@@ -43,21 +87,38 @@ impl Prefixes {
             .map(|n| self.base + n)
     }
 
-    pub fn insert(&mut self, slot: usize, scope: &str, ids: &[i32], expiry: Option<Instant>) {
+    pub fn insert(
+        &mut self,
+        slot: usize,
+        scope: &str,
+        visual: Option<[u8; 32]>,
+        ids: &[i32],
+        expiry: Option<Instant>,
+    ) {
         self.step += 1;
         self.entries[slot - self.base] = Some(Snapshot {
             scope: scope.to_owned(),
+            visual,
             ids: Zeroizing::new(ids.to_vec()),
             expiry,
             used: self.step,
         });
     }
 
-    pub fn probe(&mut self, scope: &str, ids: &[i32], now: Instant) -> Match {
+    pub fn probe(
+        &mut self,
+        scope: &str,
+        visual: Option<[u8; 32]>,
+        ids: &[i32],
+        now: Instant,
+    ) -> Match {
         let mut found = Match::default();
         for (n, entry) in self.entries.iter().enumerate() {
             let Some(entry) = entry else { continue };
-            if scope != entry.scope || entry.expiry.is_some_and(|t| t <= now) {
+            if scope != entry.scope
+                || visual != entry.visual
+                || entry.expiry.is_some_and(|t| t <= now)
+            {
                 continue;
             }
             let common = entry
@@ -122,13 +183,22 @@ pub fn intermediate(cached: usize, common: usize, end: usize) -> Option<usize> {
     if common >= end {
         return None;
     }
-    if common > cached && (common >= PAGE || common - cached >= 16) {
+    if common > cached && (common >= PAGE || (end <= 2 * PAGE && common - cached >= 16)) {
         Some(common)
     } else if cached == 0 && end > 2 * PAGE {
         Some((end - 32) / 16 * 16)
     } else {
         None
     }
+}
+
+pub fn hopper_intermediate(cached: usize, common: usize, end: usize) -> Option<usize> {
+    let cut = intermediate(cached, common, end)?;
+    if end <= 2048 {
+        return Some(cut);
+    }
+    let aligned = cut.min(end - 32) / 64 * 64;
+    (aligned > cached).then_some(aligned)
 }
 
 pub fn snapshot_mask<I>(capacity: usize, entries: I) -> u64
@@ -175,6 +245,19 @@ pub fn active_budget(
         _ => 256,
     };
     fixed.unwrap_or(rows).min(available)
+}
+
+pub fn hopper_window(available: usize, verifying: usize) -> usize {
+    available.min(1024usize.saturating_sub(verifying))
+}
+
+pub fn hopper_budget(available: usize, start: usize, prompt: usize) -> usize {
+    let limit = if prompt > 2048 {
+        128.min(prompt.saturating_sub(start))
+    } else {
+        1024
+    };
+    available.min(limit)
 }
 
 pub fn next_piece(

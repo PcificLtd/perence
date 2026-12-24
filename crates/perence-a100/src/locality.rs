@@ -22,9 +22,13 @@ pub fn preferred(allowed: &CpuSet, online: &str, local: &str) -> Option<CpuSet> 
         .then_some(near)
 }
 
-#[cfg(feature = "ampere")]
-pub fn bind() -> usize {
-    if std::env::var_os("PERENCE_A100_NO_AFFINITY").is_some() {
+#[cfg(feature = "native")]
+pub fn bind(format: crate::weights::Format) -> usize {
+    let variable = match format {
+        crate::weights::Format::Fp8 => "PERENCE_H100_NO_AFFINITY",
+        crate::weights::Format::Int8 => "PERENCE_A100_NO_AFFINITY",
+    };
+    if std::env::var_os(variable).is_some() {
         return 0;
     }
     nearby()
@@ -32,7 +36,7 @@ pub fn bind() -> usize {
         .map_or(0, |set| set.len())
 }
 
-#[cfg(feature = "ampere")]
+#[cfg(feature = "native")]
 fn nearby() -> Option<CpuSet> {
     use std::ffi::{CStr, c_char, c_int};
     use std::fs::read_to_string;

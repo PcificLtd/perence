@@ -1,6 +1,21 @@
 use super::*;
 use std::path::PathBuf;
 
+fn open(slots: usize, capacity: usize, chunk: usize) -> Result<Device> {
+    let (env, file, format) = CHECKPOINT;
+    let root = PathBuf::from(std::env::var(env)?);
+    let cache = std::env::var("PERENCE_TEST_CACHE").ok();
+    Device::open_for(
+        &root.join(file),
+        slots,
+        capacity,
+        chunk,
+        true,
+        true,
+        (format, format.cache(cache.as_deref())?),
+    )
+}
+
 fn compare(label: &str, left: &[f32], right: &[f32]) {
     assert_eq!(left.len(), right.len());
     let mut changed = 0;
@@ -22,8 +37,7 @@ fn compare(label: &str, left: &[f32], right: &[f32]) {
 
 #[test]
 fn packed_prompts_preserve_state_and_isolation() -> Result<()> {
-    let root = PathBuf::from(std::env::var("A100_CHECKPOINT")?);
-    let mut dev = Device::open(&root.join("qwen.a8"), 8, 8192, 2048, true, true)?;
+    let mut dev = open(8, 8192, 2048)?;
     let mapped = dev.bytes;
     let empty = Row::from_history(7, &[109], 0)?;
     assert!(dev.propose(&[empty], 7, false, None).is_err());
@@ -42,7 +56,9 @@ fn packed_prompts_preserve_state_and_isolation() -> Result<()> {
         dev.step(&rows, len, Output::Logits, true)?;
         let expected: Vec<_> = dev
             .logits
-            .chunks_exact(VOCAB_SIZE)
+            .as_chunks::<VOCAB_SIZE>()
+            .0
+            .iter()
             .map(|scores| {
                 scores
                     .iter()
@@ -142,8 +158,7 @@ fn ragged(dev: &mut Device, keep: Option<usize>) -> Result<(Vec<f32>, Vec<f32>)>
 
 #[test]
 fn accepted_history_follows_the_slot_across_graph_replays() -> Result<()> {
-    let root = PathBuf::from(std::env::var("A100_CHECKPOINT")?);
-    let mut dev = Device::open(&root.join("qwen.a8"), 10, 8192, 1024, true, true)?;
+    let mut dev = open(10, 8192, 1024)?;
     let mut expected = Vec::new();
     let inputs: Vec<Vec<_>> = (0..8)
         .map(|slot| {
@@ -198,8 +213,7 @@ fn accepted_history_follows_the_slot_across_graph_replays() -> Result<()> {
 
 #[test]
 fn cancelled_prompt_has_no_publishable_state() -> Result<()> {
-    let root = PathBuf::from(std::env::var("A100_CHECKPOINT")?);
-    let mut dev = Device::open(&root.join("qwen.a8"), 2, 8192, 2048, true, true)?;
+    let mut dev = open(2, 8192, 2048)?;
     let ids: Vec<_> = (0..1024).map(|i| (i * 71 + 9327) % 85001).collect();
     let rows = (0..ids.len())
         .map(|i| Row::from_history(0, &ids, i))
@@ -349,8 +363,7 @@ fn uniform(dev: &mut Device) -> Result<()> {
 
 #[test]
 fn neighbors_and_order_cannot_change_a_large_batch_result() -> Result<()> {
-    let root = PathBuf::from(std::env::var("A100_CHECKPOINT")?);
-    let mut dev = Device::open(&root.join("qwen.a8"), 64, 65536, 8192, true, true)?;
+    let mut dev = open(64, 65536, 8192)?;
     for count in [16, 32, 64] {
         let owner = count / 3;
         let mut expected = Vec::new();
@@ -411,9 +424,9 @@ fn neighbors_and_order_cannot_change_a_large_batch_result() -> Result<()> {
 #[test]
 fn short_prompt_scores_survive_batch_size_changes() -> Result<()> {
     use qwen4_server::qwen4_tokenizer::Qwen4Tokenizer;
-    let root = PathBuf::from(std::env::var("A100_CHECKPOINT")?);
+    let root = PathBuf::from(std::env::var(CHECKPOINT.0)?);
     let tok = Qwen4Tokenizer::from_dir(root.join("qwen"))?;
-    let mut dev = Device::open(&root.join("qwen.a8"), 32, 65536, 8192, true, true)?;
+    let mut dev = open(32, 65536, 8192)?;
     let texts: Vec<String> = serde_json::from_str(include_str!("../../tests/quality.json"))?;
     let mut inputs = Vec::new();
     for (slot, text) in texts.iter().enumerate() {

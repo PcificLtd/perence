@@ -1,7 +1,7 @@
 #pragma once
 #include "block.cuh"
 #include "attention.cuh"
-#include "linear.cuh"
+#include "target.cuh"
 #include "hyper.cuh"
 #include <algorithm>
 #include <climits>
@@ -364,7 +364,11 @@ inline void history(cudaStream_t s,const BF *x,Pointers weights,float *out,int m
     else map_kv<true><<<dim3(64,(m+15)/16,5),512,0,s>>>(x,weights,out,m);
 }
 
-__global__ void gate(const BF *__restrict__ x,const BF *__restrict__ w,BF *__restrict__ y,int m) {
+__global__
+#ifdef PERENCE_HOPPER
+__launch_bounds__(256,6)
+#endif
+void gate(const BF *__restrict__ x,const BF *__restrict__ w,BF *__restrict__ y,int m) {
     int warp=threadIdx.x/32,lane=threadIdx.x%32,group=lane/4;
     int k=warp*32+(lane%4)*8,j=blockIdx.y*8+group,r=blockIdx.x*8;
     const BF *a=w+j*2048+k,*b=x+min(r+group,m-1)*2048+k;
@@ -375,8 +379,8 @@ __global__ void gate(const BF *__restrict__ x,const BF *__restrict__ w,BF *__res
 }
 
 template<int K,int Groups>
-__global__ void wide(const BF *__restrict__ x,const BF *__restrict__ w,
-                     std::conditional_t<K==2048,BF,float> *__restrict__ out,int m) {
+__device__ __forceinline__ void project_groups(const BF *__restrict__ x,const BF *__restrict__ w,
+                             std::conditional_t<K==2048,BF,float> *__restrict__ out,int m) {
     constexpr bool Gate=K==2048;
     constexpr int Warps=Gate?8:16;
     int t=threadIdx.x,warp=t/32,lane=t%32,group=lane/4;
@@ -424,11 +428,25 @@ __global__ void wide(const BF *__restrict__ x,const BF *__restrict__ w,
     }
 }
 
+template<int Groups>
+__global__
+#ifdef PERENCE_HOPPER
+__launch_bounds__(256,Groups==2?6:3)
+#endif
+void wide_gate(const BF *__restrict__ x,const BF *__restrict__ w,BF *__restrict__ out,int m) {
+    project_groups<2048,Groups>(x,w,out,m);
+}
+
+template<int K,int Groups>
+__global__ void wide(const BF *__restrict__ x,const BF *__restrict__ w,float *__restrict__ out,int m) {
+    project_groups<K,Groups>(x,w,out,m);
+}
+
 inline void feed_gate(cudaStream_t s,const BF *x,const BF *w,BF *out,int m) {
     if(m<=8) gate<<<dim3(1,768),256,0,s>>>(x,w,out,m);
-    else if(m<=16) wide<2048,2><<<768,256,0,s>>>(x,w,out,m);
-    else if(m<=24) wide<2048,3><<<768,256,0,s>>>(x,w,out,m);
-    else wide<2048,4><<<768,256,0,s>>>(x,w,out,m);
+    else if(m<=16) wide_gate<2><<<768,256,0,s>>>(x,w,out,m);
+    else if(m<=24) wide_gate<3><<<768,256,0,s>>>(x,w,out,m);
+    else wide_gate<4><<<768,256,0,s>>>(x,w,out,m);
 }
 
 template<int K>
@@ -624,17 +642,17 @@ __global__ void bounds(float *__restrict__ logits,const int *__restrict__ ids,Ke
             int lane=threadIdx.x%32,warp=threadIdx.x/32,c=base+lane/4;
             int id=c<n?ids[c]:0;
             auto *x=reinterpret_cast<const int4*>(p.x),*w=reinterpret_cast<const int4*>(p.w);
-            int4 d[1]={};
+            q4::Fragment d[1]={};
             #pragma unroll
             for(int k=0;k<128;k+=32) {
                 int j=k+warp*4+lane%4;
                 int4 a=__ldg(x+min(row,rows-1)*128+j);
                 int4 b=__ldg(x+min(row+8,rows-1)*128+j);
                 int4 v=__ldg(w+id*128+j);
-                a100_dense::mma(d[0],a.x,b.x,a.y,b.y,v.x,v.y);
-                a100_dense::mma(d[0],a.z,b.z,a.w,b.w,v.z,v.w);
+                q4::dense::mma(d[0],a.x,b.x,a.y,b.y,v.x,v.y);
+                q4::dense::mma(d[0],a.z,b.z,a.w,b.w,v.z,v.w);
             }
-            if(!a100_dense::combine<8,1>(d,warp,lane)) return;
+            if(!q4::dense::combine<8,1>(d,warp,lane)) return;
             float scale=p.ws[id];
             float u=__shfl_sync(0xffffffffu,scale,(lane%4)*8);
             float v=__shfl_sync(0xffffffffu,scale,(lane%4)*8+4);
@@ -880,6 +898,9 @@ struct A100Draft {
         block=d.template alloc<BF>(m*2560);
         phase=d.template alloc<float2>(rows*64);
         size_t temporary=std::max(rows*2048,m*12288);
+#ifdef PERENCE_HOPPER
+        temporary=std::max(temporary,std::min(rows,size_t(hopper::history_limit))*2560);
+#endif
         logits=scores?scores:d.template alloc<float>(std::max(temporary,proposals*draft80::vocabulary));
         work=scores && size_t(limit)*draft80::vocabulary<temporary ? d.template alloc<float>(temporary) : logits;
         norm=d.template alloc<BF>(std::max(rows*2048,m*6144));
@@ -929,8 +950,14 @@ struct A100Draft {
         auto s=d.stream;
         draft80::project(d,taps,fc,work,count,2048,10240);
         draft80::entry<false><<<count+(count+3)/4,256,0,s>>>(work,hidden_norm,norm,nullptr,rows,nullptr,phase,count);
-        if (count<=32) {
+#ifdef PERENCE_HOPPER
+        if(count<=hopper::history_limit) {
+            if(count>32) hopper::map_history(s,norm,kv,work,count);
+            else draft80::history(s,norm,kv,work,count);
+#else
+        if(count<=32) {
             draft80::history(s,norm,kv,work,count);
+#endif
             draft80::rotate<true><<<dim3((count+1)/2,5),128,0,s>>>(rows,phase,work,nullptr,k_norm,ring,count,0);
         } else for (int i=0;i<5;++i) {
             d.gemm_bf(norm,kv.p[i],work,count,512,2048);
@@ -977,9 +1004,9 @@ struct A100Draft {
         bool copied=use_shortlist && !prefix;
         const int8_t *w=copied?subset_head:head;
         const float *ws=copied?subset_scales:head_scales;
-        auto rc=a100_quantize(s,tail,quant,scales,rows,2048);
+        auto rc=q4::quantize(s,tail,quant,scales,rows,2048);
         if (rc!=cudaSuccess) return rc;
-        rc=a100_linear_q(s,quant,scales,w,ws,logits,rows,width,2048,nullptr);
+        rc=q4::linear_q(s,quant,scales,w,ws,logits,rows,width,2048);
         if (rc!=cudaSuccess) return rc;
         draft80::select(s,logits,use_shortlist?subset:nullptr,partial,values,ids,rows,width,valid,
                         {prefix,quant,head,scales,head_scales});

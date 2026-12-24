@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
-use qwen4_cache::FrozenToolState;
 use qwen4_core::{
     HIDDEN_SIZE, KvCacheDType, VOCAB_SIZE,
 };
@@ -25,6 +24,28 @@ use super::spec_and_grammar::cuda_reexports::*;
 use super::qsa::*;
 use super::boot_and_vmm::*;
 use super::moe_and_layers::*;
+
+pub(in crate::gpu_engine) fn launch_short_prefill_scatter(
+    ctx: &DenseCtx<'_>,
+    scatter: Option<(u64, u64)>,
+    index: usize,
+    rows: usize,
+) -> Result<bool> {
+    let (Some((table, descs)), Some(kernel)) = (
+        scatter,
+        ctx.k.kv_fp8_scatter_gather_all_layers_sm120.as_ref(),
+    ) else {
+        return Ok(false);
+    };
+    let [mut ck, mut cv, mut cks, mut cvs, mut pk, mut pv, mut pks, mut pvs] =
+        std::array::from_fn(|i| table + (i * 8) as u64);
+    let mut desc = descs + (index * SHORT_PREFILL_DESC_BYTES) as u64;
+    let mut pages = rows.div_ceil(qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS) as i32;
+    let mut direction = 0i32;
+    let mut args = kernel_args![ck, cv, cks, cvs, pk, pv, pks, pvs, desc, pages, direction];
+    unsafe { kernel.launch((pages as u32, 1, 1), (256, 1, 1), 0, ctx.stream, &mut args)? };
+    Ok(true)
+}
 
 impl LiveQwen4Engine {
 
@@ -352,6 +373,27 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
+    pub(in crate::gpu_engine) fn handoff_single_prefill(
+        &mut self,
+        cursor: BgPrefillCursor,
+    ) -> GenerateSummary {
+        self.cur_pos = cursor.start as i32;
+        self.vram_state_clean_key = None;
+        self.live_single_prefix = None;
+        self.vram_kv_prefix_sig = None;
+        self.single_yield = Some(LiveSingleYield {
+            kv_rows: cursor.start,
+            rope_pos: cursor.next_rope_pos,
+        });
+        let summary = GenerateSummary {
+            prompt_tokens: cursor.prompt_len,
+            finish_reason: "preempted",
+            ..GenerateSummary::default()
+        };
+        self.bg_prefill = Some(cursor);
+        summary
+    }
+
     pub(in crate::gpu_engine) fn park_bg_prefill_to_slot(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -419,6 +461,19 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
+    pub(in crate::gpu_engine) fn save_bg_session_checkpoint(
+        &mut self,
+        input: &GenerateInput,
+        sp: &SessionPrefix<'_>,
+        end: usize,
+        full_rope_pos: i32,
+    ) {
+        self.next_rope_pos =
+            mrope_next_pos(&input.pos_t[..end], &input.pos_h[..end], &input.pos_w[..end]);
+        self.save_session_state(sp, &input.prompt_tokens[..end]);
+        self.next_rope_pos = full_rope_pos;
+    }
+
     pub(in crate::gpu_engine) fn step_bg_prefill_chunk(
         &mut self,
         slot: usize,
@@ -447,8 +502,12 @@ impl LiveQwen4Engine {
         let now_inst = Instant::now();
         let static_prefix_policy = super::resolve_static_prefix_policy(ext);
 
-        if expected_cursor == 0 || self.bg_prefill.as_ref().is_none_or(|c| c.slot != slot) {
-            self.bg_prefill = None;
+        if needs_bg_prefill_init(
+            self.bg_prefill.as_ref().map(|c| (c.slot, c.prompt_len, c.start)),
+            slot,
+            prompt_len,
+            expected_cursor,
+        )? {
             let t_start = now_inst;
             let mut prefill_breakdown = PrefillBreakdown::default();
             let vision_policy = VisionCachePolicy::for_request(ext);
@@ -502,6 +561,9 @@ impl LiveQwen4Engine {
             let session_state = session
                 .as_ref()
                 .and_then(|sp| self.lookup_session_state(sp, &input.prompt_tokens, &compat_ctx));
+            if prefill_cancelled(self.single_stop.as_ref()) {
+                return Ok(None);
+            }
             let static_prefix_depth = static_prefix_policy.and_then(|_| {
                 let role = self.tokenizer.tokenize_segment("system", false);
                 auto_system_prefix_tokens(&input.prompt_tokens, &role)
@@ -532,7 +594,8 @@ impl LiveQwen4Engine {
             let best_static_or_radix = [static_prefix_state, radix_prefix_state, draft_prefix_state]
                 .into_iter()
                 .flatten()
-                .max_by_key(|st| st.header().prompt_token_len);
+                .max_by_key(|st| st.header().prompt_token_len)
+                .map(SessionRestore::Snapshot);
             let source = select_prefix_source(
                 matched_state.as_ref().map(|st| st.header().prompt_token_len),
                 session_state.as_ref().map(|st| st.header().prompt_token_len),
@@ -545,6 +608,7 @@ impl LiveQwen4Engine {
             let use_static_prefix = best_static_or_radix
                 .as_ref()
                 .is_some_and(|st| st.header().prompt_token_len > source_depth);
+            let session_state = session_state.filter(|_| !use_static_prefix && matches!(source, PrefixSource::Session(_)));
             let mut state_restore_ms = 0.0f64;
             let mut prefix_reused_tokens = 0usize;
             let mut session_cache_reused_tokens = 0usize;
@@ -617,7 +681,9 @@ impl LiveQwen4Engine {
             };
             self.vram_state_clean_key = None;
             self.live_single_prefix = None;
-        self.live_single_prefix = None;
+            if prefill_cancelled(self.single_stop.as_ref()) {
+                return Ok(None);
+            }
             let need_dflash2_prefill =
                 should_run_speculative_prefill(input.max_tokens) || force_dflash2_prefill;
             if need_dflash2_prefill {
@@ -783,11 +849,7 @@ impl LiveQwen4Engine {
             && let Some(ref sp) = session
         {
             cur.checkpoint_split = None;
-            let full_rope_pos = cur.next_rope_pos;
-            self.next_rope_pos =
-                mrope_next_pos(&input.pos_t[..end], &input.pos_h[..end], &input.pos_w[..end]);
-            self.save_session_state(sp, &input.prompt_tokens[..end]);
-            self.next_rope_pos = full_rope_pos;
+            self.save_bg_session_checkpoint(input, sp, end, cur.next_rope_pos);
         }
         let chunk_cpu_us = t_chunk.elapsed().as_micros() as u64;
         cur.t_prefill_us += chunk_cpu_us;
@@ -947,6 +1009,125 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
+    fn transfer_resident_prefill_state(
+        &mut self,
+        pool: &mut ConcurrentGpuPool,
+        slot: usize,
+        rows: usize,
+        restore: bool,
+    ) -> Result<()> {
+        let mut layout = resident_prefill_kv_ranges(rows)
+            .ok_or_else(|| anyhow!("invalid resident prompt staging size"))?;
+        if !restore {
+            pool.ensure_slot_state_mapped(slot + 1)?;
+            self.ensure_single_stream_kv_mapped(rows)?;
+        }
+        let stream = self.backend.raw_stream();
+        let transfer = |global, saved, bytes| {
+            let (dst, src) = if restore { (global, saved) } else { (saved, global) };
+            self.mem_ops.memcpy_dtod_async(dst, src, bytes, stream)?;
+            self.mem_ops.memset_zero_async(src, bytes, stream)
+        };
+        let base = pool.slot_ssm_ptr(slot, 0);
+        for layer in &self.layers {
+            let AttnGpu::Full(fa) = &layer.attn else { continue };
+            let (Some(ks), Some(vs)) = (fa.k_scales.as_ref(), fa.v_scales.as_ref()) else {
+                bail!("resident prompt staging requires FP8 attention");
+            };
+            let ranges = layout.next().ok_or_else(|| anyhow!("too many attention layers"))?;
+            let pointers = [
+                fa.k_cache.device_ptr(),
+                fa.v_cache.device_ptr(),
+                ks.device_ptr(),
+                vs.device_ptr(),
+            ];
+            for (ptr, range) in pointers.into_iter().zip(ranges) {
+                transfer(ptr, base + range.start as u64, range.len())?;
+            }
+        }
+        if let Some(ple) = &self.ple_layer1 {
+            transfer(ple.conv_state.device_ptr(), pool.slot_ple_ptr(slot), CONCURRENT_PLE_CONV_BYTES)?;
+        }
+        if let Some(d) = self.dflash2.as_mut() {
+            let spec = pool.spec.as_mut().ok_or_else(|| anyhow!("missing draft slot"))?;
+            if d.ring.bytes() != CONCURRENT_SPEC_RING_BYTES {
+                bail!("incompatible draft ring for a resident prompt");
+            }
+            transfer(d.ring.device_ptr(), spec.ring_ptr(slot), CONCURRENT_SPEC_RING_BYTES)?;
+            if restore {
+                d.coverage = spec.dflash2_coverage[slot];
+                spec.dflash2_coverage[slot].reset();
+            } else {
+                spec.dflash2_coverage[slot] = d.coverage;
+                d.coverage.reset();
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_short_prefill_scatter(
+        &mut self,
+        pool: &ConcurrentGpuPool,
+        slots: &[(usize, Vec<u32>)],
+        lengths: &[usize],
+    ) -> Option<(u64, u64)> {
+        use super::decode_concurrent::{CTRL_FRAME_BYTES, CTRL_RING_FRAMES};
+        if self.hardware_profile.sm_count != qwen4_core::RTX_PRO_6000_SM_COUNT
+            || self.hardware_profile.unified_memory
+            || self.kernels.kv_fp8_scatter_gather_all_layers_sm120.is_none()
+            || !self.ctrl_packer.is_empty()
+        {
+            return None;
+        }
+        let mapped = self.ctrl_mapped.as_mut()?;
+        let offset = (self.ctrl_ring_slot % CTRL_RING_FRAMES) * CTRL_FRAME_BYTES;
+        let base = mapped.device_ptr() + offset as u64;
+        let frame = mapped.as_mut_slice().get_mut(offset..offset + CTRL_FRAME_BYTES)?;
+        let layers = self.layers.iter().filter_map(|layer| match &layer.attn {
+            AttnGpu::Full(fa) => Some(fa),
+            _ => None,
+        }).zip(&pool.kv_layers).map(|(fa, paged)| [
+            fa.k_cache.device_ptr(),
+            fa.v_cache.device_ptr(),
+            fa.k_scales.as_ref().map_or(0, |b| b.device_ptr()),
+            fa.v_scales.as_ref().map_or(0, |b| b.device_ptr()),
+            paged.k_pages.device_ptr(),
+            paged.v_pages.device_ptr(),
+            paged.k_scales.device_ptr(),
+            paged.v_scales.device_ptr(),
+        ]);
+        let plan = short_prefill_scatter_frame(frame, base, layers, slots, lengths)?;
+        std::sync::atomic::fence(Ordering::Release);
+        self.ctrl_ring_slot = (self.ctrl_ring_slot + 1) % CTRL_RING_FRAMES;
+        Some(plan)
+    }
+
+    fn prepare_short_prefill_slots(
+        &self,
+        pool: &mut ConcurrentGpuPool,
+        slots: &[(usize, Vec<u32>)],
+    ) -> Result<()> {
+        if let Some(max_slot) = slots.iter().map(|(slot, _)| *slot).max() {
+            pool.ensure_slot_state_mapped(max_slot + 1)?;
+        }
+        if let Some(&max_page) = slots.iter().flat_map(|(_, pages)| pages).max() {
+            pool.ensure_kv_pages_mapped(max_page as usize + 1)?;
+        }
+        if let Some(spec) = pool.spec.as_mut() {
+            for &(slot, _) in slots {
+                if slot < spec.spec_slots {
+                    spec.ssm_bank[slot] = 0;
+                    spec.deferred_gdn.clear_slot(slot);
+                }
+            }
+        }
+        let stream = self.backend.raw_stream();
+        for (slot, bytes) in short_prefill_slot_runs(slots) {
+            self.mem_ops.memset_zero_async(pool.slot_base(slot), bytes, stream)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::gpu_engine) fn prefill_slots_batched_cuda(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -956,7 +1137,7 @@ impl LiveQwen4Engine {
         slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
     ) -> Option<Result<Vec<SlotPrefillOutcome>>> {
         let n = slots.len();
-        if !(2..=MAX_BATCHED_SHORT_PREFILL).contains(&n)
+        if !(1..=MAX_BATCHED_SHORT_PREFILL).contains(&n)
             || n != jobs.len()
             || self.kv_cache_dtype != KvCacheDType::FP8E4M3
             || !self.use_sm120
@@ -974,51 +1155,27 @@ impl LiveQwen4Engine {
             }
         }
 
+        let resident = if n == 1 {
+            let slot = self.bg_prefill.as_ref()?.slot;
+            if slot == slots[0].0 || !jobs[0].can_yield_prefill()
+                || (self.dflash2.is_some()
+                    && pool.spec.as_ref().is_none_or(|spec| slot.max(slots[0].0) >= spec.spec_slots))
+            {
+                return None;
+            }
+            if let Err(err) = self.transfer_resident_prefill_state(pool, slot, total_b, false) {
+                return Some(Err(err));
+            }
+            Some(slot)
+        } else {
+            None
+        };
         let res: Result<Vec<SlotPrefillOutcome>> = (|| {
             let t0 = Instant::now();
             let stream = self.backend.raw_stream();
             self.release_single_stream_l2_persist();
-            let mut max_page = 0u32;
-            let mut max_slot = 0usize;
-            for (s, pt) in slots {
-                max_slot = max_slot.max(*s + 1);
-                if let Some(&mp) = pt.iter().max() {
-                    max_page = max_page.max(mp);
-                }
-            }
-            if max_slot > 0 {
-                pool.ensure_slot_state_mapped(max_slot)?;
-            }
-            if max_page > 0 || !slots[0].1.is_empty() {
-                pool.ensure_kv_pages_mapped(max_page as usize + 1)?;
-            }
-            if let Some(spec) = pool.spec.as_mut() {
-                for &(slot, _) in slots {
-                    if slot < spec.spec_slots {
-                        spec.ssm_bank[slot] = 0;
-                        spec.deferred_gdn.clear_slot(slot);
-                    }
-                }
-            }
+            self.prepare_short_prefill_slots(pool, slots)?;
             pool.row_slots.clear();
-
-            for &(slot, _) in slots {
-                for lin in 0..CONCURRENT_GDN_LAYERS {
-                    let ssm_ptr = pool.slot_ssm_bank_ptrs(slot, lin).0;
-                    let conv_ptr = pool.slot_conv_ptr(slot, lin);
-                    self.mem_ops
-                        .memset_zero_async(ssm_ptr, CONCURRENT_SSM_LAYER_BYTES, stream)?;
-                    self.mem_ops
-                        .memset_zero_async(conv_ptr, CONCURRENT_CONV_LAYER_BYTES, stream)?;
-                }
-                if self.ple_layer1.is_some() {
-                    self.mem_ops.memset_zero_async(
-                        pool.slot_ple_ptr(slot),
-                        CONCURRENT_PLE_CONV_BYTES,
-                        stream,
-                    )?;
-                }
-            }
 
             let mut toks = Vec::with_capacity(total_b);
             let mut pos_t = Vec::with_capacity(total_b);
@@ -1091,6 +1248,8 @@ impl LiveQwen4Engine {
                 )?;
             }
 
+            let mut gdn_slices = [BatchedPrefillGdnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
+            let scatter = self.stage_short_prefill_scatter(pool, slots, &lens);
             let mut attn_slices = [BatchedPrefillAttnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
             for (i, (&(off, len), (_, pt))) in row_slices.iter().zip(slots).enumerate() {
                 let mut pt_arr = [0u32; 32];
@@ -1154,7 +1313,6 @@ impl LiveQwen4Engine {
                 }
                 let multi = match &self.layers[l].attn {
                     AttnGpu::Linear(_) => {
-                        let mut gdn_slices = [BatchedPrefillGdnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
                         for (i, (&(off, len), &(slot, _))) in row_slices.iter().zip(slots).enumerate() {
                             gdn_slices[i] = BatchedPrefillGdnSlice {
                                 row_offset: off,
@@ -1169,14 +1327,15 @@ impl LiveQwen4Engine {
                             ssm_ptr_table: 0,
                             conv_ptr_table: 0,
                             conv_tickets: 0,
-                            count: n,
-                            slices: gdn_slices,
+                            slices: &gdn_slices[..n],
                         }
                     }
                     AttnGpu::Full(_) => {
                         let kv = &pool.kv_layers[full_idx];
+                        let scatter = scatter.map(|(ptrs, descs)| (ptrs + (full_idx * 64) as u64, descs));
                         full_idx += 1;
                         MultiSlotLayer::BatchedPrefillAttn {
+                            scatter,
                             decode_c: 0,
                             k_pages: kv.k_pages.device_ptr(),
                             v_pages: kv.v_pages.device_ptr(),
@@ -1185,8 +1344,7 @@ impl LiveQwen4Engine {
                             page_tables: 0,
                             seq_lens: 0,
                             max_pages_per_seq: 0,
-                            count: n,
-                            slices: attn_slices,
+                            slices: &attn_slices[..n],
                         }
                     }
                 };
@@ -1252,16 +1410,20 @@ impl LiveQwen4Engine {
             if self.dflash2.is_some() && pool.spec.is_some() {
                 for (&(off, len), (&(slot, _), job)) in row_slices.iter().zip(slots.iter().zip(jobs)) {
                     if let Some(ref mut d) = self.dflash2 {
-                        d.coverage.reset();
+                        reset_short_prefill_ring(job, &mut d.coverage, || {
+                            self.mem_ops.memset_zero_async(d.ring.device_ptr(), d.ring.bytes(), stream)
+                        })?;
                     }
                     self.dflash2_ingest_forward_at_tap_row(0, len, len, off)?;
                     self.handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
                 }
             }
 
-            self.invalidate_qsa();
-            self.cur_pos = 0;
-            self.mtp_kv_valid_len = 0;
+            if resident.is_none() {
+                self.invalidate_qsa();
+                self.cur_pos = 0;
+                self.mtp_kv_valid_len = 0;
+            }
 
             let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
             let mut outcomes = Vec::with_capacity(n);
@@ -1283,6 +1445,11 @@ impl LiveQwen4Engine {
             }
             Ok(outcomes)
         })();
+        if let Some(slot) = resident
+            && let Err(err) = self.transfer_resident_prefill_state(pool, slot, total_b, true)
+        {
+            return Some(Err(err));
+        }
         Some(res)
     }
 
@@ -1333,46 +1500,7 @@ impl LiveQwen4Engine {
             self.flush_deferred_gdn_replay_slots(pool, &decode_slot_ids)?;
             self.stage_concurrent_slot_tables(pool, decode_rows)?;
 
-            let mut max_page = 0u32;
-            let mut max_slot = 0usize;
-            for (s, pt) in slots {
-                max_slot = max_slot.max(*s + 1);
-                if let Some(&mp) = pt.iter().max() {
-                    max_page = max_page.max(mp);
-                }
-            }
-            if max_slot > 0 {
-                pool.ensure_slot_state_mapped(max_slot)?;
-            }
-            if max_page > 0 || !slots[0].1.is_empty() {
-                pool.ensure_kv_pages_mapped(max_page as usize + 1)?;
-            }
-            if let Some(spec) = pool.spec.as_mut() {
-                for &(slot, _) in slots {
-                    if slot < spec.spec_slots {
-                        spec.ssm_bank[slot] = 0;
-                        spec.deferred_gdn.clear_slot(slot);
-                    }
-                }
-            }
-
-            for &(slot, _) in slots {
-                for lin in 0..CONCURRENT_GDN_LAYERS {
-                    let ssm_ptr = pool.slot_ssm_bank_ptrs(slot, lin).0;
-                    let conv_ptr = pool.slot_conv_ptr(slot, lin);
-                    self.mem_ops
-                        .memset_zero_async(ssm_ptr, CONCURRENT_SSM_LAYER_BYTES, stream)?;
-                    self.mem_ops
-                        .memset_zero_async(conv_ptr, CONCURRENT_CONV_LAYER_BYTES, stream)?;
-                }
-                if self.ple_layer1.is_some() {
-                    self.mem_ops.memset_zero_async(
-                        pool.slot_ple_ptr(slot),
-                        CONCURRENT_PLE_CONV_BYTES,
-                        stream,
-                    )?;
-                }
-            }
+            self.prepare_short_prefill_slots(pool, slots)?;
 
             let mut toks = Vec::with_capacity(total_b);
             let mut pos_t = Vec::with_capacity(total_b);
@@ -1475,6 +1603,8 @@ impl LiveQwen4Engine {
                 )?;
             }
 
+            let mut gdn_slices = [BatchedPrefillGdnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
+            let scatter = self.stage_short_prefill_scatter(pool, slots, &lens);
             let mut attn_slices = [BatchedPrefillAttnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
             for (i, (&(off, len), (_, pt))) in row_slices.iter().zip(slots).enumerate() {
                 let mut pt_arr = [0u32; 32];
@@ -1596,8 +1726,6 @@ impl LiveQwen4Engine {
                 let multi = match &self.layers[l].attn {
                     AttnGpu::Linear(_) => {
                         let tbl_off = (lin_idx * MAX_CONCURRENT_SLOTS * 8) as u64;
-                        let mut gdn_slices =
-                            [BatchedPrefillGdnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
                         for (i, (&(off, len), &(slot, _))) in row_slices.iter().zip(slots).enumerate() {
                             gdn_slices[i] = BatchedPrefillGdnSlice {
                                 row_offset: off,
@@ -1612,14 +1740,15 @@ impl LiveQwen4Engine {
                             ssm_ptr_table: pool.ssm_ptr_tables.device_ptr() + tbl_off,
                             conv_ptr_table: pool.conv_ptr_tables.device_ptr() + tbl_off,
                             conv_tickets: pool.conv_tickets.device_ptr(),
-                            count: n,
-                            slices: gdn_slices,
+                            slices: &gdn_slices[..n],
                         }
                     }
                     AttnGpu::Full(_) => {
                         let kv = &pool.kv_layers[full_idx];
+                        let scatter = scatter.map(|(ptrs, descs)| (ptrs + (full_idx * 64) as u64, descs));
                         full_idx += 1;
                         MultiSlotLayer::BatchedPrefillAttn {
+                            scatter,
                             decode_c: c as i32,
                             k_pages: kv.k_pages.device_ptr(),
                             v_pages: kv.v_pages.device_ptr(),
@@ -1628,8 +1757,7 @@ impl LiveQwen4Engine {
                             page_tables: pool.page_tables.device_ptr(),
                             seq_lens: pool.seq_lens.device_ptr(),
                             max_pages_per_seq: pool.max_pages_per_seq as i32,
-                            count: n,
-                            slices: attn_slices,
+                            slices: &attn_slices[..n],
                         }
                     }
                 };
@@ -1716,7 +1844,9 @@ impl LiveQwen4Engine {
                     row_slices.iter().zip(slots.iter().zip(jobs))
                 {
                     if let Some(ref mut d) = self.dflash2 {
-                        d.coverage.reset();
+                        reset_short_prefill_ring(job, &mut d.coverage, || {
+                            self.mem_ops.memset_zero_async(d.ring.device_ptr(), d.ring.bytes(), stream)
+                        })?;
                     }
                     self.dflash2_ingest_forward_at_tap_row(0, len, len, off)?;
                     self.handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
@@ -1868,7 +1998,7 @@ impl LiveQwen4Engine {
             let max_splits_fit = pool.spec.as_ref().map_or(1, |sp| {
                 let cap_elems = sp.dflash2_splitkv_out.bytes() / 4;
                 let per_split = c * 16 * 256;
-                if per_split == 0 { 1 } else { (cap_elems / per_split).clamp(1, 32) }
+                cap_elems.checked_div(per_split).unwrap_or(1).clamp(1, 32)
             });
             let mixed_v25_splits = if self.v25_plain_attn_enabled
                 && self.kernels.v25_loaded().iter().all(|&ok| ok)
@@ -2010,13 +2140,14 @@ impl LiveQwen4Engine {
                         qsa_min_len,
                     );
                     if plan.is_some() {
+                        q.ensure_mapped(end, true, p_rows)?;
                         let positions = qsa_chunk_positions(cur.start as i32, p_rows as i32);
                         self.mem_ops.memcpy_htod_async(
                             q.positions.device_ptr(),
                             i32_slice_as_bytes(&positions),
                             stream,
                         )?;
-                        q.valid_len = cur.start + p_rows;
+                        q.valid_len = end;
                     }
                     plan
                 }
@@ -2412,8 +2543,8 @@ impl LiveQwen4Engine {
                 weights_fingerprint: self.weights_fingerprint,
             };
 
-            let mut best: Option<(&'static str, bool, Arc<FrozenToolState>)> = None;
-            let mut consider = |tier: &'static str, is_l1: bool, cand: Option<Arc<FrozenToolState>>| {
+            let mut best: Option<(&'static str, bool, SessionRestore)> = None;
+            let mut consider = |tier: &'static str, is_l1: bool, cand: Option<SessionRestore>| {
                 let Some(st) = cand.filter(|st| snapshot_is_compatible(st.header(), &compat_ctx)) else {
                     return;
                 };
@@ -2433,7 +2564,7 @@ impl LiveQwen4Engine {
                     .draft_resident_pool
                     .lookup_longest_prefix(tenant_id, sid, tokens, now)
                     .map(|(_, st)| Arc::clone(st));
-                consider("draft_resident", false, draft_hit);
+                consider("draft_resident", false, draft_hit.map(SessionRestore::Snapshot));
             }
 
             if !req.no_store
@@ -2441,11 +2572,11 @@ impl LiveQwen4Engine {
             {
                 if let Some((tool, rel)) = req.contract.and_then(super::parse_ws_contract_pair) {
                     let hit = bank.resolve_for_request(Some(tool), rel, tokens);
-                    consider("l1_tool_bank", true, hit);
+                    consider("l1_tool_bank", true, hit.map(SessionRestore::Snapshot));
                 }
                 let hib_tool = super::hibernate_tool_id_for_tenant(tenant_id);
                 let hib_hit = bank.resolve_exact_tool(&hib_tool, None, tokens);
-                consider("l1_tool_bank", true, hib_hit);
+                consider("l1_tool_bank", true, hib_hit.map(SessionRestore::Snapshot));
             }
 
             if !req.no_store
@@ -2482,9 +2613,7 @@ impl LiveQwen4Engine {
                         blind_key: blind_key.as_ref(),
                         cache_turn: None,
                     };
-                    let sess_hit = self
-                        .lookup_session_state(&sp, tokens, &compat_ctx)
-                        .map(Arc::new);
+                    let sess_hit = self.lookup_session_state(&sp, tokens, &compat_ctx);
                     let tier = if blind_key.is_some() {
                         "l2_blind"
                     } else {
@@ -2499,21 +2628,21 @@ impl LiveQwen4Engine {
                     .static_prefix_cache
                     .lookup_prefix_inclusive(tenant_id, tokens, now)
                     .cloned();
-                consider("l2_static", false, static_hit);
+                consider("l2_static", false, static_hit.map(SessionRestore::Snapshot));
 
                 let radix_hit = self
                     .unified_radix_cache
                     .lookup_longest_inclusive(tenant_id, tokens, now)
                     .map(|hit| Arc::clone(hit.ssm_slot_data))
                     .filter(|st| super::should_restore_radix_snapshot(tokens.len(), st.header()));
-                consider("l2_radix", false, radix_hit);
+                consider("l2_radix", false, radix_hit.map(SessionRestore::Snapshot));
             }
 
             if let Some((tier, is_l1, state)) = best {
                 let depth = state.header().prompt_token_len;
                 let t_rest = Instant::now();
-                let rest_res = if is_l1 {
-                    self.restore_tool_state(&state)
+                let rest_res = if is_l1 && let SessionRestore::Snapshot(tool) = &state {
+                    self.restore_tool_state(tool)
                 } else {
                     self.restore_session_state(&state)
                 };

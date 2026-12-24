@@ -160,8 +160,10 @@ pub fn trace_ring_slots(bytes: usize) -> usize {
 
 pub fn decode_trace_ring(raw: &[u8]) -> Vec<GpuRoundStamp> {
     let mut out: Vec<GpuRoundStamp> = raw
-        .chunks_exact(GPU_ROUND_STAMP_BYTES)
-        .filter_map(GpuRoundStamp::from_le_bytes)
+        .as_chunks::<GPU_ROUND_STAMP_BYTES>()
+        .0
+        .iter()
+        .filter_map(|row| GpuRoundStamp::from_le_bytes(row))
         .filter(|s| s.tve != 0)
         .collect();
     out.sort_by_key(|s| s.round);

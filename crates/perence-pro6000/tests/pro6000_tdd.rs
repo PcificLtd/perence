@@ -116,8 +116,9 @@ fn vram_planner_exact_fp8_and_bf16_kv_math_and_1m_budget_with_ecc() {
         assert_eq!(plan.qsa_indexer_bytes, qsa_indexer_cache_bytes(ctx, false));
         assert_eq!(
             plan.qsa_indexer_bytes,
-            qwen4_server::gpu_engine::qsa_indexer_cache_bytes_fp8(
+            qwen4_server::gpu_engine::qsa_indexer_cache_bytes_fp8_chunked(
                 ctx,
+                perence_pro6000::PRO6000_PREFILL_CHUNK,
                 plan.elastic_vmm_granularity_bytes
             )
         );
@@ -152,8 +153,12 @@ fn vram_planner_exact_fp8_and_bf16_kv_math_and_1m_budget_with_ecc() {
 
     let s512 = qsa_score_scratch_bytes(RTX_PRO_6000_SM_COUNT, 524_288);
     let s1m = qsa_score_scratch_bytes(RTX_PRO_6000_SM_COUNT, 1_048_576);
-    assert!((1_400 * MIB..=1_600 * MIB).contains(&s512), "512K scratch={s512}");
-    assert!((2_800 * MIB..=3 * GIB).contains(&s1m), "1M scratch={s1m}");
+    for (blocks, actual) in [(131_072, s512), (262_144, s1m)] {
+        let rows = qwen4_server::gpu_engine::qsa_score_scratch_rows_for_ctx_and_vram(
+            RTX_PRO_6000_SM_COUNT, blocks, ecc_vram,
+        );
+        assert_eq!(actual, rows * blocks * size_of::<f32>());
+    }
 
     let bf16_1m = plan_pro6000_vram(Pro6000VramRequest {
         total_vram_bytes: ecc_vram,

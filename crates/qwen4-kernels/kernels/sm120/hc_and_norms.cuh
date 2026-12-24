@@ -1805,7 +1805,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_hc_up_mix_bf16_v34_sm
         const int kb_in = kb_a & 7;
         const int col_b = (lane & 15) << 2;
         const int k_elem = lane << 3;
+#if defined(QWEN4_PRO6000_SM120A)
+        #pragma unroll 4
+#else
         #pragma unroll 1
+#endif
         for (int ri = 0; ri < 8; ++ri) {
             const int r = (warp << 3) + ri;
             const int m = m_base + r;
@@ -1885,10 +1889,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_hc_up_mix_bf16_v34_sm
                 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     const int r = (mg << 5) + (mt << 4) + g;
+#if defined(QWEN4_PRO6000_SM120A)
+                    const int row = (mg << 5) + (mt << 4) + (lane & 15);
+                    const int col = (ks << 5) + (lane & 16);
+                    ldmatrix_m8n8_x4_bf16_v36(&s_a[kt][row][v26_swz64(row, col)],
+                                               af[mt][0], af[mt][1], af[mt][2], af[mt][3]);
+#else
                     af[mt][0] = lds_b32_v26(&s_a[kt][r][v26_swz64(r, bo)]);
                     af[mt][1] = lds_b32_v26(&s_a[kt][r + 8][v26_swz64(r + 8, bo)]);
                     af[mt][2] = lds_b32_v26(&s_a[kt][r][v26_swz64(r, bo + 16)]);
                     af[mt][3] = lds_b32_v26(&s_a[kt][r + 8][v26_swz64(r + 8, bo + 16)]);
+#endif
                     sfa[mt] = *reinterpret_cast<const uint32_t*>(&s_asc[kt][r + ((t & 1) << 3)][so]);
                 }
                 #pragma unroll
@@ -1941,8 +1952,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_hc_up_mix_bf16_v34_sm
             const int m_lo = m_base + rl;
             const int m_hi = m_base + rh;
 
+#if defined(QWEN4_PRO6000_SM120A)
+            constexpr bool mix_padding = true;
+#else
+            constexpr bool mix_padding = false;
+#endif
             float2 nlo0 = make_float2(0.0f, 0.0f), nlo1 = nlo0;
-            if (m_lo < B) {
+            if (mix_padding || m_lo < B) {
                 nlo0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_norm[rl][lc0]));
                 nlo1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_norm[rl][lc1]));
                 mix[mt][0][0] = fmaf(sigmoid_f(u[mt][0][0] * up_combined_alpha), nlo0.x, mix[mt][0][0]);
@@ -1951,7 +1967,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_hc_up_mix_bf16_v34_sm
                 mix[mt][1][1] = fmaf(sigmoid_f(u[mt][1][1] * up_combined_alpha), nlo1.y, mix[mt][1][1]);
             }
             float2 nhi0 = make_float2(0.0f, 0.0f), nhi1 = nhi0;
-            if (m_hi < B) {
+            if (mix_padding || m_hi < B) {
                 nhi0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_norm[rh][lc0]));
                 nhi1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_norm[rh][lc1]));
                 mix[mt][0][2] = fmaf(sigmoid_f(u[mt][0][2] * up_combined_alpha), nhi0.x, mix[mt][0][2]);

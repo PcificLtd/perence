@@ -16,16 +16,19 @@ use qwen4_core::{
     NUM_EXPERTS, NUM_LAYERS, VOCAB_SIZE,
 };
 use qwen4_kernels::backend::{
-    CudaEvent, ElasticVmmKvPool, HostNumaVmmBuffer,
+    CudaEvent, ElasticVmmKvPool, GreenContextPartitionPlan, HostNumaVmmBuffer,
     PinnedHostBuffer, UmaDeviceOrVmmBuffer,
 };
 use qwen4_kernels::{
-    CapturedGraph, ComputeBackend, CudaBackend, CudaFunction, DeviceBuffer, encode_fp8_e4m3, encode_nvfp4_e2m1,
+    CapturedGraph, ComputeBackend, CudaBackend, CudaFunction, DeviceBuffer, encode_fp8_e4m3,
 };
-use qwen4_weights::flat_image::{drop_file_page_cache, stream_flat_payload_pipelined};
+use qwen4_weights::flat_image::{
+    FlatPackBuffer, drop_file_page_cache, probe_flat_filesystem,
+    stream_flat_payload_pipelined,
+};
 use qwen4_weights::{
-    EngramCachePolicy, FlatDType, FlatImageHeader, FlatImageLayout, FlatLoadMode, LoadFilter, MmapHugeAnon, SafetensorsIndex, SsdEngramRuntime, WeightsError,
-    read_flat_image_header, save_flat_payload_atomic, swizzle_nvfp4_scales_128x4,
+    EngramCachePolicy, FlatDType, FlatImageHeader, FlatImageLayout, FlatLoadMode, LoadFilter, SafetensorsIndex, SsdEngramRuntime, WeightsError,
+    read_flat_image_header, swizzle_nvfp4_scales_128x4,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -330,7 +333,31 @@ impl RecurrentCheckpointBank {
     }
 }
 
-pub(in crate::gpu_engine) enum PackTask {
+const EXPERT_ELEMENTS: usize = HIDDEN_SIZE * qwen4_core::MOE_INTERMEDIATE_SIZE;
+
+#[derive(Clone, Copy)]
+struct ExpertOffsets {
+    u8_off: usize,
+    sc_off: usize,
+    ts_off: usize,
+}
+
+impl ExpertOffsets {
+    fn reserve(layout: &mut FlatImageLayout, prefix: &str, projection: &str) -> Self {
+        let name = format!("{prefix}.mlp.packed.{projection}");
+        let mut reserve = |suffix: &str, width, dtype| {
+            let shape = if dtype == FlatDType::F32 { vec![NUM_EXPERTS] } else { vec![NUM_EXPERTS, width] };
+            layout.reserve(format!("{name}.{suffix}"), NUM_EXPERTS * width, shape, dtype, 1.0) as usize
+        };
+        Self {
+            u8_off: reserve("u8", EXPERT_ELEMENTS / 2, FlatDType::U8),
+            sc_off: reserve("sc", EXPERT_ELEMENTS / 16, FlatDType::Fp8E4M3),
+            ts_off: reserve("ts", 4, FlatDType::F32),
+        }
+    }
+}
+
+enum PackTask {
     CopyRaw {
         src_name: String,
         dst_off: usize,
@@ -361,86 +388,204 @@ pub(in crate::gpu_engine) enum PackTask {
         sc_off: usize,
         ts_off: usize,
     },
-    PackMtpGateUpToNvfp4 {
-        e_start: usize,
-        e_end: usize,
-        g_u8_off: usize,
-        g_sc_off: usize,
-        g_ts_off: usize,
-        u_u8_off: usize,
-        u_sc_off: usize,
-        u_ts_off: usize,
+    MtpGateUp {
+        experts: std::ops::Range<usize>,
+        outputs: [ExpertOffsets; 2],
     },
-    PackMtpDownToNvfp4 {
-        e_start: usize,
-        e_end: usize,
-        u8_off: usize,
-        sc_off: usize,
-        ts_off: usize,
+    MtpDown {
+        experts: std::ops::Range<usize>,
+        output: ExpertOffsets,
     },
 }
 
-pub(in crate::gpu_engine) fn quantize_bf16_matrix_to_nvfp4(
-    raw: &[u8],
-    n: usize,
-    k: usize,
-    dst_u8: &mut [u8],
-    dst_sc: &mut [u8],
-) -> f32 {
-    let mut gmax = 0.0f32;
-    for i in 0..(n * k) {
-        let v = bf16_to_f32(raw, i).abs();
-        if v > gmax {
-            gmax = v;
+fn prioritize_pack(tasks: &mut [PackTask]) {
+    let largest = tasks.iter().enumerate().filter_map(|(index, task)| match task {
+        PackTask::QuantNvfp4 { n, k, .. } | PackTask::QuantFp8 { n, k, .. } => {
+            Some((index, n.saturating_mul(*k)))
         }
+        _ => None,
+    }).max_by_key(|&(_, size)| size);
+    if let Some((index, _)) = largest {
+        tasks[..=index].rotate_right(1);
     }
+}
+
+#[inline]
+fn nvfp4_code(value: f32) -> u8 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 28) & 0x08) as u8;
+    let a = bits & 0x7fff_ffff;
+    let mag = u8::from(a > 0.25f32.to_bits())
+        + u8::from(a >= 0.75f32.to_bits())
+        + u8::from(a > 1.25f32.to_bits())
+        + u8::from(a >= 1.75f32.to_bits())
+        + u8::from(a > 2.5f32.to_bits())
+        + u8::from(a >= 3.5f32.to_bits())
+        + u8::from(a > 5.0f32.to_bits());
+    sign | mag
+}
+
+fn quantize_bf16_matrix_to_nvfp4(
+    raw: &[u8],
+    packed: &mut [u8],
+    scales: &mut [u8],
+    workers: usize,
+) -> Result<f32> {
+    if !raw.len().is_multiple_of(32) || raw.len() / 4 != packed.len() || raw.len() / 32 != scales.len() {
+        bail!("inconsistent BF16 and packed NVFP4 matrix lengths");
+    }
+    let gmax = bf16_max_abs(raw);
     let ts = if gmax > 0.0 { gmax / (6.0 * 64.0) } else { 1.0 };
-    let groups_per_row = k / 16;
-    for r in 0..n {
-        let row_base = r * k;
-        let p_row = &mut dst_u8[r * (k / 2)..(r + 1) * (k / 2)];
-        let s_row = &mut dst_sc[r * groups_per_row..(r + 1) * groups_per_row];
-        for (g, sc_slot) in s_row.iter_mut().enumerate() {
-            let base = row_base + g * 16;
-            let mut bmax = 0.0f32;
-            for j in 0..16 {
-                let v = bf16_to_f32(raw, base + j).abs();
-                if v > bmax {
-                    bmax = v;
-                }
-            }
+    let encode = |src: &[u8], weights: &mut [u8], factors: &mut [u8]| {
+        for ((block, codes), scale) in src.as_chunks::<32>().0.iter()
+            .zip(weights.as_chunks_mut::<8>().0).zip(factors)
+        {
+            let bmax = bf16_max_abs(block);
             let raw_sc = if bmax > 0.0 { bmax / (6.0 * ts) } else { 0.0 };
             let sc_byte = encode_fp8_e4m3(raw_sc);
-            *sc_slot = sc_byte;
+            *scale = sc_byte;
             let eff_sc = qwen4_kernels::decode_fp8_e4m3(sc_byte) * ts;
             let inv = if eff_sc > 0.0 { 1.0 / eff_sc } else { 0.0 };
-            for j in 0..8 {
-                let lo = encode_nvfp4_e2m1(bf16_to_f32(raw, base + j * 2) * inv);
-                let hi = encode_nvfp4_e2m1(bf16_to_f32(raw, base + j * 2 + 1) * inv);
-                p_row[g * 8 + j] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+            for (j, out) in codes.iter_mut().enumerate() {
+                let lo = nvfp4_code(bf16_to_f32(block, j * 2) * inv);
+                let hi = nvfp4_code(bf16_to_f32(block, j * 2 + 1) * inv);
+                *out = lo | (hi << 4);
             }
         }
+    };
+    if workers <= 1 || scales.len() <= 1 {
+        encode(raw, packed, scales);
+    } else {
+        let groups = scales.len().div_ceil(workers);
+        let mut parts = raw.chunks(groups * 32)
+            .zip(packed.chunks_mut(groups * 8))
+            .zip(scales.chunks_mut(groups));
+        if let Some(((first, out), factors)) = parts.next() {
+            std::thread::scope(|scope| -> Result<()> {
+                for ((src, dst), sc) in parts {
+                    std::thread::Builder::new().spawn_scoped(scope, move || encode(src, dst, sc))?;
+                }
+                encode(first, out, factors);
+                Ok(())
+            })?;
+        }
     }
-    ts
+    Ok(ts)
 }
 
-pub(in crate::gpu_engine) struct BuildWeightsOptions<'a> {
-    pub(in crate::gpu_engine) prec: DensePrecision,
-    pub(in crate::gpu_engine) include_vision: bool,
-    pub(in crate::gpu_engine) include_ple: bool,
-    pub(in crate::gpu_engine) include_mtp: bool,
-    pub(in crate::gpu_engine) nvfp4_lm_head: bool,
-    pub(in crate::gpu_engine) swizzle_nvfp4_scales: bool,
-    pub(in crate::gpu_engine) save_cache: Option<&'a Path>,
+fn pack_workers(first: Option<&PackTask>, cpus: usize) -> (usize, usize) {
+    let budget = cpus.clamp(1, 20);
+    let lanes = match first {
+        Some(PackTask::QuantNvfp4 { n, k, .. }) if n.saturating_mul(*k) >= 64 << 20 => {
+            budget.div_ceil(2).min(8)
+        }
+        _ => 1,
+    };
+    (budget - (lanes - 1), lanes)
 }
 
-pub(in crate::gpu_engine) fn build_device_weights_parallel(
-    backend: &CudaBackend,
-    idx: &SafetensorsIndex,
-    opts: BuildWeightsOptions<'_>,
-) -> Result<(DeviceFlatWeights, Option<Vec<u16>>)> {
-    let prec = opts.prec;
-    let swizzle_scales = opts.swizzle_nvfp4_scales;
+struct SourceWeights {
+    idx: SafetensorsIndex,
+    layout: FlatImageLayout,
+    tasks: Vec<PackTask>,
+    pos_embed_off: Option<(usize, usize)>,
+    prec: DensePrecision,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartupWeights {
+    bytes: usize,
+    nvfp4_head: bool,
+    bf16: [bool; 3],
+}
+
+impl StartupWeights {
+    fn from_image(header: Option<&FlatImageHeader>, source: Option<&FlatImageLayout>) -> Option<Self> {
+        let (bytes, tensors) = if let Some(header) = header {
+            (usize::try_from(header.data_len).ok()?, header.tensors.as_slice())
+        } else {
+            let layout = source?;
+            (layout.padded_data_len(), layout.tensors())
+        };
+        let nvfp4_head = tensors.iter().find(|t| t.name == "lm_head.weight").is_some_and(|head| {
+            head.dtype == FlatDType::Nvfp4Packed && head.shape == [VOCAB_SIZE, HIDDEN_SIZE]
+        });
+        let bf16 = Bf16Warmup::COLUMNS.map(|n| tensors.iter().any(|t| {
+            t.dtype == FlatDType::Bf16
+                && t.shape == [n, HIDDEN_SIZE]
+                && t.len == (n * HIDDEN_SIZE * 2) as u64
+        }));
+        Some(Self { bytes, nvfp4_head, bf16 })
+    }
+}
+
+struct Bf16Warmup {
+    shapes: Vec<(i32, i32, i32)>,
+    input: usize,
+    output: usize,
+    bytes: usize,
+}
+
+impl Bf16Warmup {
+    const COLUMNS: [usize; 3] = [qwen4_core::LINEAR_NUM_VALUE_HEADS, NUM_EXPERTS, QSA_INDEX_QK_DIM];
+
+    fn new(
+        profile: &qwen4_core::HardwareProfile,
+        image: Option<StartupWeights>,
+        chunk: usize,
+        sparse: bool,
+    ) -> Option<Self> {
+        if !is_pro_6000(profile) {
+            return None;
+        }
+        let mut shapes = Vec::new();
+        for (n, active) in Self::COLUMNS.into_iter().zip(image?.bf16) {
+            if !active || (n == QSA_INDEX_QK_DIM && !sparse) {
+                continue;
+            }
+            for batch in (8..=64).step_by(8).chain([96, 128, 256]).take_while(|&b| b <= chunk) {
+                shapes.push((n as i32, batch as i32, HIDDEN_SIZE as i32));
+            }
+        }
+        let columns = shapes.iter().map(|s| s.0 as usize).max()?;
+        let rows = shapes.iter().map(|s| s.1 as usize).max()?;
+        let input = columns * HIDDEN_SIZE * 2;
+        let output = input + rows * HIDDEN_SIZE * 2;
+        let bytes = output + columns * rows * 4;
+        Some(Self { shapes, input, output, bytes })
+    }
+
+    fn run(&self, backend: &CudaBackend, cb: &CublasTensorCore, stream: *mut c_void) -> Result<()> {
+        let zero = backend.alloc_device_bytes(self.bytes)?;
+        let base = zero.device_ptr();
+        let submitted = self.shapes.iter().try_for_each(|&dims| {
+            cb.gemm_bf16_f32(base, base + self.input as u64, base + self.output as u64, dims)
+        });
+        finish_copies(submitted, [backend.synchronize_raw_stream(stream).context("wait for BF16 prewarm")])
+    }
+}
+
+fn should_pack_mapped(profile: &qwen4_core::HardwareProfile, filesystem: &str) -> bool {
+    is_pro_6000(profile) && filesystem == "tmpfs"
+}
+
+fn plan_source_weights(
+    config: &LiveEngineConfig,
+    prec: DensePrecision,
+    read_raw: bool,
+) -> Result<SourceWeights> {
+    let filter = LoadFilter {
+        skip_visual: !config.enable_vision,
+        skip_mtp: !config.enable_mtp,
+        skip_ple_table: !config.enable_ssd_engram,
+    };
+    let dir = &config.checkpoint_dir;
+    let idx = if read_raw && probe_flat_filesystem(dir).mode != FlatLoadMode::Network {
+        SafetensorsIndex::open_for_packing(dir, filter)
+    } else {
+        SafetensorsIndex::open_dir(dir, filter)
+    }.context("open safetensors checkpoint directory")?;
+    let swizzle_scales = config.swizzle_nvfp4_scales;
     let mut layout = FlatImageLayout::new();
     let mut tasks: Vec<PackTask> = Vec::with_capacity(2560);
 
@@ -469,8 +614,12 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         let meta = idx
             .tensor_meta(name)
             .ok_or_else(|| anyhow!("missing dense tensor `{name}` in safetensors"))?;
-        let n = meta.shape[0];
-        let k = meta.shape[1];
+        let &[n, k, ..] = meta.shape.as_slice() else {
+            bail!("dense tensor `{name}` has no matrix dimensions");
+        };
+        if n == 0 || k == 0 || n.checked_mul(k).is_none_or(|len| len > meta.byte_len / 2) {
+            bail!("invalid dense tensor layout for `{name}`");
+        }
         match effective_dense_prec(k, p, allow_nvfp4) {
             DensePrecision::StockBf16 => {
                 let off = layout.reserve(name, meta.byte_len, vec![n, k], FlatDType::Bf16, 1.0)
@@ -543,38 +692,79 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
     let reserve_hc = |layout: &mut FlatImageLayout,
                       tasks: &mut Vec<PackTask>,
                       prefix: &str,
-                      with_inject: bool,
-                      p: DensePrecision|
-     -> Result<()> {
+                      with_inject: bool| -> Result<()> {
         reserve_raw(layout, tasks, &format!("{prefix}.hc_norm.weight"))?;
-        reserve_dense(
-            layout,
-            tasks,
-            &format!("{prefix}.input_mix_weight_down.weight"),
-            p,
-            true,
-        )?;
-        reserve_dense(
-            layout,
-            tasks,
-            &format!("{prefix}.input_mix_weight_up.weight"),
-            p,
-            true,
-        )?;
+        for side in ["down", "up"] {
+            let name = format!("{prefix}.input_mix_weight_{side}.weight");
+            reserve_dense(layout, tasks, &name, prec, true)?;
+        }
         if with_inject {
-            reserve_dense(
-                layout,
-                tasks,
-                &format!("{prefix}.block_inject_weight.weight"),
-                DensePrecision::StockBf16,
-                false,
-            )?;
+            let name = format!("{prefix}.block_inject_weight.weight");
+            reserve_dense(layout, tasks, &name, DensePrecision::StockBf16, false)?;
         }
         Ok(())
     };
 
+    let reserve_layer = |layout: &mut FlatImageLayout,
+                         tasks: &mut Vec<PackTask>,
+                         prefix: &str,
+                         layer: Option<usize>| -> Result<()> {
+        for block in ["attn", "mlp"] {
+            reserve_hc(layout, tasks, &format!("{prefix}.{block}_hyper_connection"), true)?;
+        }
+        if layer.is_some_and(|l| !(l + 1).is_multiple_of(FULL_ATTENTION_INTERVAL)) {
+            for projection in ["in_proj_qkv", "in_proj_z"] {
+                let name = format!("{prefix}.linear_attn.{projection}.weight");
+                reserve_dense(layout, tasks, &name, prec, true)?;
+            }
+            for projection in ["in_proj_a", "in_proj_b"] {
+                let name = format!("{prefix}.linear_attn.{projection}.weight");
+                reserve_dense(layout, tasks, &name, DensePrecision::StockBf16, false)?;
+            }
+            for name in ["conv1d.weight", "A_log", "dt_bias", "norm.weight"] {
+                reserve_raw(layout, tasks, &format!("{prefix}.linear_attn.{name}"))?;
+            }
+            let name = format!("{prefix}.linear_attn.out_proj.weight");
+            reserve_dense(layout, tasks, &name, prec, true)?;
+        } else {
+            if let Some(l) = layer {
+                let indexer = qsa_indexer_tensor_names(l);
+                if indexer.iter().all(|(name, _)| idx.contains(name)) {
+                    for (i, (name, bytes)) in indexer.iter().enumerate() {
+                        let meta = idx.tensor_meta(name).context("missing indexer tensor")?;
+                        let shape: &[usize] = if i == 0 {
+                            &[QSA_INDEX_QK_DIM, HIDDEN_SIZE]
+                        } else {
+                            &[QSA_HEAD_DIM]
+                        };
+                        if meta.dtype != qwen4_core::DType::BF16 || meta.shape != shape || meta.byte_len != *bytes {
+                            bail!("unexpected BF16 indexer layout for `{name}`");
+                        }
+                        reserve_raw(layout, tasks, name)?;
+                    }
+                }
+            }
+            for projection in ["q", "k", "v", "o"] {
+                let name = format!("{prefix}.self_attn.{projection}_proj.weight");
+                reserve_dense(layout, tasks, &name, prec, true)?;
+            }
+            for head in ["q", "k"] {
+                reserve_raw(layout, tasks, &format!("{prefix}.self_attn.{head}_norm.weight"))?;
+            }
+        }
+
+        let gate = format!("{prefix}.mlp.gate.weight");
+        reserve_dense(layout, tasks, &gate, DensePrecision::StockBf16, false)?;
+        for projection in ["gate_proj", "up_proj", "down_proj"] {
+            let name = format!("{prefix}.mlp.shared_expert.{projection}.weight");
+            reserve_dense(layout, tasks, &name, prec, true)?;
+        }
+        let shared_gate = format!("{prefix}.mlp.shared_expert_gate.weight");
+        reserve_dense(layout, tasks, &shared_gate, DensePrecision::StockBf16, false)
+    };
+
     let mut pos_embed_off: Option<(usize, usize)> = None;
-    if opts.include_vision {
+    if config.enable_vision {
         let vit_specs = vit_tensor_specs();
         let has_all_vit = vit_specs.iter().all(|spec| {
             let alt = spec.name.strip_prefix("model.").unwrap_or(&spec.name);
@@ -617,219 +807,24 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
     )?;
 
     for l in 0..NUM_LAYERS {
-        if l == 1 && opts.include_ple {
+        if l == 1 && config.enable_ssd_engram {
             let pfx = "model.language_model.layers.1.ple";
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.key_proj.weight"),
-                prec,
-                true,
-            )?;
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.value_proj.weight"),
-                prec,
-                true,
-            )?;
-            reserve_raw(&mut layout, &mut tasks, &format!("{pfx}.norm_query.weight"))?;
-            reserve_raw(&mut layout, &mut tasks, &format!("{pfx}.norm_key.weight"))?;
-            reserve_raw(&mut layout, &mut tasks, &format!("{pfx}.norm_conv.weight"))?;
-            reserve_raw(&mut layout, &mut tasks, &format!("{pfx}.conv1d.weight"))?;
-        }
-
-        let pfx = format!("model.language_model.layers.{l}");
-        reserve_hc(
-            &mut layout,
-            &mut tasks,
-            &format!("{pfx}.attn_hyper_connection"),
-            true,
-            prec,
-        )?;
-        reserve_hc(
-            &mut layout,
-            &mut tasks,
-            &format!("{pfx}.mlp_hyper_connection"),
-            true,
-            prec,
-        )?;
-
-        if (l + 1).is_multiple_of(FULL_ATTENTION_INTERVAL) {
-            let indexer = qsa_indexer_tensor_names(l);
-            if indexer.iter().all(|(name, _)| idx.contains(name)) {
-                for (i, (name, bytes)) in indexer.iter().enumerate() {
-                    let meta = idx.tensor_meta(name).context("missing indexer tensor")?;
-                    let shape: &[usize] = if i == 0 {
-                        &[QSA_INDEX_QK_DIM, HIDDEN_SIZE]
-                    } else {
-                        &[QSA_HEAD_DIM]
-                    };
-                    if meta.dtype != qwen4_core::DType::BF16 || meta.shape != shape || meta.byte_len != *bytes {
-                        bail!("unexpected BF16 indexer layout for `{name}`");
-                    }
-                    reserve_raw(&mut layout, &mut tasks, name)?;
-                }
+            for name in ["key_proj", "value_proj"] {
+                reserve_dense(&mut layout, &mut tasks, &format!("{pfx}.{name}.weight"), prec, true)?;
             }
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.self_attn.q_proj.weight"),
-                prec,
-                true,
-            )?;
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.self_attn.k_proj.weight"),
-                prec,
-                true,
-            )?;
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.self_attn.v_proj.weight"),
-                prec,
-                true,
-            )?;
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.self_attn.o_proj.weight"),
-                prec,
-                true,
-            )?;
-            reserve_raw(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.self_attn.q_norm.weight"),
-            )?;
-            reserve_raw(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.self_attn.k_norm.weight"),
-            )?;
-        } else {
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.linear_attn.in_proj_qkv.weight"),
-                prec,
-                true,
-            )?;
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.linear_attn.in_proj_z.weight"),
-                prec,
-                true,
-            )?;
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.linear_attn.in_proj_a.weight"),
-                DensePrecision::StockBf16,
-                false,
-            )?;
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.linear_attn.in_proj_b.weight"),
-                DensePrecision::StockBf16,
-                false,
-            )?;
-            reserve_raw(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.linear_attn.conv1d.weight"),
-            )?;
-            reserve_raw(&mut layout, &mut tasks, &format!("{pfx}.linear_attn.A_log"))?;
-            reserve_raw(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.linear_attn.dt_bias"),
-            )?;
-            reserve_raw(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.linear_attn.norm.weight"),
-            )?;
-            reserve_dense(
-                &mut layout,
-                &mut tasks,
-                &format!("{pfx}.linear_attn.out_proj.weight"),
-                prec,
-                true,
-            )?;
+            for name in ["norm_query", "norm_key", "norm_conv", "conv1d"] {
+                reserve_raw(&mut layout, &mut tasks, &format!("{pfx}.{name}.weight"))?;
+            }
         }
-
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{pfx}.mlp.gate.weight"),
-            DensePrecision::StockBf16,
-            false,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{pfx}.mlp.shared_expert.gate_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{pfx}.mlp.shared_expert.up_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{pfx}.mlp.shared_expert.down_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{pfx}.mlp.shared_expert_gate.weight"),
-            DensePrecision::StockBf16,
-            false,
-        )?;
-
-        for &(proj, u8_per_e, sc_per_e) in &[
-            ("gate_proj", 512 * 1024, 512 * 128),
-            ("up_proj", 512 * 1024, 512 * 128),
-            ("down_proj", 2048 * 256, 2048 * 32),
-        ] {
-            let u8_off = layout.reserve(
-                format!("{pfx}.mlp.packed.{proj}.u8"),
-                NUM_EXPERTS * u8_per_e,
-                vec![NUM_EXPERTS, u8_per_e],
-                FlatDType::U8,
-                1.0,
-            ) as usize;
-            let sc_off = layout.reserve(
-                format!("{pfx}.mlp.packed.{proj}.sc"),
-                NUM_EXPERTS * sc_per_e,
-                vec![NUM_EXPERTS, sc_per_e],
-                FlatDType::Fp8E4M3,
-                1.0,
-            ) as usize;
-            let ts_off = layout.reserve(
-                format!("{pfx}.mlp.packed.{proj}.ts"),
-                NUM_EXPERTS * 4,
-                vec![NUM_EXPERTS],
-                FlatDType::F32,
-                1.0,
-            ) as usize;
+        let pfx = format!("model.language_model.layers.{l}");
+        reserve_layer(&mut layout, &mut tasks, &pfx, Some(l))?;
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            let ExpertOffsets { u8_off, sc_off, ts_off } = ExpertOffsets::reserve(&mut layout, &pfx, proj);
             tasks.push(PackTask::PackExperts {
                 layer: l,
                 proj,
-                u8_per_e,
-                sc_per_e,
+                u8_per_e: EXPERT_ELEMENTS / 2,
+                sc_per_e: EXPERT_ELEMENTS / 16,
                 u8_off,
                 sc_off,
                 ts_off,
@@ -842,9 +837,8 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         &mut tasks,
         "model.language_model.hyper_connection_mixer",
         false,
-        prec,
     )?;
-    let lm_prec = if opts.nvfp4_lm_head {
+    let lm_prec = if config.nvfp4_lm_head {
         DensePrecision::Nvfp4Dense
     } else {
         prec
@@ -854,237 +848,172 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         &mut tasks,
         "lm_head.weight",
         lm_prec,
-        opts.nvfp4_lm_head,
+        config.nvfp4_lm_head,
     )?;
 
-    if opts.include_mtp {
-        reserve_raw(&mut layout, &mut tasks, "mtp.pre_fc_norm_embedding.weight")?;
-        reserve_raw(&mut layout, &mut tasks, "mtp.pre_fc_norm_hidden.weight")?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            "mtp.fc_embedding.weight",
-            prec,
-            true,
-        )?;
-        reserve_dense(&mut layout, &mut tasks, "mtp.fc_hidden.weight", prec, true)?;
-        reserve_hc(
-            &mut layout,
-            &mut tasks,
-            "mtp.hyper_connection_mixer",
-            false,
-            prec,
-        )?;
-
+    if config.enable_mtp {
+        for input in ["embedding", "hidden"] {
+            reserve_raw(&mut layout, &mut tasks, &format!("mtp.pre_fc_norm_{input}.weight"))?;
+        }
+        for input in ["embedding", "hidden"] {
+            let name = format!("mtp.fc_{input}.weight");
+            reserve_dense(&mut layout, &mut tasks, &name, prec, true)?;
+        }
+        reserve_hc(&mut layout, &mut tasks, "mtp.hyper_connection_mixer", false)?;
         let mp = "mtp.layers.0";
-        reserve_hc(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.attn_hyper_connection"),
-            true,
-            prec,
-        )?;
-        reserve_hc(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.mlp_hyper_connection"),
-            true,
-            prec,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.self_attn.q_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.self_attn.k_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.self_attn.v_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.self_attn.o_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_raw(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.self_attn.q_norm.weight"),
-        )?;
-        reserve_raw(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.self_attn.k_norm.weight"),
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.mlp.gate.weight"),
-            DensePrecision::StockBf16,
-            false,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.mlp.shared_expert.gate_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.mlp.shared_expert.up_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.mlp.shared_expert.down_proj.weight"),
-            prec,
-            true,
-        )?;
-        reserve_dense(
-            &mut layout,
-            &mut tasks,
-            &format!("{mp}.mlp.shared_expert_gate.weight"),
-            DensePrecision::StockBf16,
-            false,
-        )?;
-
-        let g_u8_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.gate_proj.u8",
-            NUM_EXPERTS * 512 * 1024,
-            vec![NUM_EXPERTS, 512 * 1024],
-            FlatDType::U8,
-            1.0,
-        ) as usize;
-        let g_sc_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.gate_proj.sc",
-            NUM_EXPERTS * 512 * 128,
-            vec![NUM_EXPERTS, 512 * 128],
-            FlatDType::Fp8E4M3,
-            1.0,
-        ) as usize;
-        let g_ts_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.gate_proj.ts",
-            NUM_EXPERTS * 4,
-            vec![NUM_EXPERTS],
-            FlatDType::F32,
-            1.0,
-        ) as usize;
-        let u_u8_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.up_proj.u8",
-            NUM_EXPERTS * 512 * 1024,
-            vec![NUM_EXPERTS, 512 * 1024],
-            FlatDType::U8,
-            1.0,
-        ) as usize;
-        let u_sc_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.up_proj.sc",
-            NUM_EXPERTS * 512 * 128,
-            vec![NUM_EXPERTS, 512 * 128],
-            FlatDType::Fp8E4M3,
-            1.0,
-        ) as usize;
-        let u_ts_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.up_proj.ts",
-            NUM_EXPERTS * 4,
-            vec![NUM_EXPERTS],
-            FlatDType::F32,
-            1.0,
-        ) as usize;
-        let d_u8_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.down_proj.u8",
-            NUM_EXPERTS * 2048 * 256,
-            vec![NUM_EXPERTS, 2048 * 256],
-            FlatDType::U8,
-            1.0,
-        ) as usize;
-        let d_sc_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.down_proj.sc",
-            NUM_EXPERTS * 2048 * 32,
-            vec![NUM_EXPERTS, 2048 * 32],
-            FlatDType::Fp8E4M3,
-            1.0,
-        ) as usize;
-        let d_ts_off = layout.reserve(
-            "mtp.layers.0.mlp.packed.down_proj.ts",
-            NUM_EXPERTS * 4,
-            vec![NUM_EXPERTS],
-            FlatDType::F32,
-            1.0,
-        ) as usize;
-
-        for chunk in 0..16 {
-            let e_start = chunk * 16;
-            let e_end = e_start + 16;
-            tasks.push(PackTask::PackMtpGateUpToNvfp4 {
-                e_start,
-                e_end,
-                g_u8_off,
-                g_sc_off,
-                g_ts_off,
-                u_u8_off,
-                u_sc_off,
-                u_ts_off,
-            });
-            tasks.push(PackTask::PackMtpDownToNvfp4 {
-                e_start,
-                e_end,
-                u8_off: d_u8_off,
-                sc_off: d_sc_off,
-                ts_off: d_ts_off,
-            });
+        reserve_layer(&mut layout, &mut tasks, mp, None)?;
+        let [gate, up, down] = ["gate_proj", "up_proj", "down_proj"]
+            .map(|proj| ExpertOffsets::reserve(&mut layout, mp, proj));
+        for first in (0..NUM_EXPERTS).step_by(16) {
+            let experts = first..(first + 16).min(NUM_EXPERTS);
+            tasks.push(PackTask::MtpGateUp { experts: experts.clone(), outputs: [gate, up] });
+            tasks.push(PackTask::MtpDown { experts, output: down });
         }
     }
 
-    let data_len = layout.padded_data_len();
-    let mut backing = MmapHugeAnon::new(data_len).context("alloc 2MiB staging buffer")?;
-    let base_addr = backing.as_mut_ptr() as usize;
-    let num_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(16)
-        .clamp(1, 20);
+    Ok(SourceWeights { idx, layout, tasks, pos_embed_off, prec })
+}
+
+fn source_upload_staging<T>(
+    budget: usize,
+    bytes: usize,
+    allocate: impl FnOnce(usize) -> Result<T>,
+) -> Option<T> {
+    if budget != SNAPSHOT_BUFFER_BYTES || bytes < budget {
+        return None;
+    }
+    match allocate(budget) {
+        Ok(staging) => Some(staging),
+        Err(err) => {
+            warn!(error = %err, "pinned staging unavailable, using pageable weight uploads");
+            None
+        }
+    }
+}
+
+fn stream_pageable_payload(
+    payload: &[u8],
+    copy: impl Fn(usize, &[u8]) -> Result<()> + Sync,
+) -> Result<()> {
+    if payload.is_empty() {
+        bail!("cannot upload an empty weight image");
+    }
+    let chunk = payload.len().div_ceil(16);
+    std::thread::scope(|scope| {
+        let jobs = payload.chunks(chunk).enumerate().map(|(i, part)| {
+            let copy = &copy;
+            std::thread::Builder::new().spawn_scoped(scope, move || copy(i * chunk, part))
+        }).collect::<std::io::Result<Vec<_>>>()?;
+        finish_copies(Ok(()), jobs.into_iter().map(|job| finish_load("weight upload", job)))
+    })
+}
+
+fn pinned_uploader<'a>(
+    backend: &'a CudaBackend,
+    target: &'a DeviceBuffer,
+    workers: usize,
+) -> Result<impl Fn(usize, usize, &[u8]) -> Result<()> + Sync + 'a> {
+    let streams = (0..workers)
+        .map(|_| backend.create_nonblocking_stream())
+        .collect::<Result<Vec<_>, _>>()
+        .context("create weight copy streams")?;
+    Ok(move |worker: usize, offset: usize, bytes: &[u8]| {
+        if offset.checked_add(bytes.len()).is_none_or(|end| end > target.bytes()) {
+            bail!("weight upload exceeds target allocation");
+        }
+        let stream = &streams[worker];
+        let submitted = unsafe {
+            backend.copy_htod_async_on_stream(
+                target.device_ptr() + offset as u64, bytes, stream.raw(),
+            )
+        }.context("submit pinned upload");
+        finish_copies(submitted, [stream.synchronize().context("finish pinned upload")])
+    })
+}
+
+struct PackRegions<'a>(Mutex<BTreeMap<usize, &'a mut [u8]>>);
+
+impl<'a> PackRegions<'a> {
+    fn new(backing: &'a mut [u8]) -> Self {
+        Self(Mutex::new(BTreeMap::from([(0, backing)])))
+    }
+
+    fn take(&self, offset: usize, len: usize) -> Result<&'a mut [u8]> {
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        let end = offset.checked_add(len).context("weight offset overflow")?;
+        let mut free = self.0.lock().map_err(|_| anyhow!("weight region lock poisoned"))?;
+        let (&base, region) = free.range(..=offset).next_back().context("weight region already claimed")?;
+        if end - base > region.len() {
+            bail!("overlapping or out-of-bounds packed tensor at {offset}..{end}");
+        }
+        let block = free.remove(&base).context("missing weight region")?;
+        let (prefix, tail) = block.split_at_mut(offset - base);
+        let (dst, suffix) = tail.split_at_mut(len);
+        if !prefix.is_empty() {
+            free.insert(base, prefix);
+        }
+        if !suffix.is_empty() {
+            free.insert(end, suffix);
+        }
+        Ok(dst)
+    }
+
+    fn pack_mtp(
+        &self,
+        raw: &[u8],
+        experts: std::ops::Range<usize>,
+        outputs: &[ExpertOffsets],
+    ) -> Result<()> {
+        const BYTES: usize = EXPERT_ELEMENTS * 2;
+        const WEIGHTS: usize = EXPERT_ELEMENTS / 2;
+        const SCALES: usize = EXPERT_ELEMENTS / 16;
+        if !(1..=2).contains(&outputs.len()) || experts.end > NUM_EXPERTS
+            || raw.len() < experts.end * outputs.len() * BYTES
+        {
+            bail!("invalid MTP expert projection lengths");
+        }
+        for e in experts {
+            for (i, dst) in outputs.iter().enumerate() {
+                let start = (e * outputs.len() + i) * BYTES;
+                let weights = self.take(dst.u8_off + e * WEIGHTS, WEIGHTS)?;
+                let scales = self.take(dst.sc_off + e * SCALES, SCALES)?;
+                let ts = quantize_bf16_matrix_to_nvfp4(&raw[start..start + BYTES], weights, scales, 1)?;
+                self.take(dst.ts_off + e * 4, 4)?.copy_from_slice(&ts.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fill_packed_weights(idx: &SafetensorsIndex, tasks: &[PackTask], backing: &mut [u8]) -> Result<()> {
+    let regions = PackRegions::new(backing);
+    let cpus = std::thread::available_parallelism().map_or(16, usize::from);
+    let (workers, lanes) = pack_workers(tasks.first(), cpus);
+    let num_workers = workers.min(tasks.len());
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
 
     std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
-            let tasks_ref = &tasks;
-            let next_ref = &next_idx;
-            scope.spawn(move || {
+            let next = &next_idx;
+            let regions = &regions;
+            let worker = move || -> Result<()> {
+                let mut scratch = Vec::new();
                 loop {
-                    let ti = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if ti >= tasks_ref.len() {
-                        break;
-                    }
-                    match &tasks_ref[ti] {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(task) = tasks.get(index) else {
+                        return Ok(());
+                    };
+                    match task {
                         PackTask::CopyRaw {
                             src_name,
                             dst_off,
                             len,
                         } => {
-                            let src = idx.tensor_bytes(src_name).expect("raw tensor bytes");
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *dst_off) as *mut u8,
-                                    *len,
-                                )
-                            };
-                            dst.copy_from_slice(src);
+                            let dst = regions.take(*dst_off, *len)?;
+                            idx.read_tensor_into(src_name, dst)?;
                         }
                         PackTask::QuantFp8 {
                             src_name,
@@ -1093,21 +1022,11 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                             w_off,
                             s_off,
                         } => {
-                            let raw = idx.tensor_bytes(src_name).expect("fp8 src bytes");
+                            let raw = idx.packing_bytes(src_name, &mut scratch, 32 << 20)?;
                             let n = *n;
                             let k = *k;
-                            let dst_w = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *w_off) as *mut u8,
-                                    n * k,
-                                )
-                            };
-                            let dst_s = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *s_off) as *mut u8,
-                                    n * 4,
-                                )
-                            };
+                            let dst_w = regions.take(*w_off, n * k)?;
+                            let dst_s = regions.take(*s_off, n * 4)?;
                             for r in 0..n {
                                 let row_base = r * k;
                                 let mut amax = 0.0f32;
@@ -1136,39 +1055,20 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                             swizzled_s_off,
                             ts_off,
                         } => {
-                            let raw = idx.tensor_bytes(src_name).expect("nvfp4 src bytes");
+                            let raw = idx.packing_bytes(src_name, &mut scratch, 32 << 20)?;
                             let n = *n;
                             let k = *k;
-                            let dst_w = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *w_off) as *mut u8,
-                                    n * (k / 2),
-                                )
-                            };
-                            let dst_s = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *s_off) as *mut u8,
-                                    n * (k / 16),
-                                )
-                            };
-                            let ts = quantize_bf16_matrix_to_nvfp4(raw, n, k, dst_w, dst_s);
+                            let dst_w = regions.take(*w_off, n * (k / 2))?;
+                            let dst_s = regions.take(*s_off, n * (k / 16))?;
+                            let ts = quantize_bf16_matrix_to_nvfp4(
+                                raw, dst_w, dst_s, if index == 0 { lanes } else { 1 },
+                            )?;
                             if let Some(swz_off) = *swizzled_s_off {
-                                let swz = swizzle_nvfp4_scales_128x4(dst_s, n, k / 16)
-                                    .expect("swizzle NVFP4 scales 128x4");
-                                let dst_swz = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + swz_off) as *mut u8,
-                                        swz.len(),
-                                    )
-                                };
+                                let swz = swizzle_nvfp4_scales_128x4(dst_s, n, k / 16)?;
+                                let dst_swz = regions.take(swz_off, swz.len())?;
                                 dst_swz.copy_from_slice(&swz);
                             }
-                            let dst_ts = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *ts_off) as *mut u8,
-                                    4,
-                                )
-                            };
+                            let dst_ts = regions.take(*ts_off, 4)?;
                             dst_ts.copy_from_slice(&ts.to_le_bytes());
                         }
                         PackTask::PackExperts {
@@ -1180,155 +1080,77 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
                             sc_off,
                             ts_off,
                         } => {
-                            let dst_u8 = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *u8_off) as *mut u8,
-                                    NUM_EXPERTS * *u8_per_e,
-                                )
-                            };
-                            let dst_sc = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *sc_off) as *mut u8,
-                                    NUM_EXPERTS * *sc_per_e,
-                                )
-                            };
-                            let dst_ts = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + *ts_off) as *mut u8,
-                                    NUM_EXPERTS * 4,
-                                )
-                            };
-                            for e in 0..NUM_EXPERTS {
-                                let base = format!(
-                                    "model.language_model.layers.{layer}.mlp.experts.{e}.{proj}"
+                            let dst_u8 = regions.take(*u8_off, NUM_EXPERTS * *u8_per_e)?;
+                            let dst_sc = regions.take(*sc_off, NUM_EXPERTS * *sc_per_e)?;
+                            let dst_ts = regions.take(*ts_off, NUM_EXPERTS * 4)?;
+                            for (e, ((weight, scale), factor)) in dst_u8.chunks_mut(*u8_per_e)
+                                .zip(dst_sc.chunks_mut(*sc_per_e))
+                                .zip(dst_ts.as_chunks_mut::<4>().0)
+                                .enumerate()
+                            {
+                                let mut name = format!(
+                                    "model.language_model.layers.{layer}.mlp.experts.{e}.{proj}.weight"
                                 );
-                                let u8_b =
-                                    idx.tensor_bytes(&format!("{base}.weight")).expect("u8");
-                                let sc_b = idx
-                                    .tensor_bytes(&format!("{base}.weight_scale"))
-                                    .expect("sc");
-                                let ts_b = idx
-                                    .tensor_bytes(&format!("{base}.weight_scale_2"))
-                                    .expect("ts");
-                                dst_u8[e * *u8_per_e..(e + 1) * *u8_per_e]
-                                    .copy_from_slice(u8_b);
-                                dst_sc[e * *sc_per_e..(e + 1) * *sc_per_e]
-                                    .copy_from_slice(sc_b);
-                                dst_ts[e * 4..(e + 1) * 4].copy_from_slice(&ts_b[..4]);
+                                idx.read_tensor_into(&name, weight)?;
+                                name.push_str("_scale");
+                                idx.read_tensor_into(&name, scale)?;
+                                name.push_str("_2");
+                                idx.read_tensor_into(&name, factor)?;
                             }
                         }
-                        PackTask::PackMtpGateUpToNvfp4 {
-                            e_start,
-                            e_end,
-                            g_u8_off,
-                            g_sc_off,
-                            g_ts_off,
-                            u_u8_off,
-                            u_sc_off,
-                            u_ts_off,
-                        } => {
-                            let raw_all = idx
-                                .tensor_bytes("mtp.layers.0.mlp.experts.gate_up_proj")
-                                .expect("mtp gate_up_proj");
-                            let half_bytes = 512 * 2048 * 2;
-                            let exp_bytes = half_bytes * 2;
-                            let u8_per_e = 512 * 1024;
-                            let sc_per_e = 512 * 128;
-                            for e in *e_start..*e_end {
-                                let g_raw = &raw_all[e * exp_bytes..e * exp_bytes + half_bytes];
-                                let u_raw =
-                                    &raw_all[e * exp_bytes + half_bytes..(e + 1) * exp_bytes];
-                                let g_u8 = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *g_u8_off + e * u8_per_e) as *mut u8,
-                                        u8_per_e,
-                                    )
-                                };
-                                let g_sc = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *g_sc_off + e * sc_per_e) as *mut u8,
-                                        sc_per_e,
-                                    )
-                                };
-                                let g_ts =
-                                    quantize_bf16_matrix_to_nvfp4(g_raw, 512, 2048, g_u8, g_sc);
-                                unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *g_ts_off + e * 4) as *mut u8,
-                                        4,
-                                    )
-                                }
-                                .copy_from_slice(&g_ts.to_le_bytes());
-
-                                let u_u8 = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *u_u8_off + e * u8_per_e) as *mut u8,
-                                        u8_per_e,
-                                    )
-                                };
-                                let u_sc = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *u_sc_off + e * sc_per_e) as *mut u8,
-                                        sc_per_e,
-                                    )
-                                };
-                                let u_ts =
-                                    quantize_bf16_matrix_to_nvfp4(u_raw, 512, 2048, u_u8, u_sc);
-                                unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *u_ts_off + e * 4) as *mut u8,
-                                        4,
-                                    )
-                                }
-                                .copy_from_slice(&u_ts.to_le_bytes());
-                            }
-                        }
-                        PackTask::PackMtpDownToNvfp4 {
-                            e_start,
-                            e_end,
-                            u8_off,
-                            sc_off,
-                            ts_off,
-                        } => {
-                            let raw_all = idx
-                                .tensor_bytes("mtp.layers.0.mlp.experts.down_proj")
-                                .expect("mtp down_proj");
-                            let exp_bytes = 2048 * 512 * 2;
-                            let u8_per_e = 2048 * 256;
-                            let sc_per_e = 2048 * 32;
-                            for e in *e_start..*e_end {
-                                let d_raw = &raw_all[e * exp_bytes..(e + 1) * exp_bytes];
-                                let d_u8 = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *u8_off + e * u8_per_e) as *mut u8,
-                                        u8_per_e,
-                                    )
-                                };
-                                let d_sc = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *sc_off + e * sc_per_e) as *mut u8,
-                                        sc_per_e,
-                                    )
-                                };
-                                let d_ts =
-                                    quantize_bf16_matrix_to_nvfp4(d_raw, 2048, 512, d_u8, d_sc);
-                                unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + *ts_off + e * 4) as *mut u8,
-                                        4,
-                                    )
-                                }
-                                .copy_from_slice(&d_ts.to_le_bytes());
-                            }
-                        }
+                        PackTask::MtpGateUp { experts, outputs } => regions.pack_mtp(
+                            idx.tensor_bytes("mtp.layers.0.mlp.experts.gate_up_proj")?,
+                            experts.clone(),
+                            outputs,
+                        )?,
+                        PackTask::MtpDown { experts, output } => regions.pack_mtp(
+                            idx.tensor_bytes("mtp.layers.0.mlp.experts.down_proj")?,
+                            experts.clone(),
+                            std::slice::from_ref(output),
+                        )?,
                     }
                 }
-            });
+            };
+            jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                worker().inspect_err(|_| next.store(tasks.len(), Ordering::Relaxed))
+            })?);
         }
+        finish_copies(Ok(()), jobs.into_iter().map(|job| finish_load("weight pack", job)))
+    })
+}
+
+fn build_device_weights_parallel(
+    backend: &Arc<CudaBackend>,
+    source: SourceWeights,
+    save_cache: Option<&Path>,
+    budget: usize,
+    reusable_restore: &mut Option<PinnedHostBuffer>,
+) -> Result<(DeviceFlatWeights, Option<Vec<u16>>)> {
+    let SourceWeights { ref idx, layout, mut tasks, pos_embed_off, prec } = source;
+    let data_len = layout.padded_data_len();
+    let profile = backend.device_properties().hardware_profile();
+    if is_pro_6000(&profile) {
+        prioritize_pack(&mut tasks);
+    }
+    let reserve = Instant::now();
+    let in_place = save_cache.filter(|path| {
+        should_pack_mapped(&profile, probe_flat_filesystem(path).fs_name)
     });
+    let mut stage = match in_place {
+        Some(path) => {
+            let available = read_proc_mem_available_bytes()
+                .into_iter().chain(read_cgroup_v2_available_bytes()).min();
+            FlatPackBuffer::mapped(data_len, path, available)
+                .with_context(|| format!("preallocate temporary image for {}", path.display()))?
+        }
+        None => FlatPackBuffer::anonymous(data_len, save_cache).context("alloc 2MiB staging buffer")?,
+    };
+    let reserve_s = reserve.elapsed().as_secs_f64();
+    let backing = stage.payload_mut();
+    fill_packed_weights(idx, &tasks, backing)?;
 
     let mut header = layout
-        .build_header_for_payload(prec.as_str(), backing.as_slice())
+        .build_header_for_payload(prec.as_str(), backing)
         .context("build flat weight image header")?;
     let ts_map: HashMap<String, f32> = header
         .tensors
@@ -1336,7 +1158,7 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         .filter_map(|t| {
             t.name.strip_suffix(".nvfp4_ts").map(|base| {
                 let off = t.offset as usize;
-                let b = &backing.as_slice()[off..off + 4];
+                let b = &backing[off..off + 4];
                 (
                     base.to_string(),
                     f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
@@ -1350,60 +1172,53 @@ pub(in crate::gpu_engine) fn build_device_weights_parallel(
         }
     }
 
-    if let Some(cache_path) = opts.save_cache {
-        let t_save = Instant::now();
-        let written =
-            save_flat_payload_atomic(&header, &backing.as_slice()[..data_len], cache_path)
-                .with_context(|| {
-                    format!("failed to save .q4bin cache to {}", cache_path.display())
-                })?;
+    let t_save = Instant::now();
+    let packed = stage.publish(&header).with_context(|| {
+        format!("failed to save .q4bin cache to {:?}", save_cache)
+    })?;
+    let src_all = packed.as_ref();
+    if let Some(cache_path) = save_cache {
         info!(
             cache = %cache_path.display(),
-            gb = format_args!("{:.2}", written as f64 / 1e9),
-            secs = format_args!("{:.2}", t_save.elapsed().as_secs_f64()),
+            gb = format_args!("{:.2}", (header.data_offset + header.data_len) as f64 / 1e9),
+            reserve_s = format_args!("{reserve_s:.3}"),
+            in_place = in_place.is_some(),
+            secs = format_args!("{:.3}", t_save.elapsed().as_secs_f64()),
             "saved pre-packed .q4bin cache"
         );
     }
-
-    let pos_embed_u16 = pos_embed_off.map(|(off, len)| {
-        let slice = &backing.as_slice()[off..off + len];
-        let mut u16s = Vec::with_capacity(len / 2);
-        for c in slice.chunks_exact(2) {
-            u16s.push(u16::from_le_bytes([c[0], c[1]]));
-        }
-        u16s
-    });
+    let pos_embed_u16 = pos_embed_off.map(|(off, len)| extract_pos_embed_u16(&src_all[off..off + len]));
 
     let dev_buf = backend
         .alloc_device_bytes_raw(data_len)
         .context("alloc GPU-native DeviceBuffer for weights")?;
-    let dev_ptr = dev_buf.device_ptr();
-    let src_all = &backing.as_slice()[..data_len];
-    let chunk = data_len.div_ceil(16);
-    let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
-    std::thread::scope(|scope| {
-        for t in 0..16 {
-            let start = t * chunk;
-            if start >= data_len {
-                break;
-            }
-            let end = (start + chunk).min(data_len);
-            let part = &src_all[start..end];
-            let err_ref = &first_err;
-            scope.spawn(move || {
-                if let Err(err) = unsafe { backend.copy_htod_disjoint(dev_ptr, start, part) } {
-                    let mut guard = err_ref.lock().expect("lock upload error");
-                    if guard.is_none() {
-                        *guard = Some(anyhow!("parallel HtoD weight upload failed: {err}"));
-                    }
-                }
-            });
+    if let Some((mut staging, copy)) = source_upload_staging(budget, data_len, |size| {
+        Ok((backend.alloc_staging_host_bytes(size)?, pinned_uploader(backend, &dev_buf, BOOT_READERS)?))
+    }) {
+        let registered = staging.is_registered();
+        let started = Instant::now();
+        packed.stream(staging.as_mut_slice(), BOOT_READERS, copy)
+            .context("upload newly packed GPU weights")?;
+        let elapsed = started.elapsed().as_secs_f64();
+        if prepare_capture(staging.as_mut_slice(), budget) {
+            *reusable_restore = Some(staging);
         }
-    });
-    if let Some(err) = first_err.into_inner().expect("unwrap upload error") {
-        return Err(err);
+        info!(
+            workers = BOOT_READERS,
+            pinned_bytes = budget,
+            registered,
+            reused_restore = reusable_restore.is_some(),
+            transfer_ms = format_args!("{:.2}", elapsed * 1000.0),
+            gb_s = format_args!("{:.2}", data_len as f64 / 1e9 / elapsed.max(1e-6)),
+            "uploaded newly packed GPU weights"
+        );
+    } else {
+        let dev_ptr = dev_buf.device_ptr();
+        stream_pageable_payload(src_all, |offset, part| {
+            unsafe { backend.copy_htod_disjoint(dev_ptr, offset, part) }
+                .context("parallel HtoD weight upload")
+        })?;
     }
-    drop(backing);
     Ok((DeviceFlatWeights::new(header, dev_buf), pos_embed_u16))
 }
 
@@ -1538,10 +1353,10 @@ pub(in crate::gpu_engine) fn alloc_full_attn_kv(
     let use_elastic = props.vmm_supported && max_seq_len >= 65_536;
     let min_res = (16_384 * 512 * elem_bytes).min(total_bytes);
     let alloc_buf = |what: &str| -> Result<ElasticKvBacking> {
-        if use_elastic {
-            if let Ok(pool) = backend.alloc_elastic_vmm_kv_pool(total_bytes, min_res, min_res) {
-                return Ok(ElasticKvBacking::ElasticVmm(pool));
-            }
+        if use_elastic
+            && let Ok(pool) = backend.alloc_elastic_vmm_kv_pool(total_bytes, min_res, min_res)
+        {
+            return Ok(ElasticKvBacking::ElasticVmm(pool));
         }
         Ok(ElasticKvBacking::Device(
             backend
@@ -1569,6 +1384,166 @@ pub(in crate::gpu_engine) fn alloc_full_attn_kv(
     Ok((k_cache, v_cache, k_scales, v_scales))
 }
 
+fn prepare_vocab(
+    tok: &Qwen4Tokenizer,
+    cap: usize,
+) -> (Vec<i32>, Arc<crate::json_grammar::GrammarVocab>) {
+    let shortlist = if cap == super::WIDE_L2_SHORTLIST_MAX_TOKENS {
+        tok.build_qwen4_wide_shortlist()
+    } else {
+        tok.build_english_json_shortlist(cap)
+    };
+    (shortlist, Arc::new(crate::json_grammar::GrammarVocab::from_tokenizer(tok)))
+}
+
+const TRIPLE_BYTES: usize = std::mem::size_of::<[i32; 3]>();
+
+fn write_ngram_triples(histories: &[&[i32]], dst: &mut [u8]) -> Result<usize> {
+    let used = histories.len() * TRIPLE_BYTES;
+    let dst = dst.get_mut(..used).context("ngram buffer too small")?;
+    for (slot, history) in dst.as_chunks_mut::<TRIPLE_BYTES>().0.iter_mut().zip(histories) {
+        let triple = SsdEngramRuntime::normalized_ngram_triple(history);
+        slot.copy_from_slice(bytemuck::bytes_of(&triple));
+    }
+    Ok(used)
+}
+
+const STARTUP_RESERVE: usize = 32 << 30;
+
+enum PreparedDraft {
+    Host(Box<Dflash2HostPayload>),
+    Uploaded(Box<LoadedDraft>),
+}
+
+struct LoadedDraft {
+    gpu: Dflash2Gpu,
+    prepare_ms: f64,
+    load_ms: f64,
+    fp8_cache_hit: bool,
+}
+
+impl LoadedDraft {
+    fn upload(
+        backend: &CudaBackend,
+        payload: Dflash2HostPayload,
+        max_b: usize,
+        overlapped: bool,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        let prepare_ms = payload.prepare_ms;
+        let fp8_cache_hit = payload.fp8_cache_hit;
+        let event = overlapped.then(|| backend.create_event()).transpose()?;
+        let upload = Dflash2Gpu::from_host_payload(
+            backend,
+            payload,
+            max_b,
+            parse_dflash2_draft_len_env(std::env::var("QWEN4_DFLASH2_DRAFT_LEN").ok().as_deref()),
+        );
+        let gpu = finish_copies(upload, event.iter().map(|event| {
+            unsafe { event.record_on_raw(std::ptr::null_mut()) }
+                .and_then(|_| event.synchronize())
+                .context("synchronize DFlash2 upload on the default stream")
+        }))?;
+        Ok(Self {
+            gpu,
+            prepare_ms,
+            load_ms: started.elapsed().as_secs_f64() * 1000.0,
+            fp8_cache_hit,
+        })
+    }
+}
+
+struct GreenPartitions<T> {
+    mega_prefill_mixed: Option<T>,
+    ladder: Vec<(u32, T)>,
+}
+
+impl<T> GreenPartitions<T> {
+    fn build(
+        sms: u32,
+        unified: bool,
+        mut allocate: impl FnMut(GreenContextPartitionPlan) -> Option<T>,
+    ) -> Self {
+        let mut partition = |compute_sms| allocate(GreenContextPartitionPlan {
+            compute_sms,
+            decode_sms: sms.saturating_sub(compute_sms),
+        });
+        let mega_prefill_mixed = if sms >= 180 {
+            partition(128.min(sms - 60))
+        } else if !unified && sms == qwen4_core::RTX5090_SM_COUNT as u32 {
+            partition(sms - super::RTX5090_LONG_DECODE_SMS)
+        } else {
+            None
+        };
+        let mut ladder = Vec::new();
+        if sms >= 180 {
+            for requested in super::PRO6000_SM_LADDER_COMPUTE_SMS {
+                if let Some(pair) = partition(requested.min(sms - super::PRO6000_MIN_DECODE_SMS)) {
+                    ladder.push((requested, pair));
+                }
+            }
+        }
+        Self { mega_prefill_mixed, ladder }
+    }
+
+    fn prepare(
+        sms: u32,
+        cancel: &AtomicBool,
+        mut allocate: impl FnMut(GreenContextPartitionPlan) -> Option<T>,
+    ) -> Option<Self> {
+        let mut failed = false;
+        let result = Self::build(sms, false, |plan| {
+            if failed || cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            let pair = allocate(plan);
+            failed = pair.is_none();
+            pair
+        });
+        (!failed && !cancel.load(Ordering::Acquire)).then_some(result)
+    }
+}
+
+fn draft_upload_width(
+    profile: &qwen4_core::HardwareProfile,
+    image: Option<StartupWeights>,
+    initial_free: usize,
+    chunk: usize,
+    max_seq_len: usize,
+) -> Option<usize> {
+    const TABLE_AND_DRAFT_RESERVE: usize = 24 << 30;
+    let image = image?;
+    if !is_pro_6000(profile)
+        || initial_free.checked_sub(image.bytes)? < STARTUP_RESERVE + TABLE_AND_DRAFT_RESERVE
+        || chunk > 10_240
+        || max_seq_len > 1_048_576
+    {
+        return None;
+    }
+    image.nvfp4_head.then(|| cublaslt_nvfp4_bucket_m(chunk.max(MAX_DECODE_BATCH) as i32) as usize)
+}
+
+fn should_overlap_ple_upload(
+    profile: &qwen4_core::HardwareProfile,
+    mode: PleVramMode,
+    total_vram: usize,
+    free_vram: usize,
+    image_bytes: Option<usize>,
+    table_bytes: usize,
+) -> bool {
+    let Some(image_bytes) = image_bytes else {
+        return false;
+    };
+    is_pro_6000(profile)
+        && should_use_vram_resident_ple(
+            mode,
+            total_vram,
+            free_vram.saturating_sub(image_bytes.saturating_add(STARTUP_RESERVE)),
+            table_bytes,
+            profile.unified_memory,
+        )
+}
+
 pub(in crate::gpu_engine) struct EngramAtsGpuDesc {
     pub(in crate::gpu_engine) d_shard_ptrs: DeviceBuffer,
     pub(in crate::gpu_engine) d_layer_mults: DeviceBuffer,
@@ -1580,16 +1555,16 @@ pub(in crate::gpu_engine) struct EngramAtsGpuDesc {
     pub(in crate::gpu_engine) total_rows: u64,
     pub(in crate::gpu_engine) weight_scale: f32,
     pub(in crate::gpu_engine) vram_resident: bool,
-    pub(in crate::gpu_engine) _vram_shards: Vec<DeviceBuffer>,
+    _vram_slab: Option<DeviceBuffer>,
 }
 
 impl EngramAtsGpuDesc {
-    pub(in crate::gpu_engine) fn new(
+    fn bind(
         backend: &CudaBackend,
-        rt: &SsdEngramRuntime,
+        layout: qwen4_weights::EngramAtsTableLayout,
         max_batch: usize,
+        slab: Option<DeviceBuffer>,
     ) -> Result<Self> {
-        let layout = rt.ats_table_layout();
         let mut d_shard_ptrs =
             backend.alloc_device_bytes_raw(layout.shard_base_ptrs.len() * 8)?;
         d_shard_ptrs.copy_from_host(bytemuck::cast_slice(&layout.shard_base_ptrs))?;
@@ -1601,7 +1576,7 @@ impl EngramAtsGpuDesc {
         let mut d_head_vocabs = backend.alloc_device_bytes_raw(layout.head_vocabs.len() * 8)?;
         d_head_vocabs.copy_from_host(bytemuck::cast_slice(&layout.head_vocabs))?;
         let max_batch = max_batch.max(64);
-        let d_ngrams = backend.alloc_uma_or_device_bytes(max_batch * 3 * 4)?;
+        let d_ngrams = backend.alloc_uma_or_device_bytes(max_batch * TRIPLE_BYTES)?;
         Ok(Self {
             d_shard_ptrs,
             d_layer_mults,
@@ -1612,291 +1587,65 @@ impl EngramAtsGpuDesc {
             rows_per_shard: layout.rows_per_shard,
             total_rows: layout.total_rows,
             weight_scale: layout.weight_scale,
-            vram_resident: false,
-            _vram_shards: Vec::new(),
+            vram_resident: slab.is_some(),
+            _vram_slab: slab,
         })
     }
 
-    pub(in crate::gpu_engine) fn new_vram_resident(
-        backend: &CudaBackend,
+    fn new_vram_resident(
+        backend: &Arc<CudaBackend>,
         rt: &SsdEngramRuntime,
         max_batch: usize,
-    ) -> Result<Self> {
-        let layout = rt.ats_table_layout();
-        let spans = rt.shard_file_spans();
-        let num_shards = rt.num_shards();
-        if spans.len() != num_shards || num_shards == 0 {
-            bail!(
-                "PLE shard file spans mismatch: got {} for {num_shards} shards",
-                spans.len()
-            );
-        }
-        let total_bytes: usize = spans.iter().map(|(_, _, len)| *len).sum();
+        capture_budget: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Self, Option<PinnedHostBuffer>)> {
+        let mut layout = rt.ats_table_layout();
+        let started = Instant::now();
+        let readers = if capture_budget == SNAPSHOT_BUFFER_BYTES && rt.shards_on_tmpfs() {
+            RAM_READERS
+        } else {
+            BOOT_READERS
+        };
+        let plan = rt.shard_upload_plan(FlatLoadMode::Auto, capture_budget, readers)?;
+        let total_bytes = plan.data_bytes();
         let vram_slab = backend
             .alloc_device_bytes_vmm_or_raw(total_bytes)
             .with_context(|| format!("alloc contiguous VRAM PLE table ({total_bytes} B)"))?;
         let base_vram_ptr = vram_slab.device_ptr();
-
-        let mut vram_ptrs = Vec::with_capacity(num_shards);
-        #[derive(Clone)]
-        struct PleUploadChunk {
-            path: std::path::PathBuf,
-            file_offset: u64,
-            len: usize,
-            dst_ptr: u64,
+        for (ptr, &off) in layout.shard_base_ptrs.iter_mut().zip(plan.shard_offsets()) {
+            *ptr = base_vram_ptr + off as u64;
         }
-        const CHUNK_BYTES: usize = 64 * 1024 * 1024;
-        const RING_SLOTS: usize = 16;
-        const ALIGN_BYTES: usize = 4096;
-
-        let mut chunks = Vec::new();
-        let mut running_off = 0usize;
-        for (path, file_off, shard_len) in spans {
-            vram_ptrs.push(base_vram_ptr + running_off as u64);
-            let mut pos = 0usize;
-            while pos < shard_len {
-                let take = (shard_len - pos).min(CHUNK_BYTES);
-                chunks.push(PleUploadChunk {
-                    path: path.clone(),
-                    file_offset: file_off + pos as u64,
-                    len: take,
-                    dst_ptr: base_vram_ptr + (running_off + pos) as u64,
-                });
-                pos += take;
+        let mut staging = backend
+            .alloc_staging_host_bytes(plan.staging_bytes())
+            .context("alloc PLE upload buffers")?;
+        let registered = staging.is_registered();
+        let copy = pinned_uploader(backend, &vram_slab, plan.workers())?;
+        let setup_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let transfer = Instant::now();
+        plan.stream(staging.as_mut_slice(), |worker, offset, bytes| {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                bail!("cancelled unused Engram upload");
             }
-            running_off += shard_len;
-        }
-
-        let slot_alloc_bytes = CHUNK_BYTES + 2 * ALIGN_BYTES;
-        let ring_count = RING_SLOTS.min(chunks.len().max(1));
-        let (free_tx, free_rx) = std::sync::mpsc::channel::<PinnedHostBuffer>();
-        let (ready_tx, ready_rx) =
-            std::sync::mpsc::channel::<Result<(PinnedHostBuffer, usize, usize, u64)>>();
-        for idx in 0..ring_count {
-            let buf = backend
-                .alloc_pinned_host_bytes(slot_alloc_bytes)
-                .with_context(|| format!("alloc PLE pinned upload ring slot {idx}"))?;
-            let _ = free_tx.send(buf);
-        }
-
-        let work_queue = std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::VecDeque::from(chunks),
-        ));
-        let free_rx = std::sync::Arc::new(std::sync::Mutex::new(free_rx));
-        let total_chunks = work_queue.lock().map_or(0, |q| q.len());
-        let num_readers = ring_count.clamp(1, 16);
-
-        let dma_streams = [
-            backend
-                .create_nonblocking_stream()
-                .context("create PLE DMA stream 0")?,
-            backend
-                .create_nonblocking_stream()
-                .context("create PLE DMA stream 1")?,
-        ];
-        let upload_res: Result<()> = std::thread::scope(|scope| {
-            for _ in 0..num_readers {
-                let work_q = std::sync::Arc::clone(&work_queue);
-                let f_rx = std::sync::Arc::clone(&free_rx);
-                let r_tx = ready_tx.clone();
-                scope.spawn(move || {
-                    use std::os::unix::fs::FileExt;
-                    let mut opened: HashMap<std::path::PathBuf, (File, bool)> = HashMap::new();
-                    loop {
-                        let chunk = {
-                            let Ok(mut q) = work_q.lock() else { break };
-                            match q.pop_front() {
-                                Some(c) => c,
-                                None => break,
-                            }
-                        };
-                        let mut buf = {
-                            let Ok(rx) = f_rx.lock() else { break };
-                            match rx.recv() {
-                                Ok(b) => b,
-                                Err(_) => break,
-                            }
-                        };
-                        let read_res = (|| -> Result<(usize, usize)> {
-                            let (file, is_direct) = if let Some(entry) = opened.get(&chunk.path) {
-                                (&entry.0, entry.1)
-                            } else {
-                                #[cfg(target_os = "linux")]
-                                let opened_file = {
-                                    use std::os::unix::fs::OpenOptionsExt;
-                                    use std::os::unix::io::AsRawFd;
-                                    match std::fs::OpenOptions::new()
-                                        .read(true)
-                                        .custom_flags(libc::O_DIRECT)
-                                        .open(&chunk.path)
-                                    {
-                                        Ok(f) => (f, true),
-                                        Err(_) => {
-                                            let f = File::open(&chunk.path)?;
-                                            unsafe {
-                                                libc::posix_fadvise(
-                                                    f.as_raw_fd(),
-                                                    0,
-                                                    0,
-                                                    libc::POSIX_FADV_WILLNEED,
-                                                );
-                                            }
-                                            (f, false)
-                                        }
-                                    }
-                                };
-                                #[cfg(not(target_os = "linux"))]
-                                let opened_file = (File::open(&chunk.path)?, false);
-                                opened.insert(chunk.path.clone(), opened_file);
-                                let e = opened.get(&chunk.path).expect("just inserted");
-                                (&e.0, e.1)
-                            };
-                            let aligned_off = chunk.file_offset & !(ALIGN_BYTES as u64 - 1);
-                            let head = (chunk.file_offset - aligned_off) as usize;
-                            let aligned_len = (head + chunk.len + ALIGN_BYTES - 1) & !(ALIGN_BYTES - 1);
-                            let ptr_aligned = (buf.as_ptr() as usize).is_multiple_of(ALIGN_BYTES);
-                            if is_direct && ptr_aligned && aligned_len <= buf.len() {
-                                let mut got = 0usize;
-                                while got < head + chunk.len {
-                                    let want = aligned_len - got;
-                                    let n = file.read_at(
-                                        &mut buf.as_mut_slice()[got..got + want],
-                                        aligned_off + got as u64,
-                                    )?;
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    got += n;
-                                }
-                                if got >= head + chunk.len {
-                                    return Ok((head, chunk.len));
-                                }
-                            }
-                            let dst = &mut buf.as_mut_slice()[..chunk.len];
-                            let mut got = 0usize;
-                            while got < chunk.len {
-                                let n = file.read_at(&mut dst[got..], chunk.file_offset + got as u64)?;
-                                if n == 0 {
-                                    bail!("unexpected EOF reading PLE shard {}", chunk.path.display());
-                                }
-                                got += n;
-                            }
-                            #[cfg(target_os = "linux")]
-                            {
-                                use std::os::unix::io::AsRawFd;
-                                unsafe {
-                                    libc::posix_fadvise(
-                                        file.as_raw_fd(),
-                                        chunk.file_offset as libc::off_t,
-                                        chunk.len as libc::off_t,
-                                        libc::POSIX_FADV_DONTNEED,
-                                    );
-                                }
-                            }
-                            Ok((0usize, chunk.len))
-                        })();
-                        match read_res {
-                            Ok((head, len)) => {
-                                if r_tx.send(Ok((buf, head, len, chunk.dst_ptr))).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = r_tx.send(Err(err));
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-            drop(ready_tx);
-
-            let mut in_flight: std::collections::VecDeque<(PinnedHostBuffer, CudaEvent)> =
-                std::collections::VecDeque::with_capacity(ring_count);
-            let mut completed = 0usize;
-            let mut first_err: Option<anyhow::Error> = None;
-            let mut stream_idx = 0usize;
-            while completed < total_chunks {
-                match ready_rx.recv() {
-                    Ok(Ok((buf, head, len, dst_ptr))) => {
-                        if first_err.is_none() {
-                            let dma_stream = &dma_streams[stream_idx & 1];
-                            stream_idx += 1;
-                            if let Err(err) = unsafe {
-                                backend.copy_htod_async_on_stream(
-                                    dst_ptr,
-                                    &buf.as_slice()[head..head + len],
-                                    dma_stream.raw(),
-                                )
-                            } {
-                                first_err = Some(err.into());
-                            } else if let Ok(ev) = backend.create_event() {
-                                if let Err(err) = ev.record_on(dma_stream) {
-                                    first_err = Some(err.into());
-                                } else {
-                                    in_flight.push_back((buf, ev));
-                                }
-                            } else {
-                                let _ = dma_stream.synchronize();
-                                let _ = free_tx.send(buf);
-                            }
-                        }
-                        if in_flight.len() >= (ring_count / 2).max(1)
-                            && let Some((done_buf, ev)) = in_flight.pop_front()
-                        {
-                            let _ = ev.synchronize();
-                            let _ = free_tx.send(done_buf);
-                        }
-                        completed += 1;
-                    }
-                    Ok(Err(err)) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            while let Some((_buf, ev)) = in_flight.pop_front() {
-                let _ = ev.synchronize();
-            }
-            drop(free_tx);
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-            for dma_stream in &dma_streams {
-                dma_stream.synchronize()?;
-            }
-            Ok(())
-        });
-        upload_res.context("parallel O_DIRECT pinned-ring VRAM PLE upload")?;
-        let _ = rt.maybe_trim_page_cache(EngramCachePolicy::TrimHostRss);
-
-        let mut d_shard_ptrs = backend.alloc_device_bytes_raw(vram_ptrs.len() * 8)?;
-        d_shard_ptrs.copy_from_host(bytemuck::cast_slice(&vram_ptrs))?;
-        let mut d_layer_mults =
-            backend.alloc_device_bytes_raw(layout.layer_multipliers.len() * 8)?;
-        d_layer_mults.copy_from_host(bytemuck::cast_slice(&layout.layer_multipliers))?;
-        let mut d_head_offsets = backend.alloc_device_bytes_raw(layout.head_offsets.len() * 8)?;
-        d_head_offsets.copy_from_host(bytemuck::cast_slice(&layout.head_offsets))?;
-        let mut d_head_vocabs = backend.alloc_device_bytes_raw(layout.head_vocabs.len() * 8)?;
-        d_head_vocabs.copy_from_host(bytemuck::cast_slice(&layout.head_vocabs))?;
-        let max_batch = max_batch.max(64);
-        let d_ngrams = backend.alloc_uma_or_device_bytes(max_batch * 3 * 4)?;
-        Ok(Self {
-            d_shard_ptrs,
-            d_layer_mults,
-            d_head_offsets,
-            d_head_vocabs,
-            d_ngrams,
-            max_batch,
-            rows_per_shard: layout.rows_per_shard,
-            total_rows: layout.total_rows,
-            weight_scale: layout.weight_scale,
-            vram_resident: true,
-            _vram_shards: vec![vram_slab],
+            copy(worker, offset, bytes)
         })
+        .context("upload FP8 PLE shards")?;
+        let transfer_s = transfer.elapsed().as_secs_f64();
+        drop(copy);
+        let capture = prepare_capture(staging.as_mut_slice(), capture_budget).then_some(staging);
+        let _ = rt.maybe_trim_page_cache(EngramCachePolicy::TrimHostRss);
+        info!(
+            workers = plan.workers(),
+            pinned_bytes = plan.staging_bytes(),
+            registered,
+            reused_capture = capture.is_some(),
+            setup_ms = format_args!("{setup_ms:.2}"),
+            transfer_ms = format_args!("{:.2}", transfer_s * 1000.0),
+            gb_s = format_args!("{:.2}", total_bytes as f64 / 1e9 / transfer_s.max(1e-6)),
+            total_ms = format_args!("{:.2}", started.elapsed().as_secs_f64() * 1000.0),
+            "uploaded FP8 PLE shards"
+        );
+
+        Ok((Self::bind(backend, layout, max_batch, Some(vram_slab))?, capture))
     }
 }
 
@@ -1983,10 +1732,10 @@ pub(in crate::gpu_engine) struct ConcurrentSpecPool {
     pub(in crate::gpu_engine) dflash2_coverage: Vec<Dflash2Coverage>,
     pub(in crate::gpu_engine) slot_state_alt: ElasticKvBacking,
     pub(in crate::gpu_engine) ssm_bank: Vec<u8>,
-    pub(in crate::gpu_engine) gdn_conv_hist: DeviceBuffer,
-    pub(in crate::gpu_engine) gdn_replay_kv: DeviceBuffer,
+    pub(in crate::gpu_engine) gdn_conv_hist: ElasticKvBacking,
+    pub(in crate::gpu_engine) gdn_replay_kv: ElasticKvBacking,
     pub(in crate::gpu_engine) gdn_replay_gb: DeviceBuffer,
-    pub(in crate::gpu_engine) gdn_replay_kv_alt: Option<DeviceBuffer>,
+    pub(in crate::gpu_engine) gdn_replay_kv_alt: Option<ElasticKvBacking>,
     pub(in crate::gpu_engine) gdn_replay_gb_alt: Option<DeviceBuffer>,
     pub(in crate::gpu_engine) deferred_gdn: DeferredGdnReplayTracker,
     pub(in crate::gpu_engine) ple_conv_hist: DeviceBuffer,
@@ -2051,6 +1800,38 @@ pub(in crate::gpu_engine) struct SpecRoundGraphs {
     pub(in crate::gpu_engine) stage2_masked: Option<CapturedGraph>,
     pub(in crate::gpu_engine) stage2_masked_ptr: u64,
     pub(in crate::gpu_engine) hc_after_l0: HcPingPongState,
+}
+
+const SPEC_SLOT_GROUP: usize = 8;
+
+fn resident_spec_slots(requested: usize, capacity: usize, grouped: bool) -> usize {
+    let slots = requested.min(capacity);
+    if grouped {
+        slots.next_multiple_of(SPEC_SLOT_GROUP).min(capacity)
+    } else {
+        slots
+    }
+}
+
+fn history_bytes(slots: usize, b_max: usize) -> usize {
+    let rows = (slots * CONCURRENT_SPEC_MAX_K).min(b_max)
+        + slots * (CONCURRENT_SPEC_GDN_CONV_HIST_ROWS - CONCURRENT_SPEC_MAX_K);
+    CONCURRENT_GDN_LAYERS * rows * 8192 * 4
+}
+
+const REPLAY_KV_LAYER_BYTES: usize = CONCURRENT_SPEC_REPLAY_ROWS * 48 * 128 * 2;
+
+fn replay_kv_bytes(slots: usize) -> usize {
+    slots * CONCURRENT_GDN_LAYERS * REPLAY_KV_LAYER_BYTES
+}
+
+fn replay_kv_offset(capacity: usize, slot: usize, layer: usize, grouped: bool) -> usize {
+    if !grouped {
+        return (layer * capacity + slot) * REPLAY_KV_LAYER_BYTES;
+    }
+    let first = slot / SPEC_SLOT_GROUP * SPEC_SLOT_GROUP;
+    let width = SPEC_SLOT_GROUP.min(capacity - first);
+    replay_kv_bytes(first) + (layer * width + slot - first) * REPLAY_KV_LAYER_BYTES
 }
 
 impl ConcurrentSpecPool {
@@ -2139,12 +1920,17 @@ impl ConcurrentSpecPool {
         }
         let props = backend.device_properties();
         let elastic_spec = props.vmm_supported && s >= 16;
-        let init_spec_slots = 8.min(s);
+        let init_spec_slots = SPEC_SLOT_GROUP.min(s);
+        let (initial_history, initial_replay) = if elastic_spec && is_pro_6000(&props.hardware_profile()) {
+            (history_bytes(init_spec_slots, b), replay_kv_bytes(init_spec_slots))
+        } else {
+            (lay.gdn_conv_hist, lay.gdn_replay_kv)
+        };
         let alloc_elastic_spec = |total_bytes: usize, init_bytes: usize, what: &str| -> Result<ElasticKvBacking> {
-            if elastic_spec && total_bytes > init_bytes {
-                if let Ok(pool) = backend.alloc_elastic_vmm_kv_pool(total_bytes, init_bytes, init_bytes) {
-                    return Ok(ElasticKvBacking::ElasticVmm(pool));
-                }
+            if elastic_spec && total_bytes > init_bytes
+                && let Ok(pool) = backend.alloc_elastic_vmm_kv_pool(total_bytes, init_bytes, init_bytes)
+            {
+                return Ok(ElasticKvBacking::ElasticVmm(pool));
             }
             Ok(ElasticKvBacking::Device(raw(total_bytes, what)?))
         };
@@ -2163,10 +1949,10 @@ impl ConcurrentSpecPool {
                 "alt SSM bank",
             )?,
             ssm_bank: vec![0; s],
-            gdn_conv_hist: raw(lay.gdn_conv_hist, "GDN conv history")?,
-            gdn_replay_kv: raw(lay.gdn_replay_kv, "GDN replay kv")?,
+            gdn_conv_hist: alloc_elastic_spec(lay.gdn_conv_hist, initial_history, "GDN conv history")?,
+            gdn_replay_kv: alloc_elastic_spec(lay.gdn_replay_kv, initial_replay, "GDN replay kv")?,
             gdn_replay_gb: raw(lay.gdn_replay_gb, "GDN replay g/beta")?,
-            gdn_replay_kv_alt: backend.alloc_device_bytes_raw(lay.gdn_replay_kv).ok(),
+            gdn_replay_kv_alt: alloc_elastic_spec(lay.gdn_replay_kv, initial_replay, "GDN replay kv alt").ok(),
             gdn_replay_gb_alt: backend.alloc_device_bytes_raw(lay.gdn_replay_gb).ok(),
             deferred_gdn: DeferredGdnReplayTracker::new(s),
             ple_conv_hist: raw(lay.ple_conv_hist, "PLE conv history")?,
@@ -2241,9 +2027,9 @@ impl ConcurrentSpecPool {
     pub(in crate::gpu_engine) fn device_bytes(&self) -> usize {
         self.dflash2_rings.bytes()
             + self.slot_state_alt.bytes()
+            + self.gdn_conv_hist.bytes()
+            + self.gdn_replay_kv.bytes()
             + [
-                &self.gdn_conv_hist,
-                &self.gdn_replay_kv,
                 &self.gdn_replay_gb,
             &self.ple_conv_hist,
             &self.head_done,
@@ -2295,7 +2081,7 @@ impl ConcurrentSpecPool {
             .map(|b| b.bytes())
             .sum::<usize>()
             + self.multi_slot_logits.as_ref().map_or(0, DeviceBuffer::bytes)
-            + self.gdn_replay_kv_alt.as_ref().map_or(0, DeviceBuffer::bytes)
+            + self.gdn_replay_kv_alt.as_ref().map_or(0, ElasticKvBacking::bytes)
             + self.gdn_replay_gb_alt.as_ref().map_or(0, DeviceBuffer::bytes)
             + [
                 &self.d_prev_replay_kv_ptrs,
@@ -2309,8 +2095,15 @@ impl ConcurrentSpecPool {
             .sum::<usize>()
     }
 
+    fn resident_slots(&self, requested: usize) -> usize {
+        let grouped = matches!(self.gdn_conv_hist, ElasticKvBacking::ElasticVmm(_))
+            || matches!(self.gdn_replay_kv, ElasticKvBacking::ElasticVmm(_))
+            || matches!(self.gdn_replay_kv_alt, Some(ElasticKvBacking::ElasticVmm(_)));
+        resident_spec_slots(requested, self.spec_slots, grouped)
+    }
+
     pub(in crate::gpu_engine) fn ensure_slots_mapped(&mut self, max_slot_exclusive: usize) -> Result<()> {
-        let slots = max_slot_exclusive.min(self.spec_slots);
+        let slots = self.resident_slots(max_slot_exclusive);
         if slots == 0 {
             return Ok(());
         }
@@ -2318,11 +2111,22 @@ impl ConcurrentSpecPool {
             .ensure_mapped(slots * CONCURRENT_SPEC_RING_BYTES)?;
         self.slot_state_alt
             .ensure_mapped(slots * CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES)?;
+        self.gdn_conv_hist.ensure_mapped(history_bytes(slots, self.b_max))?;
+        self.gdn_replay_kv.ensure_mapped(replay_kv_bytes(slots))?;
+        if let Some(alt) = &mut self.gdn_replay_kv_alt {
+            alt.ensure_mapped(replay_kv_bytes(slots))?;
+        }
         Ok(())
     }
 
     pub(in crate::gpu_engine) fn reclaim_idle_slots(&mut self, keep: usize) -> Result<usize> {
         let mut reclaimed = 0usize;
+        let keep = self.resident_slots(keep);
+        reclaimed += self.gdn_replay_kv.reclaim_idle_above(replay_kv_bytes(keep))?;
+        if let Some(alt) = &mut self.gdn_replay_kv_alt {
+            reclaimed += alt.reclaim_idle_above(replay_kv_bytes(keep))?;
+        }
+        reclaimed += self.gdn_conv_hist.reclaim_idle_above(history_bytes(keep, self.b_max))?;
         reclaimed += self.dflash2_rings.reclaim_idle_above(keep * CONCURRENT_SPEC_RING_BYTES)?;
         reclaimed += self.slot_state_alt.reclaim_idle_above(keep * CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES)?;
         Ok(reclaimed)
@@ -2342,15 +2146,13 @@ impl ConcurrentSpecPool {
     }
 
     pub(in crate::gpu_engine) fn replay_kv_slot_ptr(&self, bank: u8, lin: usize, slot: usize) -> u64 {
-        let base = if bank == 1 {
-            self.gdn_replay_kv_alt
-                .as_ref()
-                .map_or_else(|| self.gdn_replay_kv.device_ptr(), DeviceBuffer::device_ptr)
+        let storage = if bank == 1 {
+            self.gdn_replay_kv_alt.as_ref().unwrap_or(&self.gdn_replay_kv)
         } else {
-            self.gdn_replay_kv.device_ptr()
+            &self.gdn_replay_kv
         };
-        let stride_bytes = CONCURRENT_SPEC_REPLAY_ROWS * 48 * 128 * 2;
-        base + ((lin * self.spec_slots + slot) * stride_bytes) as u64
+        let grouped = matches!(storage, ElasticKvBacking::ElasticVmm(_));
+        storage.device_ptr() + replay_kv_offset(self.spec_slots, slot, lin, grouped) as u64
     }
 
     pub(in crate::gpu_engine) fn replay_gb_slot_ptr(&self, bank: u8, lin: usize, slot: usize) -> u64 {
@@ -2664,7 +2466,7 @@ impl ConcurrentGpuPool {
                 as u64
     }
 
-    pub(in crate::gpu_engine) fn gdn_layer(&self, lin: usize) -> MultiSlotLayer {
+    pub(in crate::gpu_engine) fn gdn_layer(&self, lin: usize) -> MultiSlotLayer<'_> {
         let off = (lin * qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS * 8) as u64;
         MultiSlotLayer::Gdn {
             ssm_ptr_table: self.ssm_ptr_tables.device_ptr() + off,
@@ -2673,7 +2475,7 @@ impl ConcurrentGpuPool {
         }
     }
 
-    pub(in crate::gpu_engine) fn attn_layer(&self, full_idx: usize) -> MultiSlotLayer {
+    pub(in crate::gpu_engine) fn attn_layer(&self, full_idx: usize) -> MultiSlotLayer<'_> {
         let kv = &self.kv_layers[full_idx];
         MultiSlotLayer::Attn {
             k_pages: kv.k_pages.device_ptr(),
@@ -2686,7 +2488,7 @@ impl ConcurrentGpuPool {
         }
     }
 
-    pub(in crate::gpu_engine) fn attn_layer_v25_decode(&self, full_idx: usize, c: usize, splits: usize) -> MultiSlotLayer {
+    pub(in crate::gpu_engine) fn attn_layer_v25_decode(&self, full_idx: usize, c: usize, splits: usize) -> MultiSlotLayer<'_> {
         let kv = &self.kv_layers[full_idx];
         let (partial_out, partial_m, partial_l) = if splits > 1 {
             self.spec.as_ref().map_or((0, 0, 0), |sp| {
@@ -2717,8 +2519,381 @@ impl ConcurrentGpuPool {
     }
 }
 
+const BOOT_READERS: usize = SNAPSHOT_BUFFER_BYTES / V9_DMA_RING_SLOT_BYTES;
+const RAM_READERS: usize = BOOT_READERS / 2;
+
+fn is_pro_6000(profile: &qwen4_core::HardwareProfile) -> bool {
+    profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+        && profile.target_arch == "sm_120a"
+        && !profile.unified_memory
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn release_loader_pages(
+    profile: &qwen4_core::HardwareProfile,
+    trim: impl FnOnce(usize) -> i32,
+) -> Option<bool> {
+    is_pro_6000(profile).then(|| trim(0) != 0)
+}
+
+const VISION_PREWARM_PATCHES: usize = 16_384;
+
+fn vision_input_budget(
+    profile: &qwen4_core::HardwareProfile,
+    enabled: bool,
+    bundled: bool,
+    host: Option<usize>,
+    container: Option<usize>,
+) -> Option<usize> {
+    if !enabled || !bundled || !is_pro_6000(profile) {
+        return None;
+    }
+    let capacity = crate::qwen4_vision::vit_prewarm_bytes(VISION_PREWARM_PATCHES, true)?;
+    let available = host.into_iter().chain(container).min()?;
+    let other_buffers = 2 * SNAPSHOT_BUFFER_BYTES + (1 << 30);
+    (available.saturating_sub(other_buffers) >= capacity).then_some(capacity)
+}
+
+fn reserve_vision_input<T>(
+    bytes: Option<usize>,
+    allocate: impl FnOnce(usize) -> Result<T>,
+) -> Option<T> {
+    let bytes = bytes?;
+    let start = Instant::now();
+    match allocate(bytes) {
+        Ok(buffer) => {
+            info!(
+                bytes,
+                pin_ms = format_args!("{:.2}", start.elapsed().as_secs_f64() * 1000.0),
+                "reserved vision input during model load"
+            );
+            Some(buffer)
+        }
+        Err(err) => {
+            warn!(error = %err, "retrying vision input allocation during arena prewarm");
+            None
+        }
+    }
+}
+
+fn idle_prewarm_banks(
+    profile: &qwen4_core::HardwareProfile,
+    task: PrewarmTask,
+    step: &mut usize,
+    second: &mut bool,
+) -> std::ops::Range<usize> {
+    let split = is_pro_6000(profile)
+        && matches!(task, PrewarmTask::GreedyGraph(_) | PrewarmTask::StochasticGraph(_));
+    if split && !*second {
+        *second = true;
+        return 0..1;
+    }
+    *step += 1;
+    *second = false;
+    if split { 1..2 } else { 0..2 }
+}
+
+fn capture_staging_bytes(profile: &qwen4_core::HardwareProfile, reserve: bool) -> usize {
+    if reserve && is_pro_6000(profile) { SNAPSHOT_BUFFER_BYTES } else { 0 }
+}
+
+fn prepare_capture(bytes: &mut [u8], budget: usize) -> bool {
+    if budget == 0 || bytes.len() != budget {
+        return false;
+    }
+    bytes.fill(0);
+    true
+}
+
+fn weight_stream_options(
+    profile: &qwen4_core::HardwareProfile,
+    bytes: usize,
+    mut options: qwen4_weights::FlatStreamOptions,
+    resident: bool,
+) -> qwen4_weights::FlatStreamOptions {
+    options.threads = options.threads.min(V9_DMA_RING_SLOTS);
+    if is_pro_6000(profile)
+        && bytes >= SNAPSHOT_BUFFER_BYTES
+        && options.use_o_direct
+        && !options.sequential_read
+        && options.chunk_bytes == V9_DMA_RING_SLOT_BYTES
+    {
+        if resident && options.threads >= BOOT_READERS {
+            options.chunk_bytes = SNAPSHOT_BUFFER_BYTES / RAM_READERS;
+            options.threads = RAM_READERS;
+        } else {
+            options.threads = options.threads.min(BOOT_READERS);
+        }
+    }
+    options
+}
+
+struct DmaSlot<'a, W> {
+    bytes: &'a mut [u8],
+    in_flight: &'a AtomicBool,
+    wait: W,
+}
+
+impl<W> qwen4_weights::flat_image::FlatReadBuffer for DmaSlot<'_, W>
+where
+    W: Fn() -> Result<(), WeightsError> + Send,
+{
+    fn try_flat_buffer(&mut self) -> Result<&mut [u8], WeightsError> {
+        if self.in_flight.load(Ordering::Acquire) {
+            (self.wait)()?;
+            self.in_flight.store(false, Ordering::Release);
+        }
+        Ok(self.bytes)
+    }
+}
+
+struct PendingCopies<I: Iterator<Item = Result<()>>>(I);
+
+impl<I: Iterator<Item = Result<()>>> PendingCopies<I> {
+    fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        finish_copies(result, self.0.by_ref())
+    }
+}
+
+impl<I: Iterator<Item = Result<()>>> Drop for PendingCopies<I> {
+    fn drop(&mut self) {
+        let _ = finish_copies(Ok(()), self.0.by_ref());
+    }
+}
+
+fn finish_copies<T>(
+    mut result: Result<T>,
+    completions: impl IntoIterator<Item = Result<()>>,
+) -> Result<T> {
+    for completion in completions {
+        if result.is_ok() && let Err(error) = completion {
+            result = Err(error);
+        }
+    }
+    result
+}
+
+fn finish_load<T>(
+    name: &str,
+    worker: std::thread::ScopedJoinHandle<'_, Result<T>>,
+) -> Result<T> {
+    worker.join().map_err(|_| anyhow!("{name} loader thread panicked"))?
+}
+
+struct LoadJob<'a, T> {
+    name: &'static str,
+    cancel: Arc<AtomicBool>,
+    worker: Option<std::thread::ScopedJoinHandle<'a, Result<T>>>,
+}
+
+impl<'a, T: Send + 'a> LoadJob<'a, T> {
+    fn start(
+        scope: &'a std::thread::Scope<'a, '_>,
+        name: &'static str,
+        load: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'a,
+    ) -> Result<Self> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, move || load(&stop))
+            .with_context(|| format!("start {name} loader"))?;
+        Ok(Self { name, cancel, worker: Some(worker) })
+    }
+
+    fn finish(mut self) -> Result<T> {
+        let worker = self.worker.take().context("loader was already joined")?;
+        finish_load(self.name, worker)
+    }
+}
+
+impl<T> Drop for LoadJob<'_, T> {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.cancel.store(true, Ordering::Release);
+            let _ = worker.join();
+        }
+    }
+}
+
+fn launch_engram_metadata<'a>(
+    scope: &'a std::thread::Scope<'a, '_>,
+    enabled: bool,
+    model_dir: &Path,
+) -> Result<Option<LoadJob<'a, (SsdEngramRuntime, f64)>>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let dir = model_dir.to_path_buf();
+    LoadJob::start(scope, "Engram metadata", move |_| {
+        let started = Instant::now();
+        let rt = SsdEngramRuntime::prepare_from_safetensors_dir(&dir)
+            .context("prepare SSD Engram table metadata")?;
+        Ok((rt, started.elapsed().as_secs_f64() * 1000.0))
+    }).map(Some)
+}
+
+fn warm_bf16_plan(
+    profile: &qwen4_core::HardwareProfile,
+    loaded: bool,
+    (n, batch, k): (i32, i32, i32),
+) -> bool {
+    use qwen4_core::{
+        FULL_HEAD_DIM, HC_COUNT, HC_LOWRANK, LINEAR_KEY_HEAD_DIM, LINEAR_NUM_KEY_HEADS,
+        LINEAR_NUM_VALUE_HEADS, LINEAR_VALUE_HEAD_DIM, NUM_ATTENTION_HEADS, NUM_KV_HEADS,
+    };
+    const LINEAR_V: usize = LINEAR_NUM_VALUE_HEADS * LINEAR_VALUE_HEAD_DIM;
+    const LINEAR_QKV: usize = 2 * LINEAR_NUM_KEY_HEADS * LINEAR_KEY_HEAD_DIM + LINEAR_V;
+    const FULL_Q: usize = 2 * NUM_ATTENTION_HEADS * FULL_HEAD_DIM;
+    const FULL_KV: usize = NUM_KV_HEADS * FULL_HEAD_DIM;
+    should_use_v34_bf16_hc_prefill(is_pro_6000(profile), batch, loaded)
+        && ((k == HIDDEN_SIZE as i32
+            && [LINEAR_QKV, LINEAR_V, FULL_Q, FULL_KV].contains(&(n as usize)))
+            || (n == (HC_COUNT * HIDDEN_SIZE) as i32 && k == HC_LOWRANK as i32))
+}
+
+struct MatmulWeights<'a> {
+    layers: &'a [LayerGpu],
+    final_hc: &'a HcWeightsGpu,
+    lm_head: &'a DenseWeight,
+    ple_layer1: Option<&'a PleLayer1Gpu>,
+    mtp: Option<&'a MtpGpu>,
+}
+
+impl MatmulWeights<'_> {
+    fn for_each_plan(
+        self,
+        max_b: i32,
+        x_sc: u64,
+        mut resolve: impl FnMut((i32, i32, i32), u64, u64),
+    ) {
+        let mut seen_shapes = HashSet::new();
+        let mut samples = Vec::new();
+        macro_rules! push_unique_nvfp4 {
+            ($w:expr) => {
+                if let DenseWeight::Nvfp4 {
+                    scales_128x4: Some(scales), n, k, ..
+                } = $w
+                    && seen_shapes.insert((*n, *k))
+                {
+                    samples.push((*n, *k, scales.device_ptr()));
+                }
+            };
+        }
+        for layer in self.layers {
+            match &layer.attn {
+                AttnGpu::Linear(la) => {
+                    push_unique_nvfp4!(&la.in_proj_qkv);
+                    push_unique_nvfp4!(&la.in_proj_z);
+                    push_unique_nvfp4!(&la.out_proj);
+                }
+                AttnGpu::Full(fa) => {
+                    push_unique_nvfp4!(&fa.q_proj);
+                    push_unique_nvfp4!(&fa.k_proj);
+                    push_unique_nvfp4!(&fa.v_proj);
+                    push_unique_nvfp4!(&fa.o_proj);
+                }
+            }
+            push_unique_nvfp4!(&layer.attn_hc.down);
+            push_unique_nvfp4!(&layer.attn_hc.up);
+            push_unique_nvfp4!(&layer.mlp_hc.down);
+            push_unique_nvfp4!(&layer.mlp_hc.up);
+            push_unique_nvfp4!(&layer.moe.shared_gate_proj);
+            push_unique_nvfp4!(&layer.moe.shared_up_proj);
+        }
+        push_unique_nvfp4!(&self.final_hc.down);
+        push_unique_nvfp4!(&self.final_hc.up);
+        push_unique_nvfp4!(&self.lm_head);
+        if let Some(ple) = self.ple_layer1 {
+            push_unique_nvfp4!(&ple.key_proj);
+            push_unique_nvfp4!(&ple.value_proj);
+        }
+        if let Some(mtp) = self.mtp {
+            push_unique_nvfp4!(&mtp.fc_embedding);
+            push_unique_nvfp4!(&mtp.fc_hidden);
+            if let AttnGpu::Full(ref fa) = mtp.layer0.attn {
+                push_unique_nvfp4!(&fa.q_proj);
+                push_unique_nvfp4!(&fa.k_proj);
+                push_unique_nvfp4!(&fa.v_proj);
+                push_unique_nvfp4!(&fa.o_proj);
+            }
+        }
+        for batch in cublaslt_prewarm_buckets(max_b) {
+            for &(n, k, scales) in &samples {
+                resolve((n, batch, k), scales, x_sc);
+            }
+        }
+    }
+
+    fn prepare(
+        self,
+        lt: &CublasLtNvfp4,
+        scratch: &ScratchGpu,
+        profile: &qwen4_core::HardwareProfile,
+        bf16_prefill: bool,
+    ) {
+        let scales = scratch.act_nvfp4_scales.device_ptr();
+        self.for_each_plan(scratch.max_b as i32, scales, |dims, w, x| {
+            let _ = lt.resolve_plan(dims, w, x);
+            if warm_bf16_plan(profile, bf16_prefill, dims) {
+                let _ = lt.resolve_plan_bf16(dims, w, x);
+            }
+        });
+    }
+}
+
+enum VisionBinding<T, F> {
+    Ready(T),
+    DuringPlans(F),
+}
+
+impl<T, F: FnOnce() -> Result<T>> VisionBinding<T, F> {
+    fn schedule(overlap: bool, bind: F) -> Result<Self> {
+        if overlap {
+            Ok(Self::DuringPlans(bind))
+        } else {
+            bind().map(Self::Ready)
+        }
+    }
+
+    fn finish(self) -> Result<T> {
+        match self {
+            Self::Ready(vision) => Ok(vision),
+            Self::DuringPlans(bind) => bind(),
+        }
+    }
+}
+
+fn with_plan_warmup<T>(
+    warm: Option<impl FnOnce() -> Result<()> + Send>,
+    upload: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some(warm) = warm else {
+        return upload();
+    };
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(warm);
+        let result = upload();
+        let wait = Instant::now();
+        if let Err(error) = finish_load("cuBLASLt plans", worker) {
+            warn!(%error, "deferred cuBLASLt plans to the regular prewarm stage");
+        }
+        info!(
+            plan_wait_ms = format_args!("{:.2}", wait.elapsed().as_secs_f64() * 1000.0),
+            "joined cuBLASLt prewarm"
+        );
+        result
+    })
+}
+
 impl LiveQwen4Engine {
-    pub fn load(mut config: LiveEngineConfig) -> Result<Self> {
+    pub fn load(config: LiveEngineConfig) -> Result<Self> {
+        std::thread::scope(|scope| Self::load_in_scope(config, scope))
+    }
+
+    fn load_in_scope<'scope>(
+        mut config: LiveEngineConfig,
+        launch: &'scope std::thread::Scope<'scope, '_>,
+    ) -> Result<Self> {
         let t_total = Instant::now();
         if let Ok(raw) = std::env::var("QWEN4_MTP_STEPS")
             && !raw.trim().is_empty()
@@ -2732,6 +2907,8 @@ impl LiveQwen4Engine {
         let prec = DensePrecision::parse(&config.precision)?;
         let load_mode = FlatLoadMode::parse_mode(&config.load_mode)
             .ok_or_else(|| anyhow!("invalid load_mode {:?}", config.load_mode))?;
+        let enable_ssd_engram = config.enable_ssd_engram;
+        let eng_metadata = launch_engram_metadata(launch, enable_ssd_engram, &config.checkpoint_dir)?;
         let backend = Arc::new(CudaBackend::new(0).context("init CudaBackend")?);
         let props = backend.device_properties();
         let hardware_profile = props.hardware_profile();
@@ -2761,7 +2938,7 @@ impl LiveQwen4Engine {
             VerifyProfileArm::parse(std::env::var("QWEN4_PROFILE_VERIFY_LAYERS").ok().as_deref())
                 .map(|arm| VerifyLayerProfiler::new(&mem_ops).map(|prof| (prof, arm)))
                 .transpose()?;
-        let (_, total_vram_bytes) = mem_ops.mem_get_info()?;
+        let (initial_free_vram, total_vram_bytes) = mem_ops.mem_get_info()?;
         if config.max_seq_len_auto {
             config.max_seq_len = vram_capacity_defaults(total_vram_bytes).max_seq_len;
         }
@@ -2802,7 +2979,6 @@ impl LiveQwen4Engine {
         let use_pdl = should_enable_pdl(&hardware_profile);
 
         let checkpoint_dir = config.checkpoint_dir.clone();
-        let enable_ssd_engram = config.enable_ssd_engram;
         let engram_policy = resolved.engram_cache_policy;
         let state_dir_opt = config.state_dir.clone();
         let verify_state_checksum = !config.skip_checksum;
@@ -2845,12 +3021,100 @@ impl LiveQwen4Engine {
             None
         };
 
+        let reserve_buffers = !hardware_profile.unified_memory
+            && total_vram_bytes >= 80 * 1024 * 1024 * 1024;
+        let capture_budget = capture_staging_bytes(&hardware_profile, reserve_buffers);
+        let ple_vram_mode = PleVramMode::from_env();
+        let has_gpu_gather = kernels.engram_gather_dequant_dual_f32_fp16_v35_sm120.is_some();
+        let planned = if pre_header.is_none() && is_pro_6000(&hardware_profile) {
+            Some((Instant::now(), plan_source_weights(&config, prec, true)?))
+        } else {
+            None
+        };
+        let image = StartupWeights::from_image(
+            pre_header.as_ref(), planned.as_ref().map(|(_, source)| &source.layout),
+        );
+        let wave3c_knobs = Wave3cKnobs::from_lookup(|key| std::env::var(key).ok());
+        let bf16_warmup = Bf16Warmup::new(
+            &hardware_profile,
+            image,
+            max_prefill_chunk,
+            wave3c_knobs.qsa_sparse && use_sm120 && kv_cache_dtype == KvCacheDType::FP8E4M3
+                && kernels.has_v35_qsa_fp8_graph_decode(),
+        );
+        let overlap_image = image
+            .filter(|_| has_gpu_gather && props.vmm_supported && config.max_seq_len <= 1_048_576
+                && max_prefill_chunk <= 10_240)
+            .map(|image| image.bytes);
+        let ple_backend = Arc::clone(&backend);
+        let ple_profile = hardware_profile.clone();
+        let eng_handle =
+            LoadJob::start(launch, "SSD Engram", move |cancel| -> Result<_> {
+                let Some(eng_metadata) = eng_metadata else {
+                    return Ok((None, 0.0, None));
+                };
+                let wait = Instant::now();
+                let (rt, ms) = eng_metadata.finish()?;
+                if cancel.load(Ordering::Acquire) {
+                    bail!("cancelled unused Engram upload");
+                }
+                let rt = rt.with_deferred_cache_policy(engram_policy);
+                info!(
+                    gb = format_args!("{:.2}", rt.total_table_bytes() as f64 / 1e9),
+                    shards = rt.shards().len(),
+                    policy = ?engram_policy,
+                    metadata_wait_ms = format_args!("{:.2}", wait.elapsed().as_secs_f64() * 1000.0),
+                    ms = format_args!("{ms:.1}"),
+                    "opened SSD Engram runtime"
+                );
+                let early_ple = if should_overlap_ple_upload(
+                    &ple_profile,
+                    ple_vram_mode,
+                    total_vram_bytes,
+                    initial_free_vram,
+                    overlap_image,
+                    rt.total_table_bytes(),
+                ) {
+                    match EngramAtsGpuDesc::new_vram_resident(
+                        &ple_backend, &rt, max_prefill_chunk, capture_budget, Some(cancel),
+                    ) {
+                        Ok(desc) => Some(desc),
+                        Err(err) if cancel.load(Ordering::Acquire) => return Err(err),
+                        Err(err) => {
+                            warn!(error = %err, "early PLE upload failed, retrying after model load");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((Some(Arc::new(rt)), ms, early_ple))
+            })?;
+
+        let early_draft_width = draft_upload_width(
+            &hardware_profile,
+            image,
+            initial_free_vram,
+            max_prefill_chunk,
+            config.max_seq_len,
+        );
+        let total_sms = hardware_profile.sm_count as u32;
+        let enable_green = (total_sms >= 120 || (hardware_profile.unified_memory && total_sms == 48))
+            && parse_default_off_env(std::env::var("QWEN4_DUAL_STREAM_GREEN_CTX").ok().as_deref());
+        let vision_budget = vision_input_budget(
+            &hardware_profile,
+            config.enable_vision,
+            config.enable_vision && pre_header.as_ref().is_some_and(flat_header_has_vision),
+            read_proc_mem_available_bytes(),
+            read_cgroup_v2_available_bytes(),
+        );
+        let mut early_partitions = None;
+        let mut reusable_restore = None;
         let (
-            (tokenizer, shortlist_ids_host, tokenizer_ms),
-            (ssd_engram, engram_open_ms),
+            (tokenizer, shortlist_ids_host, grammar_vocab, tokenizer_ms),
             (tool_state_bank, state_bank_preload_ms),
-            (cublas, cublaslt_pre, cublas_init_ms),
-            dflash2_host_pre,
+            (cublas, cublaslt_pre, cublas_init_ms, vision_input),
+            draft_pre,
             (
                 flat_img,
                 bundled_pos_embed_u16,
@@ -2861,8 +3125,9 @@ impl LiveQwen4Engine {
                 load_mode_resolved,
             ),
         ) = std::thread::scope(|scope| -> Result<_> {
+            let draft_backend = Arc::clone(&backend);
             let dflash2_handle =
-                scope.spawn(move || -> Result<Option<Dflash2HostPayload>> {
+                LoadJob::start(scope, "DFlash2", move |cancel| -> Result<Option<PreparedDraft>> {
                     let Some(dir) = dflash2_pre_dir else {
                         return Ok(None);
                     };
@@ -2870,60 +3135,47 @@ impl LiveQwen4Engine {
                         &dir,
                         dflash2_want_fp8,
                         dflash2_fp8_cache,
+                        early_draft_width.is_some(),
                     )
                     .with_context(|| format!("prepare DFlash2 drafter from {}", dir.display()))?;
-                    Ok(Some(payload))
-                });
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let Some(width) = early_draft_width else {
+                        return Ok(Some(PreparedDraft::Host(Box::new(payload))));
+                    };
+                    match LoadedDraft::upload(&draft_backend, payload, width, true) {
+                        Ok(draft) => Ok(Some(PreparedDraft::Uploaded(Box::new(draft)))),
+                        Err(err) => {
+                            warn!(error = %err, "retrying DFlash2 upload after model load");
+                            Ok(None)
+                        }
+                    }
+                })?;
             let tok_dir = checkpoint_dir.clone();
             let shortlist_cap = super::resolve_shortlist_max_tokens(
                 hardware_profile.unified_memory,
                 hardware_profile.l2_cache_bytes,
             );
             let tok_handle =
-                scope.spawn(move || -> Result<(Arc<Qwen4Tokenizer>, Vec<i32>, f64)> {
+                LoadJob::start(scope, "tokenizer", move |_| -> Result<_> {
                     let t_tok = Instant::now();
                     let tok = Arc::new(
                         Qwen4Tokenizer::from_dir(&tok_dir)
                             .context("load Qwen4Tokenizer from checkpoint_dir")?,
                     );
-                    let shortlist = if shortlist_cap == super::WIDE_L2_SHORTLIST_MAX_TOKENS {
-                        tok.build_qwen4_wide_shortlist()
-                    } else {
-                        tok.build_english_json_shortlist(shortlist_cap)
-                    };
+                    let (shortlist, grammar) = prepare_vocab(&tok, shortlist_cap);
                     let ms = t_tok.elapsed().as_secs_f64() * 1000.0;
                     info!(
                         shortlist_len = shortlist.len(),
                         ms = format_args!("{ms:.1}"),
-                        "loaded Qwen4Tokenizer and built L2 draft shortlist"
+                        grammar_tokens = grammar.vocab_size,
+                        "loaded Qwen4Tokenizer, grammar and L2 draft shortlist"
                     );
-                    Ok((tok, shortlist, ms))
-                });
+                    Ok((tok, shortlist, grammar, ms))
+                })?;
 
-            let eng_dir = checkpoint_dir.clone();
-            let eng_handle =
-                scope.spawn(move || -> Result<(Option<Arc<SsdEngramRuntime>>, f64)> {
-                    if !enable_ssd_engram {
-                        return Ok((None, 0.0));
-                    }
-                    let t_eng = Instant::now();
-                    let rt = SsdEngramRuntime::open_from_safetensors_dir_deferred(
-                        &eng_dir,
-                        engram_policy,
-                    )
-                    .context("open SSD Engram runtime (deferred)")?;
-                    let ms = t_eng.elapsed().as_secs_f64() * 1000.0;
-                    info!(
-                        gb = format_args!("{:.2}", rt.total_table_bytes() as f64 / 1e9),
-                        shards = rt.shards().len(),
-                        policy = ?engram_policy,
-                        ms = format_args!("{ms:.1}"),
-                        "opened SSD Engram runtime"
-                    );
-                    Ok((Some(Arc::new(rt)), ms))
-                });
-
-            let bank_handle = scope.spawn(move || -> Result<(Option<ToolStateBank>, f64)> {
+            let bank_handle = LoadJob::start(scope, "ToolStateBank", move |_| -> Result<_> {
                 let Some(dir) = state_dir_opt else {
                     return Ok((None, 0.0));
                 };
@@ -2944,26 +3196,60 @@ impl LiveQwen4Engine {
                     "opened and preloaded ToolStateBank"
                 );
                 Ok((Some(bank), ms))
-            });
+            })?;
 
+            let partitions = &mut early_partitions;
             let cublas_backend = Arc::clone(&backend);
-            let cublas_handle = scope.spawn(
-                move || -> (Option<CublasTensorCore>, Option<CublasLtNvfp4>, f64) {
+            let cublas_handle = LoadJob::start(
+                scope,
+                "cuBLAS",
+                move |cancel| -> Result<_> {
                     let t_cb = Instant::now();
                     if cublas_backend.make_current().is_err() {
-                        return (None, None, t_cb.elapsed().as_secs_f64() * 1000.0);
+                        return Ok((None, None, t_cb.elapsed().as_secs_f64() * 1000.0, None));
                     }
-                    let cb = CublasTensorCore::new(cublas_backend.raw_stream());
+                    let stream = cublas_backend.raw_stream();
+                    let cb = CublasTensorCore::new(stream);
                     let lt = if want_cublaslt_eager {
                         CublasLtNvfp4::new(&cublas_backend)
                     } else {
                         None
                     };
-                    (cb, lt, t_cb.elapsed().as_secs_f64() * 1000.0)
+                    if let (Some(cb), Some(plan)) = (cb.as_ref(), bf16_warmup)
+                        && !cancel.load(Ordering::Acquire)
+                    {
+                        let start = Instant::now();
+                        match plan.run(&cublas_backend, cb, stream) {
+                            Ok(()) => info!(
+                                matrices = plan.shapes.len(),
+                                bytes = plan.bytes,
+                                bf16_ms = format_args!("{:.2}", start.elapsed().as_secs_f64() * 1000.0),
+                                "prewarmed BF16 cuBLAS kernels during weight load"
+                            ),
+                            Err(err) => warn!(error = %err, "BF16 cuBLAS prewarm unavailable"),
+                        }
+                    }
+                    let init_ms = t_cb.elapsed().as_secs_f64() * 1000.0;
+                    let input = reserve_vision_input(
+                        vision_budget.filter(|_| !cancel.load(Ordering::Acquire)),
+                        |bytes| Ok(cublas_backend.alloc_staging_host_bytes(bytes)?),
+                    );
+                    if enable_green && early_draft_width.is_some() {
+                        let start = Instant::now();
+                        *partitions = GreenPartitions::prepare(total_sms, cancel, |plan| {
+                            cublas_backend.create_green_context_pair(plan).ok()
+                        });
+                        info!(
+                            ready = partitions.is_some(),
+                            partition_ms = format_args!("{:.2}", start.elapsed().as_secs_f64() * 1000.0),
+                            "prepared Green Context partitions during weight load"
+                        );
+                    }
+                    Ok((cb, lt, init_ms, input))
                 },
-            );
+            )?;
 
-            let t_load = Instant::now();
+            let t_load = planned.as_ref().map_or_else(Instant::now, |(start, _)| *start);
             let flat_tuple: (
                 DeviceFlatWeights,
                 Option<Vec<u16>>,
@@ -3063,11 +3349,15 @@ impl LiveQwen4Engine {
                     }
                 };
 
-                let mut stream_opts = resolved
-                    .flat_stream_options
-                    .with_unified_memory(hardware_profile.unified_memory)
-                    .resolve_for_path(cache_path);
-                stream_opts.threads = stream_opts.threads.min(V9_DMA_RING_SLOTS);
+                let data_len = header.data_len as usize;
+                let stream_opts = weight_stream_options(
+                    &hardware_profile,
+                    data_len,
+                    resolved.flat_stream_options
+                        .with_unified_memory(hardware_profile.unified_memory)
+                        .resolve_for_path(cache_path),
+                    probe_flat_filesystem(cache_path).fs_name == "tmpfs",
+                );
                 let dma_streams = [
                     backend
                         .create_nonblocking_stream()
@@ -3076,51 +3366,51 @@ impl LiveQwen4Engine {
                         .create_nonblocking_stream()
                         .context("create DMA non-blocking stream 1")?,
                 ];
-                let data_len = header.data_len as usize;
                 let (slot_stride, ring_slots) =
                     super::v9_pinned_dma_ring_plan(data_len, &stream_opts);
-                let ring_buf = Arc::new(
-                    backend
-                        .alloc_pinned_host_bytes(slot_stride * ring_slots)
-                        .with_context(|| {
-                            format!(
-                                "alloc {}B single pinned DMA ring ({ring_slots}x{}B)",
-                                slot_stride * ring_slots,
-                                slot_stride
-                            )
-                        })?,
-                );
+                let pin = Instant::now();
+                let mut ring_buf = backend
+                    .alloc_staging_host_bytes(slot_stride * ring_slots)
+                    .with_context(|| {
+                        format!(
+                            "alloc {}B single pinned DMA ring ({ring_slots}x{}B)",
+                            slot_stride * ring_slots,
+                            slot_stride
+                        )
+                    })?;
+                let pin_ms = pin.elapsed().as_secs_f64() * 1000.0;
+                let registered = ring_buf.is_registered();
                 let ring_base = ring_buf.as_ptr() as usize;
-                let mut slot_events: Vec<Arc<CudaEvent>> = Vec::with_capacity(ring_slots);
-                let mut slot_in_flight: Vec<Arc<AtomicBool>> = Vec::with_capacity(ring_slots);
+                let mut slot_events: Vec<CudaEvent> = Vec::with_capacity(ring_slots);
+                let mut slot_in_flight = Vec::with_capacity(ring_slots);
                 for _ in 0..ring_slots {
-                    slot_events.push(Arc::new(
-                        backend
-                            .create_event()
-                            .context("create DMA ring CudaEvent")?,
-                    ));
-                    slot_in_flight.push(Arc::new(AtomicBool::new(false)));
+                    slot_events.push(backend.create_event().context("create DMA ring CudaEvent")?);
+                    slot_in_flight.push(AtomicBool::new(false));
                 }
-                let mut next_slot = 0usize;
+                let mut slots = ring_buf.as_mut_slice().chunks_exact_mut(slot_stride).enumerate();
 
+                let pending = PendingCopies(dma_streams.iter().map(|stream| {
+                    stream.synchronize().context("synchronize .q4bin dual copy-engine DMA stream")
+                }));
                 let stats = stream_flat_payload_pipelined(
                     cache_path,
                     &header,
                     stream_opts,
                     |chunk_bytes| {
-                        let slot_idx = next_slot;
-                        if slot_idx >= ring_slots || chunk_bytes > slot_stride {
-                            return Err(WeightsError::InvalidFlatImage(format!(
-                                "pinned DMA ring overflow (slot {slot_idx}/{ring_slots}, chunk {chunk_bytes} > {slot_stride})"
-                            )));
-                        }
-                        next_slot += 1;
-                        Ok(SyncedPinnedSlice {
-                            ring: Arc::clone(&ring_buf),
-                            offset: slot_idx * slot_stride,
-                            len: chunk_bytes,
-                            done_event: Arc::clone(&slot_events[slot_idx]),
-                            in_flight: Arc::clone(&slot_in_flight[slot_idx]),
+                        let (slot_idx, bytes) = slots.next().and_then(|(index, slot)| {
+                            slot.get_mut(..chunk_bytes).map(|bytes| (index, bytes))
+                        }).ok_or_else(|| WeightsError::InvalidFlatImage(format!(
+                            "pinned DMA ring overflow ({ring_slots} slots of {slot_stride}, chunk {chunk_bytes})"
+                        )))?;
+                        let event = &slot_events[slot_idx];
+                        Ok(DmaSlot {
+                            bytes,
+                            in_flight: &slot_in_flight[slot_idx],
+                            wait: move || event.synchronize().map_err(|err| {
+                                WeightsError::InvalidFlatImage(format!(
+                                    "DMA completion failed for slot {slot_idx}: {err}"
+                                ))
+                            }),
                         })
                     },
                     |off, slice| {
@@ -3159,11 +3449,10 @@ impl LiveQwen4Engine {
                         "stream .q4bin payload (V9 pinned ring) {}",
                         cache_path.display()
                     )
-                })?;
-                for dma_stream in &dma_streams {
-                    dma_stream
-                        .synchronize()
-                        .context("synchronize .q4bin dual copy-engine DMA stream")?;
+                });
+                let stats = pending.finish(stats)?;
+                if prepare_capture(ring_buf.as_mut_slice(), capture_budget) {
+                    reusable_restore = Some(ring_buf);
                 }
                 if hardware_profile.unified_memory {
                     let _ = drop_file_page_cache(cache_path);
@@ -3180,6 +3469,11 @@ impl LiveQwen4Engine {
                     o_direct = stats.used_o_direct,
                     vmm_2mib = dev_buf.is_vmm_2mib(),
                     verify_checksum = stream_opts.verify_checksum,
+                    reused_restore = reusable_restore.is_some(),
+                    staging_bytes = slot_stride * ring_slots,
+                    registered,
+                    pin_ms = format_args!("{pin_ms:.2}"),
+                    ring_slots,
                     secs = format_args!("{:.2}", load_ms / 1000.0),
                     "loaded GPU weight image from .q4bin"
                 );
@@ -3198,25 +3492,12 @@ impl LiveQwen4Engine {
                 )
                 }
             } else {
-                let filter = LoadFilter {
-                    skip_visual: !config.enable_vision,
-                    skip_mtp: !config.enable_mtp,
-                    skip_ple_table: !config.enable_ssd_engram,
+                let source = match planned {
+                    Some((_, prepared)) => prepared,
+                    None => plan_source_weights(&config, prec, false)?,
                 };
-                let idx = SafetensorsIndex::open_dir(&config.checkpoint_dir, filter)
-                    .context("open safetensors checkpoint directory")?;
                 let (img, pos_u16) = build_device_weights_parallel(
-                    &backend,
-                    &idx,
-                    BuildWeightsOptions {
-                        prec,
-                        include_vision: config.enable_vision,
-                        include_ple: config.enable_ssd_engram,
-                        include_mtp: config.enable_mtp,
-                        nvfp4_lm_head: config.nvfp4_lm_head,
-                        swizzle_nvfp4_scales: config.swizzle_nvfp4_scales,
-                        save_cache: config.cache_image.as_deref(),
-                    },
+                    &backend, source, config.cache_image.as_deref(), capture_budget, &mut reusable_restore,
                 )?;
                 if hardware_profile.unified_memory
                     && let Some(cache_path) = config.cache_image.as_deref()
@@ -3245,25 +3526,22 @@ impl LiveQwen4Engine {
                 )
             };
 
-            let tok_res = tok_handle
-                .join()
-                .map_err(|_| anyhow!("tokenizer loader thread panicked"))??;
-            let eng_res = eng_handle
-                .join()
-                .map_err(|_| anyhow!("SSD Engram loader thread panicked"))??;
-            let bank_res = bank_handle
-                .join()
-                .map_err(|_| anyhow!("ToolStateBank preload thread panicked"))??;
-            let cublas_res = cublas_handle
-                .join()
-                .map_err(|_| anyhow!("cuBLAS initializer thread panicked"))?;
-            let dflash2_res = dflash2_handle
-                .join()
-                .map_err(|_| anyhow!("DFlash2 host loader thread panicked"))??;
-            Ok((tok_res, eng_res, bank_res, cublas_res, dflash2_res, flat_tuple))
+            let tok_res = tok_handle.finish()?;
+            let bank_res = bank_handle.finish()?;
+            let cublas_res = cublas_handle.finish()?;
+            let dflash2_res = dflash2_handle.finish()?;
+            Ok((tok_res, bank_res, cublas_res, dflash2_res, flat_tuple))
         })?;
 
-        let (vision, vision_bind_ms) = if config.enable_vision {
+        let overlap_vision = config.enable_vision
+            && is_pro_6000(&hardware_profile)
+            && cublaslt_pre.is_some()
+            && draft_pre.is_some()
+            && bundled_pos_embed_u16.is_some();
+        let vision_bind = VisionBinding::schedule(overlap_vision, || {
+            if !config.enable_vision {
+                return Ok((None, 0.0));
+            }
             let t_vis = Instant::now();
             let vit = if let Some(pos_u16) = bundled_pos_embed_u16
                 && pos_u16.len() == VIT_NUM_POS_EMBED * VIT_HIDDEN_SIZE
@@ -3300,13 +3578,21 @@ impl LiveQwen4Engine {
                 );
                 v
             };
-            if let Err(err) = vit.prewarm_scratch_arena(&backend, 16_384) {
+            let started = Instant::now();
+            let overlapped = vision_input.is_some();
+            if let Err(err) = vit.prewarm_scratch_arena_with_input(
+                &backend, VISION_PREWARM_PATCHES, vision_input,
+            ) {
                 warn!(error = %err, "ViT persistent scratch arena prewarm skipped");
+            } else if is_pro_6000(&hardware_profile) {
+                info!(
+                    overlapped,
+                    arena_ms = format_args!("{:.2}", started.elapsed().as_secs_f64() * 1000.0),
+                    "prepared persistent vision scratch"
+                );
             }
-            (Some(vit), t_vis.elapsed().as_secs_f64() * 1000.0)
-        } else {
-            (None, 0.0)
-        };
+            Ok((Some(vit), t_vis.elapsed().as_secs_f64() * 1000.0))
+        })?;
 
         let lm_head_shortlist_ids = if !shortlist_ids_host.is_empty() {
             let mut dev = backend
@@ -3393,7 +3679,7 @@ impl LiveQwen4Engine {
                     kv_cache_dtype,
                     &format!("layer {l}"),
                 )?;
-                AttnGpu::Full(FullAttnGpu {
+                AttnGpu::Full(Box::new(FullAttnGpu {
                     q_proj: view_dense(&flat_img, &format!("{pfx}.self_attn.q_proj.weight"))?,
                     k_proj: view_dense(&flat_img, &format!("{pfx}.self_attn.k_proj.weight"))?,
                     v_proj: view_dense(&flat_img, &format!("{pfx}.self_attn.v_proj.weight"))?,
@@ -3405,7 +3691,7 @@ impl LiveQwen4Engine {
                     v_cache,
                     k_scales,
                     v_scales,
-                })
+                }))
             } else {
                 linear_layer_indices.push(Some(lin_idx));
                 let conv1d_w = if let Some(&v) = conv1d_fallback_views.get(&l) {
@@ -3425,7 +3711,7 @@ impl LiveQwen4Engine {
                         + (ssm_bank1_off + lin_idx * GDN_SSM_STATE_BYTES) as u64,
                 };
                 lin_idx += 1;
-                AttnGpu::Linear(LinearAttnGpu {
+                AttnGpu::Linear(Box::new(LinearAttnGpu {
                     in_proj_qkv: view_dense(
                         &flat_img,
                         &format!("{pfx}.linear_attn.in_proj_qkv.weight"),
@@ -3453,7 +3739,7 @@ impl LiveQwen4Engine {
                     conv_state,
                     ssm_state_a,
                     ssm_state_b,
-                })
+                }))
             };
 
             let moe = MoeGpu {
@@ -3663,7 +3949,7 @@ impl LiveQwen4Engine {
                 fc_hidden: view_dense(&flat_img, "mtp.fc_hidden.weight")?,
                 layer0: LayerGpu {
                     attn_hc: view_hc(&flat_img, &format!("{mp}.attn_hyper_connection"), true)?,
-                    attn: AttnGpu::Full(mtp_fa),
+                    attn: AttnGpu::Full(Box::new(mtp_fa)),
                     mlp_hc: view_hc(&flat_img, &format!("{mp}.mlp_hyper_connection"), true)?,
                     moe: mtp_moe,
                     moe_hist_row: None,
@@ -3691,7 +3977,6 @@ impl LiveQwen4Engine {
         let scratch =
             ScratchGpu::new(&backend, max_prefill_chunk, sm_grid.full_lmhead_partials as usize)?;
 
-        let wave3c_knobs = Wave3cKnobs::from_lookup(|key| std::env::var(key).ok());
         let w4a4_moe_loaded = kernels.has_v26_w4a4_moe()
             && kernels.moe_group_experts_sm120.is_some()
             && kernels.moe_reduce_8slots_shared_sm120.is_some();
@@ -3732,8 +4017,6 @@ impl LiveQwen4Engine {
         {
             let max_tokens =
                 qsa_max_tokens(wave3c_knobs.qsa_max_seq_len, max_seq_len, total_vram_bytes);
-            let qsa_bf16_cache = true;
-            let qsa_fp8_cache = true;
             let qsa = alloc_qsa_gpu(
                 &backend,
                 weights,
@@ -3741,21 +4024,19 @@ impl LiveQwen4Engine {
                 max_prefill_chunk,
                 hardware_profile.sm_count,
                 total_vram_bytes,
-                qsa_bf16_cache,
-                qsa_fp8_cache,
+                kernels.qsa_raw_ring,
             )?;
-            let cache_bytes = if qsa.fp8_cache {
-                qsa_indexer_cache_bytes_fp8(qsa.max_tokens, 1)
-            } else if qsa.bf16_cache {
-                qsa_indexer_cache_bytes_bf16(qsa.max_tokens)
+            let cache_bytes = if kernels.qsa_raw_ring {
+                qsa_indexer_cache_bytes_fp8_chunked(qsa.max_tokens, max_prefill_chunk, 1)
             } else {
-                qsa_indexer_cache_bytes(qsa.max_tokens)
+                qsa_indexer_cache_bytes_fp8(qsa.max_tokens, 1)
             };
             info!(
                 max_tokens = qsa.max_tokens,
                 cache_mib = cache_bytes / (1024 * 1024),
-                bf16_cache = qsa.bf16_cache,
-                fp8_cache = qsa.fp8_cache,
+                raw_ring = kernels.qsa_raw_ring,
+                raw_format = "bf16",
+                pooled_format = "fp8",
                 "QSA sparse indexer enabled"
             );
             Some(qsa)
@@ -3853,7 +4134,7 @@ impl LiveQwen4Engine {
         let fs_probe = config.cache_image.as_deref().map_or_else(String::new, |path| {
             qwen4_weights::flat_image::probe_flat_filesystem(path).describe()
         });
-        let engram_on_network_fs = ssd_engram.is_some()
+        let engram_on_network_fs = enable_ssd_engram
             && qwen4_weights::flat_image::probe_flat_filesystem(&engram_fs_probe_path(&config.checkpoint_dir))
                 .mode
                 == FlatLoadMode::Network;
@@ -3902,79 +4183,103 @@ impl LiveQwen4Engine {
             None
         };
 
-        let t_dflash2 = Instant::now();
-        let mut dflash2_prepare_ms = 0.0f64;
-        let mut dflash2_fp8_cache_hit = false;
-        let dflash2 = match config.dflash2_dir.as_deref() {
-            None => None,
-            Some(_) if dflash2_disabled => {
-                info!("QWEN4_DFLASH2_DISABLE=1: DFlash2 drafter not loaded");
-                None
-            }
-            Some(dir) => {
-                let lm_head_topk = use_sm120
-                    && matches!(lm_head, DenseWeight::Nvfp4 { .. })
-                    && kernels.f32_to_fp16_vec.is_some()
-                    && kernels.gemv_nvfp4_lmhead_topk_batched_sm120.is_some()
-                    && kernels.gpu_topk_softmax_filter_reduce.is_some();
-                let taps_on_linear_layers = layers.iter().all(|l| {
-                    l.dflash2_tap.is_none() || matches!(l.attn, AttnGpu::Linear(_))
-                });
-                if !super::should_load_dflash2_spec(
-                    true,
-                    dflash2_disabled,
-                    v15_kernels_loaded.dflash2_suite,
-                    lm_head_topk,
-                ) {
-                    if !v15_kernels_loaded.dflash2_suite {
-                        warn!(cubin = %config.cubin_path.display(), "cubin lacks the V15 DFlash2 kernels; DFlash2 disabled");
-                    } else if !lm_head_topk {
-                        warn!("DFlash2 needs the NVFP4 lm_head + GPU Top-K kernels; DFlash2 disabled");
-                    }
-                    None
-                } else if !taps_on_linear_layers {
-                    bail!("DFlash2 capture layers must be linear-attention layers");
-                } else {
-                    let payload = match dflash2_host_pre {
-                        Some(p) => p,
-                        None => Dflash2HostPayload::prepare(
-                            dir,
-                            dflash2_want_fp8,
-                            dflash2_fp8_cache,
-                        )
-                        .with_context(|| {
-                            format!("prepare DFlash2 drafter from {}", dir.display())
-                        })?,
-                    };
-                    dflash2_prepare_ms = payload.prepare_ms;
-                    dflash2_fp8_cache_hit = payload.fp8_cache_hit;
-                    let d = Dflash2Gpu::from_host_payload(
-                        &backend,
-                        payload,
-                        scratch.max_b,
-                        parse_dflash2_draft_len_env(
-                            std::env::var("QWEN4_DFLASH2_DRAFT_LEN").ok().as_deref(),
-                        ),
-                    )
-                    .with_context(|| format!("upload DFlash2 drafter from {}", dir.display()))?;
-                    info!(
-                        dir = %dir.display(),
-                        weights_mib = d.layout.total_bytes / (1024 * 1024),
-                        draft_len = d.draft_len,
-                        fp8 = d.fp8.is_some(),
-                        prepare_ms = format_args!("{dflash2_prepare_ms:.1}"),
-                        fp8_cache_hit = dflash2_fp8_cache_hit,
-                        "loaded DFlash2 drafter"
-                    );
-                    Some(d)
+        let warm_plans = cublaslt_nvfp4.as_ref()
+            .filter(|_| is_pro_6000(&hardware_profile) && draft_pre.is_some())
+            .map(|lt| || -> Result<()> {
+                backend.make_current()?;
+                let started = Instant::now();
+                MatmulWeights {
+                    layers: &layers,
+                    final_hc: &final_hc,
+                    lm_head: &lm_head,
+                    ple_layer1: ple_layer1.as_ref(),
+                    mtp: mtp.as_ref(),
                 }
-            }
-        };
-        let dflash2_load_ms = if dflash2.is_some() {
-            t_dflash2.elapsed().as_secs_f64() * 1000.0
-        } else {
-            0.0
-        };
+                .prepare(lt, &scratch, &hardware_profile, kernels.has_v34_bf16_hc_prefill());
+                info!(
+                    plans_ms = format_args!("{:.2}", started.elapsed().as_secs_f64() * 1000.0),
+                    "prepared cuBLASLt plans during final model setup"
+                );
+                Ok(())
+            });
+        let ((vision, vision_bind_ms), dflash2, dflash2_load_ms, dflash2_prepare_ms, dflash2_fp8_cache_hit) =
+            with_plan_warmup(warm_plans, || {
+                let vision = vision_bind.finish()?;
+                let mut dflash2_load_ms = 0.0;
+                let mut dflash2_prepare_ms = 0.0f64;
+                let mut dflash2_fp8_cache_hit = false;
+                let dflash2 = match config.dflash2_dir.as_deref() {
+                    None => None,
+                    Some(_) if dflash2_disabled => {
+                        info!("QWEN4_DFLASH2_DISABLE=1: DFlash2 drafter not loaded");
+                        None
+                    }
+                    Some(dir) => {
+                        let lm_head_topk = use_sm120
+                            && matches!(lm_head, DenseWeight::Nvfp4 { .. })
+                            && kernels.f32_to_fp16_vec.is_some()
+                            && kernels.gemv_nvfp4_lmhead_topk_batched_sm120.is_some()
+                            && kernels.gpu_topk_softmax_filter_reduce.is_some();
+                        let taps_on_linear_layers = layers.iter().all(|l| {
+                            l.dflash2_tap.is_none() || matches!(l.attn, AttnGpu::Linear(_))
+                        });
+                        if !super::should_load_dflash2_spec(
+                            true,
+                            dflash2_disabled,
+                            v15_kernels_loaded.dflash2_suite,
+                            lm_head_topk,
+                        ) {
+                            if !v15_kernels_loaded.dflash2_suite {
+                                warn!(cubin = %config.cubin_path.display(), "cubin lacks the V15 DFlash2 kernels; DFlash2 disabled");
+                            } else if !lm_head_topk {
+                                warn!("DFlash2 needs the NVFP4 lm_head + GPU Top-K kernels; DFlash2 disabled");
+                            }
+                            None
+                        } else if !taps_on_linear_layers {
+                            bail!("DFlash2 capture layers must be linear-attention layers");
+                        } else {
+                            let overlapped = matches!(draft_pre, Some(PreparedDraft::Uploaded(_)));
+                            let loaded = match draft_pre {
+                                Some(PreparedDraft::Uploaded(uploaded)) => *uploaded,
+                                pending => {
+                                    let payload = match pending {
+                                        Some(PreparedDraft::Host(host)) => *host,
+                                        _ => Dflash2HostPayload::prepare(
+                                            dir,
+                                            dflash2_want_fp8,
+                                            dflash2_fp8_cache,
+                                            false,
+                                        )
+                                        .with_context(|| format!("prepare DFlash2 drafter from {}", dir.display()))?,
+                                    };
+                                    LoadedDraft::upload(&backend, payload, scratch.max_b, false)
+                                        .with_context(|| format!("upload DFlash2 drafter from {}", dir.display()))?
+                                }
+                            };
+                            let d = loaded.gpu;
+                            if d.max_tap_b != scratch.max_b.max(DFLASH2_BLOCK_SIZE) {
+                                bail!("DFlash2 tap capacity differs from the active prefill scratch width");
+                            }
+                            dflash2_prepare_ms = loaded.prepare_ms;
+                            dflash2_fp8_cache_hit = loaded.fp8_cache_hit;
+                            dflash2_load_ms = loaded.load_ms;
+                            info!(
+                                dir = %dir.display(),
+                                weights_mib = d.layout.total_bytes / (1024 * 1024),
+                                draft_len = d.draft_len,
+                                fp8 = d.fp8.is_some(),
+                                prepare_ms = format_args!("{dflash2_prepare_ms:.1}"),
+                                load_ms = format_args!("{dflash2_load_ms:.1}"),
+                                fp8_cache_hit = dflash2_fp8_cache_hit,
+                                overlapped,
+                                "loaded DFlash2 drafter"
+                            );
+                            Some(d)
+                        }
+                    }
+                };
+                Ok((vision, dflash2, dflash2_load_ms, dflash2_prepare_ms, dflash2_fp8_cache_hit))
+            })?;
         let cublaslt_min_b =
             parse_cublaslt_min_b_env(std::env::var("QWEN4_CUBLASLT_MIN_B").ok().as_deref());
         let cublaslt_pad_y = if cublaslt_nvfp4.is_some() {
@@ -3983,7 +4288,9 @@ impl LiveQwen4Engine {
             None
         };
 
-        let total_boot_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let table_wait = Instant::now();
+        let (ssd_engram, engram_open_ms, early_ple) = eng_handle.finish()?;
+        let table_wait_ms = table_wait.elapsed().as_secs_f64() * 1000.0;
         let boot_stats = BootStats {
             load_mode_requested: load_mode.as_str().to_string(),
             load_mode_resolved,
@@ -3996,7 +4303,7 @@ impl LiveQwen4Engine {
             state_bank_preload_ms,
             cublas_init_ms,
             vision_bind_ms,
-            total_boot_ms,
+            total_boot_ms: 0.0,
             use_pdl,
             pin_ssm_l2_mb,
             using_v9_pure_bf16_vit: vision
@@ -4007,7 +4314,7 @@ impl LiveQwen4Engine {
                 lmhead_topk_b2: kernels.gemv_nvfp4_lmhead_topk_b2_sm120.is_some(),
                 mtp_fc_add_hc_b1: kernels.fused_mtp_fc_add_hc_b1_sm120.is_some(),
                 moe_tc_prefill: false,
-                gdn_wy_prefill: kernels.gdn_prefill_wy_chunk64_prep_sm120.is_some()
+                gdn_wy_prefill: kernels.wy_prep.is_some()
                     && kernels.gdn_prefill_wy_chunk64_recur_out_sm120.is_some(),
                 full_attn_tc_prefill: kernels
                     .full_attn_flash_fp8_tc_prefill_d256_sm120
@@ -4035,28 +4342,6 @@ impl LiveQwen4Engine {
             globaltimer_resolution_ns,
             l2_pin_error,
         };
-
-        info!(
-            gpu = %props.name,
-            arch = %hardware_profile.target_arch,
-            sms = hardware_profile.sm_count,
-            l2_mib = hardware_profile.l2_cache_bytes / (1024 * 1024),
-            pin_ssm_l2 = resolved.pin_ssm_in_l2,
-            kv_dtype = ?kv_cache_dtype,
-            max_prefill_chunk,
-            cuda_graphs = resolved.use_cuda_graphs,
-            total_secs = format_args!("{:.2}", total_boot_ms / 1000.0),
-            precision = prec.as_str(),
-            max_seq_len,
-            vision = vision.is_some(),
-            ssd_engram = ssd_engram.is_some(),
-            mtp = mtp.is_some(),
-            mtp_steps = if mtp.is_some() { config.mtp_steps } else { 0 },
-            shortlist_tokens = shortlist_ids_host.len(),
-            cublas_bf16 = cublas.is_some(),
-            cublaslt_nvfp4 = cublaslt_nvfp4.is_some(),
-            "LiveQwen4Engine ready"
-        );
 
         let sched_mode = crate::adaptive_ecu::SchedMode::from_env_for_hardware(
             hardware_profile.unified_memory,
@@ -4093,22 +4378,30 @@ impl LiveQwen4Engine {
         } else {
             super::detect_host_ram_bytes()
         };
+        let mut reusable_capture = None;
         let engram_ats_gpu = if let Some(ref rt) = ssd_engram {
-            let (free_vram_now, _) = mem_ops.mem_get_info().unwrap_or((0, total_vram_bytes));
-            let ple_vram_mode = PleVramMode::from_env();
-            let has_gpu_gather = kernels.engram_gather_dequant_dual_f32_fp16_v35_sm120.is_some();
-            if has_gpu_gather
+            let overlapped = early_ple.is_some();
+            let already_reserved = if overlapped { rt.total_table_bytes() } else { 0 };
+            let free_vram_now = mem_ops.mem_get_info()
+                .map_or(0, |(free, _)| free.saturating_add(already_reserved));
+            let use_vram = has_gpu_gather
                 && should_use_vram_resident_ple(
                     ple_vram_mode,
                     total_vram_bytes,
                     free_vram_now,
                     rt.total_table_bytes(),
                     hardware_profile.unified_memory,
-                )
-            {
-                match EngramAtsGpuDesc::new_vram_resident(&backend, rt, max_prefill_chunk) {
-                    Ok(desc) => {
+                );
+            let early_ple = early_ple.filter(|_| use_vram);
+            if use_vram {
+                match early_ple.map_or_else(
+                    || EngramAtsGpuDesc::new_vram_resident(&backend, rt, max_prefill_chunk, capture_budget, None), Ok,
+                ) {
+                    Ok((desc, capture)) => {
+                        reusable_capture = capture;
                         info!(
+                            overlapped,
+                            table_wait_ms = format_args!("{table_wait_ms:.2}"),
                             shards = rt.num_shards(),
                             table_gib = format_args!(
                                 "{:.2}",
@@ -4135,7 +4428,7 @@ impl LiveQwen4Engine {
                     .is_some_and(|b| b >= super::ENGRAM_RETAIN_MIN_UMA_RAM_BYTES)
                 && has_gpu_gather
             {
-                match EngramAtsGpuDesc::new(&backend, rt, max_prefill_chunk) {
+                match EngramAtsGpuDesc::bind(&backend, rt.ats_table_layout(), max_prefill_chunk, None) {
                     Ok(desc) => {
                         info!(
                             shards = rt.shards().len(),
@@ -4190,87 +4483,29 @@ impl LiveQwen4Engine {
                 .alloc_pinned_host_bytes(scratch.max_b * HIDDEN_SIZE)
                 .ok()
         };
-        let dual_stream_green_ctx = if (hardware_profile.sm_count >= 120
-            || (hardware_profile.unified_memory && hardware_profile.sm_count == 48))
-            && parse_default_off_env(
-                std::env::var("QWEN4_DUAL_STREAM_GREEN_CTX").ok().as_deref(),
-            ) {
-            let total_sms = hardware_profile.sm_count as u32;
-            let is_pro6000 = hardware_profile.sm_count >= 180;
-            let is_gb10 = hardware_profile.unified_memory && hardware_profile.sm_count == 48;
-            let light_plan = if is_gb10 {
-                qwen4_kernels::backend::GreenContextPartitionPlan {
-                    decode_sms: 16,
-                    compute_sms: 32,
-                }
-            } else if is_pro6000 {
-                let comp = 56u32.min(total_sms.saturating_sub(120));
-                qwen4_kernels::backend::GreenContextPartitionPlan {
-                    decode_sms: total_sms.saturating_sub(comp),
-                    compute_sms: comp,
-                }
-            } else {
-                qwen4_kernels::backend::GreenContextPartitionPlan {
-                    decode_sms: 128u32.min(total_sms.saturating_sub(32)),
-                    compute_sms: total_sms.saturating_sub(128u32.min(total_sms.saturating_sub(32))),
-                }
+        let dual_stream_green_ctx = if enable_green {
+            let is_gb10 = unified_memory && total_sms == 48;
+            let split = |decode_sms| GreenContextPartitionPlan {
+                decode_sms,
+                compute_sms: total_sms.saturating_sub(decode_sms),
             };
-            let heavy_plan = if is_gb10 {
-                qwen4_kernels::backend::GreenContextPartitionPlan {
-                    decode_sms: 8,
-                    compute_sms: 40,
-                }
-            } else if is_pro6000 {
-                let decode_sms = std::env::var("QWEN4_PRO6000_HEAVY_DECODE_SMS")
+            let (light_plan, heavy_plan) = if is_gb10 {
+                (split(16), split(8))
+            } else if total_sms >= 180 {
+                let heavy = std::env::var("QWEN4_PRO6000_HEAVY_DECODE_SMS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u32>().ok())
-                    .filter(|&d| d >= 48 && d <= total_sms.saturating_sub(48))
-                    .unwrap_or(64u32);
-                qwen4_kernels::backend::GreenContextPartitionPlan {
-                    decode_sms,
-                    compute_sms: total_sms.saturating_sub(decode_sms),
-                }
+                    .filter(|&d| d >= 48 && d <= total_sms - 48)
+                    .unwrap_or(64);
+                (split(total_sms - 56), split(heavy))
             } else {
-                qwen4_kernels::backend::GreenContextPartitionPlan {
-                    decode_sms: 96u32.min(total_sms.saturating_sub(64)),
-                    compute_sms: total_sms.saturating_sub(96u32.min(total_sms.saturating_sub(64))),
-                }
+                (split(128.min(total_sms - 32)), split(96.min(total_sms - 64)))
             };
-            let mega_prefill_mixed = if is_pro6000
-                || (total_sms == qwen4_core::RTX5090_SM_COUNT as u32 && !hardware_profile.unified_memory)
-            {
-                let compute_sms = if is_pro6000 {
-                    128u32.min(total_sms.saturating_sub(60))
-                } else {
-                    total_sms - super::RTX5090_LONG_DECODE_SMS
-                };
-                backend
-                    .create_green_context_pair(
-                        qwen4_kernels::backend::GreenContextPartitionPlan {
-                            decode_sms: total_sms.saturating_sub(compute_sms),
-                            compute_sms,
-                        },
-                    )
-                    .ok()
-            } else {
-                None
-            };
-            let mut ladder = Vec::new();
-            if is_pro6000 {
-                for &req_pf in &super::PRO6000_SM_LADDER_COMPUTE_SMS {
-                    let compute_sms =
-                        req_pf.min(total_sms.saturating_sub(super::PRO6000_MIN_DECODE_SMS));
-                    let decode_sms = total_sms.saturating_sub(compute_sms);
-                    if let Ok(pair) = backend.create_green_context_pair(
-                        qwen4_kernels::backend::GreenContextPartitionPlan {
-                            compute_sms,
-                            decode_sms,
-                        },
-                    ) {
-                        ladder.push((req_pf, pair, GreenCtxDecodeGraphCache::new()));
-                    }
-                }
-            }
+            let GreenPartitions { mega_prefill_mixed, ladder } = early_partitions.unwrap_or_else(|| {
+                GreenPartitions::build(total_sms, unified_memory, |plan| {
+                    backend.create_green_context_pair(plan).ok()
+                })
+            });
             match (
                 backend.create_green_context_pair(light_plan),
                 backend.create_green_context_pair(heavy_plan),
@@ -4308,7 +4543,7 @@ impl LiveQwen4Engine {
                             128 * 1024 * 1024,
                         );
                     }
-                    for (_, pair, _) in &ladder {
+                    for (_, pair) in &ladder {
                         let _ = backend.set_raw_stream_l2_streaming(
                             pair.compute_stream_raw(),
                             weights_ptr,
@@ -4317,7 +4552,7 @@ impl LiveQwen4Engine {
                     }
                     let ladder_summary: Vec<String> = ladder
                         .iter()
-                        .map(|(req, pair, _)| {
+                        .map(|(req, pair)| {
                             format!("{req}->{}/{}", pair.compute_sms(), pair.decode_sms())
                         })
                         .collect();
@@ -4354,7 +4589,9 @@ impl LiveQwen4Engine {
                         light_decode_graphs: GreenCtxDecodeGraphCache::new(),
                         heavy_decode_graphs: GreenCtxDecodeGraphCache::new(),
                         mega_decode_graphs: GreenCtxDecodeGraphCache::new(),
-                        ladder,
+                        ladder: ladder.into_iter()
+                            .map(|(req, pair)| (req, pair, GreenCtxDecodeGraphCache::new()))
+                            .collect(),
                         decode_scratch,
                         decode_cublas,
                         decode_cublaslt_workspace,
@@ -4398,26 +4635,19 @@ impl LiveQwen4Engine {
             prefill_tok_per_s: 0.0,
             active_kernel_code: 0,
         };
-        let restore_pinned_buf = (!unified_memory
-            && total_vram_bytes >= 80 * 1024 * 1024 * 1024)
-            .then(|| backend.alloc_pinned_host_bytes(128 * 1024 * 1024).ok())
-            .flatten();
-        let capture_pinned_pool = if !unified_memory
-            && total_vram_bytes >= 80 * 1024 * 1024 * 1024
-        {
-            backend
-                .alloc_pinned_host_bytes(128 * 1024 * 1024)
-                .ok()
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
+        let reserve_buffer = || {
+            reserve_buffers.then(|| backend.alloc_staging_host_bytes(SNAPSHOT_BUFFER_BYTES).ok()).flatten()
         };
+        let restore_pinned_buf = reusable_restore.or_else(reserve_buffer);
+        let capture_pinned_pool = reusable_capture.or_else(reserve_buffer).into_iter().collect();
         let greedy_id_readback_enabled = super::should_use_id_only_greedy_readback(
             &hardware_profile,
             std::env::var("QWEN4_ID_ONLY_GREEDY_READBACK").ok().as_deref(),
             cfg!(feature = "pro6000-v51"),
         );
+        let engram_ngrams_pinned = engram_ats_gpu.as_ref()
+            .filter(|desc| desc.vram_resident && !desc.d_ngrams.is_host_numa_vmm())
+            .and_then(|desc| backend.alloc_pinned_host_bytes(desc.max_batch * TRIPLE_BYTES).ok());
         let mut engine = Self {
             config,
             hardware_profile,
@@ -4530,9 +4760,9 @@ impl LiveQwen4Engine {
             scrub_vram_on_release: parse_scrub_vram_env(
                 std::env::var("QWEN4_SCRUB_VRAM_ON_RELEASE").ok().as_deref(),
             ),
-            restore_pinned_buf,
+            restore_pinned_buf: restore_pinned_buf.map(Arc::new),
             decode_step_pinned: None,
-            engram_ngrams_pinned: None,
+            engram_ngrams_pinned,
             decode_out_pinned: None,
             ssd_engram,
             engram_ats_gpu,
@@ -4551,13 +4781,10 @@ impl LiveQwen4Engine {
             ctrl_packer: super::MappedSlicePacker::new(),
             ctrl_ring_slot: 0,
             host_engram_fp8_pinned,
-            qsa_compact_scratch: None,
             pinned_reaper: super::PinnedDropReaper::spawn(),
             active_l2_pin: super::DynamicL2PinPlan::Unpin,
             run_scoped: session_caches.run_scoped_handles(),
-            grammar_vocab: Arc::new(crate::json_grammar::GrammarVocab::from_tokenizer(
-                &tokenizer,
-            )),
+            grammar_vocab,
             d_vocab_mask: None,
             tokenizer,
             host_engram: if ple_vram_resident {
@@ -4676,6 +4903,38 @@ impl LiveQwen4Engine {
         }
         engine.apply_boot_l2_pin();
         engine.sync_live_shm_l2_and_publish();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let trim = Instant::now();
+            if let Some(released) = release_loader_pages(&engine.hardware_profile, |pad| unsafe {
+                libc::malloc_trim(pad)
+            }) {
+                info!(released, trim_ms = format_args!("{:.2}", trim.elapsed().as_secs_f64() * 1000.0),
+                    "returned unused loader heap pages");
+            }
+        }
+        engine.boot_stats.total_boot_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        info!(
+            gpu = %engine.backend.device_properties().name,
+            arch = %engine.hardware_profile.target_arch,
+            sms = engine.hardware_profile.sm_count,
+            l2_mib = engine.hardware_profile.l2_cache_bytes / (1024 * 1024),
+            pin_ssm_l2 = resolved.pin_ssm_in_l2,
+            kv_dtype = ?kv_cache_dtype,
+            max_prefill_chunk,
+            cuda_graphs = resolved.use_cuda_graphs,
+            total_secs = format_args!("{:.2}", engine.boot_stats.total_boot_ms / 1000.0),
+            precision = prec.as_str(),
+            max_seq_len,
+            vision = engine.vision.is_some(),
+            ssd_engram = engine.ssd_engram.is_some(),
+            mtp = engine.mtp.is_some(),
+            mtp_steps = if engine.mtp.is_some() { engine.config.mtp_steps } else { 0 },
+            shortlist_tokens = engine.shortlist_ids_host.len(),
+            cublas_bf16 = engine.cublas.is_some(),
+            cublaslt_nvfp4 = engine.cublaslt_nvfp4.is_some(),
+            "LiveQwen4Engine ready"
+        );
         Ok(engine)
     }
 
@@ -4749,13 +5008,24 @@ impl LiveQwen4Engine {
             && self.kernels.supports_gpu_stochastic_verify()
     }
 
-    pub fn prewarm_next_step(&mut self, step: usize) -> bool {
+    pub fn prewarm_next_step(&mut self, mut step: usize) -> bool {
+        let mut second = false;
+        loop {
+            let more = self.prewarm_idle_step(&mut step, &mut second);
+            if !second {
+                return more;
+            }
+        }
+    }
+
+    pub(crate) fn prewarm_idle_step(&mut self, step: &mut usize, second: &mut bool) -> bool {
         let plan = prewarm_plan();
-        let Some(&task) = plan.get(step) else {
+        let Some(&task) = plan.get(*step) else {
             return false;
         };
-        self.run_prewarm_task(task);
-        if step + 1 < plan.len() {
+        let banks = idle_prewarm_banks(&self.hardware_profile, task, step, second);
+        self.run_prewarm_task(task, banks);
+        if *step < plan.len() {
             return true;
         }
         let _ = self.reset_request_state();
@@ -4764,13 +5034,21 @@ impl LiveQwen4Engine {
 
     pub fn prewarm_prefill_ready(&mut self) -> usize {
         for &task in prewarm_plan().iter().take(PREFILL_READY_PREWARM_TASKS) {
-            self.run_prewarm_task(task);
+            let started = Instant::now();
+            self.run_prewarm_task(task, 0..2);
+            if is_pro_6000(&self.hardware_profile) {
+                info!(
+                    ?task,
+                    prewarm_ms = format_args!("{:.2}", started.elapsed().as_secs_f64() * 1000.0),
+                    "completed startup prewarm"
+                );
+            }
         }
         let _ = self.reset_request_state();
         PREFILL_READY_PREWARM_TASKS
     }
 
-    pub(in crate::gpu_engine) fn run_prewarm_task(&mut self, task: PrewarmTask) {
+    fn run_prewarm_task(&mut self, task: PrewarmTask, banks: std::ops::Range<usize>) {
         let _ = self.backend.make_current();
         let supports_fused_topk = self.can_use_fused_nvfp4_lmhead_topk();
         match task {
@@ -4819,7 +5097,7 @@ impl LiveQwen4Engine {
                         .wave3c
                         .qsa
                         .as_ref()
-                        .is_some_and(|q| q.fp8_cache && q.max_tokens >= 32_768)
+                        .is_some_and(|q| q.max_tokens >= 32_768)
                 {
                     let modes = [
                         DecodeOutputMode::GpuGreedyTop1,
@@ -4875,7 +5153,7 @@ impl LiveQwen4Engine {
                     && self.kernels.supports_fp8_devpos()
                     && (supports_fused_topk || self.kernels.supports_gpu_argmax())
                 {
-                    for bank in 0..=1 {
+                    for bank in banks {
                         if self
                             .single_decode_graphs
                             .get(bank, b, DecodeOutputMode::GpuGreedyTop1)
@@ -4906,7 +5184,7 @@ impl LiveQwen4Engine {
                         }
                         if (b == 4 || b == 8)
                             && self.kernels.has_v35_qsa_fp8_graph_decode()
-                            && self.wave3c.qsa.as_ref().is_some_and(|q| q.fp8_cache && q.max_tokens >= 32_768)
+                            && self.wave3c.qsa.as_ref().is_some_and(|q| q.max_tokens >= 32_768)
                             && self
                                 .single_decode_graphs_qsa
                                 .get(bank, b, DecodeOutputMode::GpuGreedyTop1)
@@ -4939,7 +5217,7 @@ impl LiveQwen4Engine {
                     && self.kernels.supports_fp8_devpos()
                     && supports_fused_topk
                 {
-                    for bank in 0..=1 {
+                    for bank in banks {
                         if self
                             .single_decode_graphs
                             .get(bank, b, DecodeOutputMode::GpuStochasticTop32)
@@ -4970,7 +5248,7 @@ impl LiveQwen4Engine {
                         }
                         if (b == 4 || b == 8)
                             && self.kernels.has_v35_qsa_fp8_graph_decode()
-                            && self.wave3c.qsa.as_ref().is_some_and(|q| q.fp8_cache && q.max_tokens >= 32_768)
+                            && self.wave3c.qsa.as_ref().is_some_and(|q| q.max_tokens >= 32_768)
                             && self
                                 .single_decode_graphs_qsa
                                 .get(bank, b, DecodeOutputMode::GpuStochasticTop32)
@@ -5078,80 +5356,19 @@ impl LiveQwen4Engine {
             }
             PrewarmTask::CublasLtPlans => {
                 if let Some(ref lt) = self.cublaslt_nvfp4 {
-                    let x_sc = self.scratch.act_nvfp4_scales.device_ptr();
-                    let max_b = self.scratch.max_b as i32;
-                    let mut seen_shapes: HashSet<(i32, i32)> = HashSet::new();
-                    let mut sample_weights: Vec<&DenseWeight> = Vec::new();
-                    macro_rules! push_unique_nvfp4 {
-                        ($w:expr) => {
-                            if let DenseWeight::Nvfp4 {
-                                scales_128x4: Some(_),
-                                n,
-                                k,
-                                ..
-                            } = $w
-                            {
-                                if seen_shapes.insert((*n, *k)) {
-                                    sample_weights.push($w);
-                                }
-                            }
-                        };
+                    MatmulWeights {
+                        layers: &self.layers,
+                        final_hc: &self.final_hc,
+                        lm_head: &self.lm_head,
+                        ple_layer1: self.ple_layer1.as_ref(),
+                        mtp: self.mtp.as_ref(),
                     }
-                    for layer in &self.layers {
-                        match &layer.attn {
-                            AttnGpu::Linear(la) => {
-                                push_unique_nvfp4!(&la.in_proj_qkv);
-                                push_unique_nvfp4!(&la.in_proj_z);
-                                push_unique_nvfp4!(&la.out_proj);
-                            }
-                            AttnGpu::Full(fa) => {
-                                push_unique_nvfp4!(&fa.q_proj);
-                                push_unique_nvfp4!(&fa.k_proj);
-                                push_unique_nvfp4!(&fa.v_proj);
-                                push_unique_nvfp4!(&fa.o_proj);
-                            }
-                        }
-                        push_unique_nvfp4!(&layer.attn_hc.down);
-                        push_unique_nvfp4!(&layer.attn_hc.up);
-                        push_unique_nvfp4!(&layer.mlp_hc.down);
-                        push_unique_nvfp4!(&layer.mlp_hc.up);
-                        push_unique_nvfp4!(&layer.moe.shared_gate_proj);
-                        push_unique_nvfp4!(&layer.moe.shared_up_proj);
-                    }
-                    push_unique_nvfp4!(&self.final_hc.down);
-                    push_unique_nvfp4!(&self.final_hc.up);
-                    push_unique_nvfp4!(&self.lm_head);
-                    if let Some(ref ple) = self.ple_layer1 {
-                        push_unique_nvfp4!(&ple.key_proj);
-                        push_unique_nvfp4!(&ple.value_proj);
-                    }
-                    if let Some(ref mtp) = self.mtp {
-                        push_unique_nvfp4!(&mtp.fc_embedding);
-                        push_unique_nvfp4!(&mtp.fc_hidden);
-                        if let AttnGpu::Full(ref fa) = mtp.layer0.attn {
-                            push_unique_nvfp4!(&fa.q_proj);
-                            push_unique_nvfp4!(&fa.k_proj);
-                            push_unique_nvfp4!(&fa.v_proj);
-                            push_unique_nvfp4!(&fa.o_proj);
-                        }
-                    }
-                    for b_bucket in cublaslt_prewarm_buckets(max_b) {
-                        for w in &sample_weights {
-                            if let DenseWeight::Nvfp4 {
-                                scales_128x4: Some(w_swz),
-                                n,
-                                k,
-                                ..
-                            } = w
-                            {
-                                let _ = lt.resolve_plan(
-                                    (*n, b_bucket, *k),
-                                    w_swz.device_ptr(),
-                                    x_sc,
-                                );
-                            }
-                        }
-                    }
+                    .prepare(
+                        lt,
+                        &self.scratch,
+                        &self.hardware_profile,
+                        self.kernels.has_v34_bf16_hc_prefill(),
+                    );
                 }
             }
             PrewarmTask::VitPlans => {
@@ -5399,7 +5616,7 @@ impl LiveQwen4Engine {
         if needs_qsa_reclaim
             && let Some(q) = self.wave3c.qsa.as_mut()
         {
-            let _ = q.reclaim_idle();
+            q.reclaim_idle();
         }
     }
 
@@ -5561,8 +5778,8 @@ impl LiveQwen4Engine {
             || !has_conv_all_b
             || !has_pingpong_replay
             || !has_ple_splice
-            || (self.kernels.gdn_rmsnorm_silu_gate_fp16_d128.is_none()
-                && self.kernels.gdn_rmsnorm_silu_gate_d128.is_none())
+            || (self.kernels.gdn_gate_f16.is_none()
+                && self.kernels.gdn_gate_f32.is_none())
         {
             return false;
         }
@@ -5602,56 +5819,34 @@ impl LiveQwen4Engine {
     }
 
     pub(in crate::gpu_engine) fn upload_engram_rows_on_stream(&mut self, histories: &[&[i32]], stream: *mut c_void) -> Result<()> {
-        let Some(rt) = self.ssd_engram.clone() else {
+        let Some(rt) = self.ssd_engram.as_ref() else {
             return Ok(());
         };
-        if self.can_use_gpu_ats_engram(histories.len()) && self.engram_ats_gpu.is_some() {
-            self.host_engram_ngrams.clear();
-            self.host_engram_ngrams.reserve(histories.len() * 3);
-            for h in histories {
-                let k = SsdEngramRuntime::normalized_ngram_triple(h);
-                self.host_engram_ngrams.extend_from_slice(&k);
-            }
-            let raw_ngrams: &[u8] = bytemuck::cast_slice(&self.host_engram_ngrams);
-            let has_host_dst = self
-                .engram_ats_gpu
-                .as_ref()
-                .is_some_and(|d| d.d_ngrams.host_slice().is_some());
-            if has_host_dst {
-                let desc = self.engram_ats_gpu.as_mut().expect("checked is_some");
-                let host_dst = desc.d_ngrams.host_mut_slice().expect("checked is_some");
-                host_dst[..raw_ngrams.len()].copy_from_slice(raw_ngrams);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        if self.can_use_gpu_ats_engram(histories.len())
+            && let Some(desc) = self.engram_ats_gpu.as_mut()
+        {
+            if let Some(dst) = desc.d_ngrams.host_mut_slice() {
+                write_ngram_triples(histories, dst)?;
+                std::sync::atomic::fence(Ordering::Release);
             } else {
-                let d_ngrams_ptr = self
-                    .engram_ats_gpu
-                    .as_ref()
-                    .expect("checked is_some")
-                    .d_ngrams
-                    .device_ptr();
-                let need_bytes = raw_ngrams.len();
-                if self
-                    .engram_ngrams_pinned
-                    .as_ref()
-                    .is_none_or(|p| p.len() < need_bytes)
-                {
-                    let cap = need_bytes.max(16_384);
+                let need_bytes = histories.len() * TRIPLE_BYTES;
+                if self.engram_ngrams_pinned.as_ref().is_none_or(|p| p.len() < need_bytes) {
                     self.engram_ngrams_pinned = Some(
                         self.backend
-                            .alloc_pinned_host_bytes(cap)
+                            .alloc_pinned_host_bytes(need_bytes.max(16_384))
                             .context("alloc pinned engram ngrams staging")?,
                     );
                 }
-                let pinned = self.engram_ngrams_pinned.as_mut().expect("allocated");
-                pinned.as_mut_slice()[..need_bytes].copy_from_slice(raw_ngrams);
+                let pinned = self.engram_ngrams_pinned.as_mut().context("missing ngram buffer")?;
+                let used = write_ngram_triples(histories, pinned.as_mut_slice())?;
                 self.mem_ops.memcpy_htod_async(
-                    d_ngrams_ptr,
-                    &pinned.as_slice()[..need_bytes],
+                    desc.d_ngrams.device_ptr(),
+                    &pinned.as_slice()[..used],
                     stream,
                 )?;
             }
-            let desc_ref = self.engram_ats_gpu.as_ref().expect("checked is_some");
-            self.launch_engram_gpu_gather_on_stream(desc_ref, histories.len() as i32, stream)?;
+            let desc = self.engram_ats_gpu.as_ref().context("missing Engram table")?;
+            self.launch_engram_gpu_gather_on_stream(desc, histories.len() as i32, stream)?;
             return Ok(());
         }
         let needed = histories.len() * HIDDEN_SIZE;
@@ -5745,5 +5940,1326 @@ impl LiveQwen4Engine {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::{PleVramMode, should_overlap_ple_upload};
+    use qwen4_core::HardwareProfile;
+
+    #[test]
+    fn panic_in_an_upload_callback_drains_both_streams_before_the_ring_is_freed() {
+        use super::PendingCopies;
+        use std::sync::Mutex;
+        struct Ring<'a>(&'a Mutex<Vec<usize>>);
+        impl Drop for Ring<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push(2);
+            }
+        }
+        let log = Mutex::new(Vec::new());
+        for panic in [true, false] {
+            let outcome = std::panic::catch_unwind(|| {
+                let _ring = Ring(&log);
+                let pending = PendingCopies((0..2).map(|stream| {
+                    log.lock().unwrap().push(stream);
+                    if stream == 0 {
+                        anyhow::bail!("first copy failed");
+                    }
+                    Ok(())
+                }));
+                if panic {
+                    panic!("reader callback failed");
+                }
+                let result = pending.finish(Ok(4));
+                assert_eq!(result.unwrap_err().to_string(), "first copy failed");
+            });
+            assert_eq!(panic, outcome.is_err());
+            assert_eq!(std::mem::take(&mut *log.lock().unwrap()), [0, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn source_plan_preserves_checkpoint_order_through_every_layer_and_the_mtp_tail() {
+        use super::{DensePrecision, LiveEngineConfig, plan_source_weights};
+        use qwen4_core::DType;
+        let config = LiveEngineConfig {
+            checkpoint_dir: std::env::temp_dir()
+                .join(format!("perence-source-order-{}", std::process::id())),
+            enable_vision: false,
+            enable_mtp: true,
+            enable_ssd_engram: true,
+            ..Default::default()
+        };
+        let mut names = Vec::new();
+        let mut append = |prefix: &str, suffixes: &str| {
+            names.extend(suffixes.split_whitespace().map(|s| format!("{prefix}.{s}")));
+        };
+        let mixer = "hc_norm.weight input_mix_weight_down.weight input_mix_weight_up.weight";
+        append("model.language_model", "embed_tokens.weight");
+        for layer in 0..=40 {
+            let prefix = if layer == 40 {
+                append("model.language_model.hyper_connection_mixer", mixer);
+                append("lm_head", "weight");
+                append(
+                    "mtp",
+                    "pre_fc_norm_embedding.weight pre_fc_norm_hidden.weight fc_embedding.weight fc_hidden.weight",
+                );
+                append("mtp.hyper_connection_mixer", mixer);
+                "mtp.layers.0".to_owned()
+            } else {
+                if layer == 1 {
+                    append(
+                        "model.language_model.layers.1.ple",
+                        "key_proj.weight value_proj.weight norm_query.weight norm_key.weight norm_conv.weight conv1d.weight",
+                    );
+                }
+                format!("model.language_model.layers.{layer}")
+            };
+            for block in ["attn", "mlp"] {
+                let hc = format!("{prefix}.{block}_hyper_connection");
+                append(&hc, mixer);
+                append(&hc, "block_inject_weight.weight");
+            }
+            if layer == 40 || layer % 4 == 3 {
+                append(
+                    &format!("{prefix}.self_attn"),
+                    "q_proj.weight k_proj.weight v_proj.weight o_proj.weight q_norm.weight k_norm.weight",
+                );
+            } else {
+                append(
+                    &format!("{prefix}.linear_attn"),
+                    "in_proj_qkv.weight in_proj_z.weight in_proj_a.weight in_proj_b.weight conv1d.weight A_log dt_bias norm.weight out_proj.weight",
+                );
+            }
+            append(
+                &format!("{prefix}.mlp"),
+                "gate.weight shared_expert.gate_proj.weight shared_expert.up_proj.weight shared_expert.down_proj.weight shared_expert_gate.weight",
+            );
+        }
+        std::fs::create_dir(&config.checkpoint_dir).unwrap();
+        let path = config.checkpoint_dir.join("weights.safetensors");
+        let mut tensors: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), DType::BF16, &[2, 32][..], &[0u8; 128][..]))
+            .collect();
+        let inputs: std::collections::HashSet<_> = names.iter().collect();
+        qwen4_weights::write_safetensors_file(&path, &tensors).unwrap();
+        for precision in [
+            DensePrecision::StockBf16,
+            DensePrecision::Fp8Dense,
+            DensePrecision::Nvfp4Dense,
+        ] {
+            let source = plan_source_weights(&config, precision, true).unwrap();
+            let keys: Vec<_> = source
+                .layout
+                .tensors()
+                .iter()
+                .filter(|t| inputs.contains(&t.name))
+                .map(|t| &t.name)
+                .collect();
+            assert!(keys.iter().copied().eq(&names));
+        }
+        tensors[2].2 = &[64];
+        qwen4_weights::write_safetensors_file(&path, &tensors).unwrap();
+        let result = plan_source_weights(&config, DensePrecision::Nvfp4Dense, true);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&config.checkpoint_dir).unwrap();
+        assert!(result.err().unwrap().to_string().contains(&names[2]));
+    }
+
+    #[test]
+    fn green_partitions_keep_the_long_prompt_and_every_scheduler_width_in_order() {
+        use super::GreenPartitions;
+        use std::sync::atomic::AtomicBool;
+        let cancel = AtomicBool::new(false);
+        let mut order = Vec::new();
+        let loaded = GreenPartitions::prepare(188, &cancel, |plan| {
+            order.push((plan.compute_sms, plan.decode_sms));
+            Some(plan)
+        })
+        .unwrap();
+        assert_eq!(
+            order,
+            [
+                (128, 60),
+                (16, 172),
+                (32, 156),
+                (48, 140),
+                (64, 124),
+                (80, 108),
+                (96, 92),
+                (112, 76),
+                (128, 60)
+            ]
+        );
+        assert_eq!(loaded.mega_prefill_mixed.unwrap().compute_sms, 128);
+        assert_eq!(loaded.ladder.len(), 8);
+        assert_eq!(
+            std::mem::size_of_val(loaded.ladder.as_slice()),
+            8 * std::mem::size_of::<(u32, super::GreenContextPartitionPlan)>(),
+        );
+        for ((request, plan), (compute, decode)) in loaded.ladder.iter().zip(&order[1..]) {
+            assert_eq!(request, compute);
+            assert_eq!((plan.compute_sms, plan.decode_sms), (*compute, *decode));
+        }
+        let fallback =
+            GreenPartitions::build(188, false, |plan| (plan.compute_sms != 64).then_some(plan));
+        assert_eq!(fallback.ladder.len(), 7);
+        assert!(fallback.ladder.iter().all(|(request, _)| *request != 64));
+        let small = GreenPartitions::build(170, false, Some);
+        assert_eq!(small.mega_prefill_mixed.unwrap().decode_sms, 80);
+        assert!(small.ladder.is_empty());
+        let integrated =
+            GreenPartitions::<()>::build(48, true, |_| panic!("unexpected optional partition"));
+        assert!(integrated.mega_prefill_mixed.is_none());
+        assert!(integrated.ladder.is_empty());
+    }
+
+    #[test]
+    fn green_partition_cancellation_or_failure_releases_all_early_allocations_before_retry() {
+        use super::GreenPartitions;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let owned = Arc::new(());
+        for stop in 0..9 {
+            for cancelled in [false, true] {
+                let cancel = AtomicBool::new(false);
+                let mut count = 0;
+                let result = GreenPartitions::prepare(188, &cancel, |_| {
+                    count += 1;
+                    if count == stop + 1 {
+                        if !cancelled {
+                            return None;
+                        }
+                        cancel.store(true, Ordering::Release);
+                    }
+                    Some(Arc::clone(&owned))
+                });
+                assert!(result.is_none());
+                assert_eq!(count, stop + 1);
+                assert_eq!(Arc::strong_count(&owned), 1);
+            }
+        }
+        assert!(GreenPartitions::<()>::prepare(188, &AtomicBool::new(true), |_| panic!()).is_none());
+    }
+
+    #[test]
+    fn expert_tensor_scales_require_one_float_and_preserve_all_source_bytes() {
+        use super::{LoadFilter, NUM_EXPERTS, PackTask, SafetensorsIndex, fill_packed_weights};
+        use qwen4_core::DType;
+        let dir = std::env::temp_dir().join(format!("expert-scale-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("expert.safetensors");
+        let tasks = [PackTask::PackExperts {
+            layer: 1,
+            proj: "up_proj",
+            u8_per_e: 2,
+            sc_per_e: 1,
+            u8_off: 0,
+            sc_off: 2 * NUM_EXPERTS,
+            ts_off: 3 * NUM_EXPERTS,
+        }];
+        let names: Vec<_> = (0..NUM_EXPERTS)
+            .flat_map(|e| {
+                ["", "_scale", "_scale_2"].map(|suffix| {
+                    format!("model.language_model.layers.1.mlp.experts.{e}.up_proj.weight{suffix}")
+                })
+            })
+            .collect();
+        let raw: Vec<_> = (0..NUM_EXPERTS)
+            .map(|i| (i as f32 + 0.25).to_le_bytes())
+            .collect();
+        for n in [4, 3, 8] {
+            let mut tensors = Vec::new();
+            for (i, prefix) in names.as_chunks::<3>().0.iter().enumerate() {
+                tensors.push((prefix[0].as_str(), DType::U8, &[2][..], &raw[i][..2]));
+                tensors.push((prefix[1].as_str(), DType::U8, &[1][..], &raw[i][..1]));
+                tensors.push((prefix[2].as_str(), DType::F32, &[1][..], &raw[i][..]));
+            }
+            if n != 4 {
+                tensors.last_mut().unwrap().1 = DType::U8;
+                tensors.last_mut().unwrap().2 = if n == 3 { &[3] } else { &[8] };
+                tensors.last_mut().unwrap().3 = &[7; 8][..n];
+            }
+            qwen4_weights::write_safetensors_file(&path, &tensors).unwrap();
+            let idx = SafetensorsIndex::open_for_packing(&dir, LoadFilter::all()).unwrap();
+            let mut dst = vec![0u8; 7 * NUM_EXPERTS];
+            let result = fill_packed_weights(&idx, &tasks, &mut dst);
+            if n == 4 {
+                result.unwrap();
+                assert_eq!(&dst[3 * NUM_EXPERTS..], raw.as_flattened());
+            } else {
+                assert!(result.is_err(), "accepted a {n}-byte scalar");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn expert_pack_layout_and_interleaved_source_keep_the_original_projection_order() {
+        use super::{ExpertOffsets, FlatDType, FlatImageLayout, PackRegions};
+        for prefix in ["model.language_model.layers.39", "mtp.layers.0"] {
+            let mut layout = FlatImageLayout::new();
+            let mut expected = FlatImageLayout::new();
+            for target in [&mut layout, &mut expected] {
+                target.reserve("prefix", 3, vec![3], FlatDType::U8, 1.);
+            }
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                let actual = ExpertOffsets::reserve(&mut layout, prefix, proj);
+                let name = format!("{prefix}.mlp.packed.{proj}");
+                let weights = expected.reserve(
+                    format!("{name}.u8"),
+                    256 * 524288,
+                    vec![256, 524288],
+                    FlatDType::U8,
+                    1.,
+                );
+                let scales = expected.reserve(
+                    format!("{name}.sc"),
+                    256 * 65536,
+                    vec![256, 65536],
+                    FlatDType::Fp8E4M3,
+                    1.,
+                );
+                let factors =
+                    expected.reserve(format!("{name}.ts"), 1024, vec![256], FlatDType::F32, 1.);
+                assert_eq!(
+                    [actual.u8_off, actual.sc_off, actual.ts_off],
+                    [weights, scales, factors].map(|x| x as usize)
+                );
+            }
+            assert_eq!(layout.tensors(), expected.tensors());
+            assert_eq!(layout.padded_data_len(), expected.padded_data_len());
+        }
+
+        let gate = ExpertOffsets {
+            u8_off: 0,
+            sc_off: 1 << 20,
+            ts_off: (1 << 20) + (1 << 17),
+        };
+        let up = ExpertOffsets {
+            u8_off: 2 << 20,
+            sc_off: 3 << 20,
+            ts_off: (3 << 20) + (1 << 17),
+        };
+        let outputs = [gate, up];
+        let mut raw = vec![0u8; 8 << 20];
+        for (i, pair) in raw[4 << 20..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *pair = (if i < 1 << 20 { 0x3f80u16 } else { 0xc000u16 }).to_le_bytes();
+        }
+        let mut dst = vec![0xa5; 4 << 20];
+        let mut expected = dst.clone();
+        for (i, target) in outputs.iter().enumerate() {
+            let mut weights = vec![0; 524288];
+            let mut scales = vec![0; 65536];
+            let start = (4 + 2 * i) << 20;
+            let factor = super::quantize_bf16_matrix_to_nvfp4(
+                &raw[start..start + (2 << 20)],
+                &mut weights,
+                &mut scales,
+                1,
+            )
+            .unwrap();
+            expected[target.u8_off + 524288..target.u8_off + 1048576].copy_from_slice(&weights);
+            expected[target.sc_off + 65536..target.sc_off + 131072].copy_from_slice(&scales);
+            expected[target.ts_off + 4..target.ts_off + 8].copy_from_slice(&factor.to_le_bytes());
+        }
+        assert!(
+            PackRegions::new(&mut dst)
+                .pack_mtp(&raw[..raw.len() - 1], 1..2, &outputs)
+                .is_err()
+        );
+        assert_eq!(dst, vec![0xa5; 4 << 20]);
+        PackRegions::new(&mut dst)
+            .pack_mtp(&raw, 1..2, &outputs)
+            .unwrap();
+        assert!(dst == expected);
+    }
+
+    #[test]
+    fn replay_banks_keep_each_slot_and_layer_isolated_when_the_active_group_changes() {
+        use qwen4_kernels::backend::ElasticVmmChunkPlan;
+        let stride = super::CONCURRENT_SPEC_REPLAY_ROWS * 48 * 128 * 2;
+        let layers = super::CONCURRENT_GDN_LAYERS;
+        for cap in 2..=64 {
+            let layout = super::ConcurrentSpecLayout::new(cap, super::VOCAB_SIZE);
+            let total = layout.gdn_replay_kv;
+            assert_eq!(super::replay_kv_bytes(cap), total);
+            let mut seen = vec![false; cap * layers];
+            let init = super::replay_kv_bytes(cap.min(8));
+            let mut plan = ElasticVmmChunkPlan::new(total, 2 << 20, init);
+            for slot in 0..cap {
+                let active = super::resident_spec_slots(slot + 1, cap, true);
+                let needed = super::replay_kv_bytes(active);
+                if let Some(new) = plan.chunks_to_map_for(needed) {
+                    plan.mapped_chunks = new.end;
+                }
+                for layer in 0..layers {
+                    let offset = super::replay_kv_offset(cap, slot, layer, true);
+                    assert_eq!(offset % stride, 0);
+                    assert!(!seen[offset / stride]);
+                    seen[offset / stride] = true;
+                    assert!(offset + stride <= needed && needed <= plan.mapped_bytes());
+                    if slot % 8 != 0 {
+                        assert_eq!(
+                            offset,
+                            super::replay_kv_offset(cap, slot - 1, layer, true) + stride
+                        );
+                    }
+                    assert_eq!(
+                        super::replay_kv_offset(cap, slot, layer, false),
+                        (layer * cap + slot) * stride
+                    );
+                }
+            }
+            assert!(seen.into_iter().all(|hit| hit));
+            if cap == 64 {
+                assert_eq!(2 * total, 675 << 20);
+                assert_eq!(2 * plan.min_resident_chunks * plan.granularity, 88 << 20);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_plan_lookup_visits_each_swizzled_shape_and_batch_once_with_live_scales() {
+        use super::{DenseWeight, GpuView, HcWeightsGpu, MatmulWeights};
+        let matrix = |n, address: Option<u64>| DenseWeight::Nvfp4 {
+            w: GpuView { ptr: 100 },
+            scales: GpuView { ptr: 200 },
+            scales_128x4: address.map(|ptr| GpuView { ptr }),
+            tensor_scale: 1.0,
+            n,
+            k: 2048,
+        };
+        let mixer = HcWeightsGpu {
+            hc_norm: GpuView { ptr: 300 },
+            down: matrix(256, Some(1000)),
+            up: matrix(256, Some(2000)),
+            inject: None,
+        };
+        let mut head = matrix(248_320, Some(3000));
+        for has_head in [true, false] {
+            let weights = MatmulWeights {
+                layers: &[],
+                final_hc: &mixer,
+                lm_head: &head,
+                ple_layer1: None,
+                mtp: None,
+            };
+            let mut calls = Vec::new();
+            weights.for_each_plan(10240, 4000, |dims, w, x| calls.push((dims, w, x)));
+            let mut expected = Vec::new();
+            for b in super::cublaslt_prewarm_buckets(10240) {
+                expected.push(((256, b, 2048), 1000, 4000));
+                if has_head {
+                    expected.push(((248_320, b, 2048), 3000, 4000));
+                }
+            }
+            assert_eq!(calls, expected);
+            head = matrix(248_320, None);
+        }
+    }
+
+    #[test]
+    fn failed_draft_upload_waits_for_optional_plan_lookup_and_preserves_the_primary_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (start, ready) = std::sync::mpsc::sync_channel(1);
+        let finished = AtomicBool::new(false);
+        let result = super::with_plan_warmup(
+            Some(|| {
+                start.send(()).unwrap();
+                finished.store(true, Ordering::Release);
+                Ok(())
+            }),
+            || -> anyhow::Result<()> {
+                ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                anyhow::bail!("upload failed")
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "upload failed");
+        assert!(finished.load(Ordering::Acquire));
+        assert_eq!(super::with_plan_warmup(
+            Some(|| anyhow::bail!("plans unavailable")),
+            || Ok(17),
+        ).unwrap(), 17);
+    }
+
+    #[test]
+    fn both_fp8_staging_buffers_use_eight_parallel_lanes_and_fit_the_snapshot_budget() {
+        use qwen4_weights::{FlatLoadMode, FlatStreamOptions};
+        let pro = HardwareProfile::rtx_pro_6000();
+        let direct = FlatStreamOptions::for_mode(FlatLoadMode::Direct, true);
+        let bytes = 21_538_336_768;
+        let compact = super::weight_stream_options(&pro, bytes, direct, false);
+        let (stride, slots) = super::v9_pinned_dma_ring_plan(bytes, &compact);
+        assert_eq!((stride, slots), (16 << 20, 8));
+        assert!(compact.use_o_direct && compact.verify_checksum && !compact.sequential_read);
+        assert_eq!(stride * slots, super::capture_staging_bytes(&pro, true));
+        let sparse = super::weight_stream_options(&pro, 8 << 20, direct, false);
+        assert_eq!(sparse.chunk_bytes, direct.chunk_bytes);
+        for custom in [
+            FlatStreamOptions { threads: 2, ..direct },
+            FlatStreamOptions { threads: 6, ..direct },
+            FlatStreamOptions { chunk_bytes: 4 << 20, threads: 3, ..direct },
+        ] {
+            assert_eq!(super::weight_stream_options(&pro, bytes, custom, false), custom);
+        }
+        let other = super::weight_stream_options(&HardwareProfile::rtx_5090(), bytes, direct, false);
+        assert_eq!(super::v9_pinned_dma_ring_plan(bytes, &other), (16 << 20, 12));
+        for mode in [FlatLoadMode::Network, FlatLoadMode::Warm] {
+            let mut options = FlatStreamOptions::for_mode(mode, true);
+            options.threads = 4;
+            options.chunk_bytes = 2 * 1024 * 1024;
+            assert_eq!(super::weight_stream_options(&pro, bytes, options, false), options);
+        }
+    }
+
+    #[test]
+    fn early_metadata_does_no_io_when_disabled_and_propagates_missing_inputs_when_enabled() {
+        let absent = std::env::temp_dir().join(format!("absent-engram-{}", std::process::id()));
+        assert!(!absent.exists());
+        std::thread::scope(|scope| {
+            assert!(super::launch_engram_metadata(scope, false, &absent).unwrap().is_none());
+            let job = super::launch_engram_metadata(scope, true, &absent).unwrap().unwrap();
+            let err = job.finish().unwrap_err();
+            assert!(err.to_string().contains("Engram"));
+        });
+    }
+
+    #[test]
+    fn mixed_prefill_saves_do_not_reallocate_pinned_memory_at_4507_prompt_tokens() {
+        use qwen4_core::KvCacheDType;
+        let reservation = super::capture_staging_bytes(&HardwareProfile::rtx_pro_6000(), true);
+        let fixed = super::CONCURRENT_GDN_LAYERS
+            * (super::GDN_SSM_STATE_BYTES + super::GDN_CONV_STATE_BYTES)
+            + super::PLE_CONV_STATE_BYTES;
+        assert_eq!(reservation, 128 << 20);
+        for dtype in [KvCacheDType::FP8E4M3, KvCacheDType::BF16] {
+            for tokens in [2048, 4507] {
+                let per_plane = super::kv_layer_snapshot_bytes(tokens, dtype);
+                let required = fixed + 2 * qwen4_core::NUM_FULL_ATTENTION_LAYERS * per_plane;
+                if tokens == 4507 {
+                    assert!(required > 64 << 20);
+                }
+                assert!(required < reservation, "capture requires {required} bytes");
+            }
+        }
+        let stream = super::weight_stream_options(
+            &HardwareProfile::rtx_pro_6000(),
+            21_538_336_768,
+            qwen4_weights::FlatStreamOptions::default(),
+            false,
+        );
+        let (stride, count) = super::v9_pinned_dma_ring_plan(21_538_336_768, &stream);
+        assert_eq!((stride, count), (16 << 20, 8));
+        assert_eq!(stride * count, reservation);
+    }
+
+    #[test]
+    fn pro_prefill_prepares_only_eligible_bf16_projection_plans() {
+        let pro = HardwareProfile::rtx_pro_6000();
+        let other = HardwareProfile::rtx_5090();
+        for batch in super::cublaslt_prewarm_buckets(10240) {
+            for (n, k) in [(8192, 2048), (4096, 2048), (512, 2048), (8192, 256)] {
+                let dims = (n, batch, k);
+                assert_eq!(super::warm_bf16_plan(&pro, true, dims), batch >= 32);
+                assert!(!super::warm_bf16_plan(&pro, false, dims));
+                assert!(!super::warm_bf16_plan(&other, true, dims));
+            }
+            for (n, k) in [(248_320, 2048), (2048, 4096), (256, 8192), (2048, 512)] {
+                assert!(!super::warm_bf16_plan(&pro, true, (n, batch, k)));
+            }
+        }
+        let short = super::cublaslt_nvfp4_bucket_m(39);
+        assert_eq!(short, 64);
+        assert!(super::warm_bf16_plan(&pro, true, (8192, short, 2048)));
+    }
+
+    #[test]
+    fn early_drafter_requires_reserved_memory_a_compatible_head_and_the_exact_scratch_width() {
+        use qwen4_weights::{FlatDType, FlatImageLayout};
+        let gib = 1usize << 30;
+        let mut layout = FlatImageLayout::new();
+        layout.reserve(
+            "lm_head.weight",
+            16,
+            vec![super::VOCAB_SIZE, super::HIDDEN_SIZE],
+            FlatDType::Nvfp4Packed,
+            1.0,
+        );
+        let mut header = layout.build_header_for_payload("nvfp4-dense", &[0; 4096]).unwrap();
+        header.data_len = (21 * gib) as u64;
+        let pro = HardwareProfile::rtx_pro_6000();
+        let check = |profile: &HardwareProfile, h: Option<&super::FlatImageHeader>, free, chunk| {
+            super::draft_upload_width(profile, super::StartupWeights::from_image(h, None), free, chunk, 1_048_576)
+        };
+        for chunk in [1, 8, 9, 17, 63, 513, 4096, 8193, 10240] {
+            let expected = super::cublaslt_nvfp4_bucket_m(chunk.max(8) as i32) as usize;
+            assert_eq!(check(&pro, Some(&header), 94 * gib, chunk), Some(expected));
+        }
+        assert_eq!(check(&pro, Some(&header), 66 * gib, 10240), None);
+        assert_eq!(check(&pro, Some(&header), 94 * gib, 10241), None);
+        assert_eq!(check(&pro, None, 94 * gib, 10240), None);
+        assert_eq!(super::draft_upload_width(&pro, super::StartupWeights::from_image(Some(&header), None), 94 * gib, 10240, 1_048_577), None);
+        for other in [HardwareProfile::rtx_5090(), HardwareProfile::gb10_spark()] {
+            assert_eq!(check(&other, Some(&header), 94 * gib, 10240), None);
+        }
+        header.tensors[0].dtype = FlatDType::Bf16;
+        assert_eq!(check(&pro, Some(&header), 94 * gib, 10240), None);
+        header.tensors[0].dtype = FlatDType::Nvfp4Packed;
+        header.tensors[0].shape = vec![1, 2];
+        assert_eq!(check(&pro, Some(&header), 94 * gib, 10240), None);
+        header.tensors[0].shape = vec![super::VOCAB_SIZE, super::HIDDEN_SIZE];
+        header.data_len = u64::MAX;
+        assert_eq!(check(&pro, Some(&header), usize::MAX, 10240), None);
+        header.data_len = (21 * gib) as u64;
+        header.tensors.clear();
+        assert_eq!(check(&pro, Some(&header), 94 * gib, 10240), None);
+    }
+
+    #[test]
+    fn pending_dma_never_yields_a_writable_slot_until_its_completion_fence_succeeds() {
+        use qwen4_weights::flat_image::FlatReadBuffer;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let in_flight = AtomicBool::new(true);
+        let calls = AtomicUsize::new(0);
+        let mut storage = [0x5a; 4096];
+        let mut slot = super::DmaSlot {
+            bytes: &mut storage,
+            in_flight: &in_flight,
+            wait: || {
+                if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Err(super::WeightsError::InvalidFlatImage("DMA completion failed".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        };
+        assert!(slot.try_flat_buffer().is_err());
+        assert!(in_flight.load(Ordering::Acquire));
+        assert_eq!(slot.try_flat_buffer().unwrap(), [0x5a; 4096]);
+        assert!(!in_flight.load(Ordering::Acquire));
+        slot.try_flat_buffer().unwrap().fill(0x32);
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(storage, [0x32; 4096]);
+    }
+
+    #[test]
+    fn an_early_model_error_cancels_and_joins_the_metadata_worker_before_returning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let finished = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| -> anyhow::Result<()> {
+            let (sent, started) = std::sync::mpsc::sync_channel(1);
+            let finished = &finished;
+            let loader = super::LoadJob::start(scope, "metadata", move |cancel| -> anyhow::Result<()> {
+                sent.send(()).unwrap();
+                let start = std::time::Instant::now();
+                while !cancel.load(Ordering::Acquire) {
+                    assert!(start.elapsed().as_secs() < 2);
+                    std::thread::yield_now();
+                }
+                finished.store(true, Ordering::Release);
+                panic!("second failure")
+            })?;
+            started.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            drop(loader);
+            assert!(finished.load(Ordering::Acquire));
+            anyhow::bail!("model unavailable")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "model unavailable");
+    }
+
+    #[test]
+    fn metadata_worker_results_are_not_discarded_when_finished_normally() {
+        std::thread::scope(|scope| {
+            let success = super::LoadJob::start(scope, "metadata", |stop| {
+                assert!(!stop.load(std::sync::atomic::Ordering::Acquire));
+                Ok(31)
+            }).unwrap();
+            assert_eq!(success.finish().unwrap(), 31);
+            let failure = super::LoadJob::start(scope, "metadata", |_| -> anyhow::Result<()> {
+                anyhow::bail!("short metadata")
+            }).unwrap();
+            assert_eq!(failure.finish().unwrap_err().to_string(), "short metadata");
+            let panic = super::LoadJob::start(scope, "metadata", |_| -> anyhow::Result<()> {
+                panic!("corrupt metadata")
+            }).unwrap();
+            assert_eq!(panic.finish().unwrap_err().to_string(), "metadata loader thread panicked");
+        });
+    }
+
+    #[test]
+    fn parallel_vision_staging_respects_actual_host_and_container_limits_and_retries_serially() {
+        let pro = HardwareProfile::rtx_pro_6000();
+        let need = 105_447_680;
+        let available = 2 * super::SNAPSHOT_BUFFER_BYTES + (1 << 30) + need;
+        let budget = |profile: &HardwareProfile, enabled, bundled, os, cgroup| {
+            super::vision_input_budget(profile, enabled, bundled, os, cgroup)
+        };
+        assert_eq!(budget(&pro, true, true, Some(available), None), Some(need));
+        assert_eq!(budget(&pro, true, true, Some(available), Some(available)), Some(need));
+        assert_eq!(budget(&pro, true, true, Some(available), Some(available - 1)), None);
+        assert_eq!(budget(&pro, true, true, Some(available - 1), Some(available)), None);
+        assert_eq!(budget(&pro, true, true, None, None), None);
+        assert_eq!(budget(&pro, false, true, Some(available), None), None);
+        assert_eq!(budget(&pro, true, false, Some(available), None), None);
+        for other in [HardwareProfile::rtx_5090(), HardwareProfile::gb10_spark()] {
+            assert_eq!(budget(&other, true, true, Some(available), None), None);
+        }
+        let mut requests = Vec::new();
+        let failed: Option<usize> = super::reserve_vision_input(Some(need), |n| {
+            requests.push(n);
+            anyhow::bail!("pin failed")
+        });
+        assert_eq!(failed, None);
+        assert_eq!(requests, [need]);
+        let off: Option<usize> = super::reserve_vision_input(None, |_| panic!());
+        assert_eq!(off, None);
+        assert_eq!(super::reserve_vision_input(Some(need), Ok), Some(need));
+    }
+
+    #[test]
+    fn idle_prewarm_checks_the_queue_between_banks_without_skipping_widths_or_signalling_early() {
+        use super::PrewarmTask::{GreedyGraph, StochasticGraph};
+        let plan = super::prewarm_plan();
+        let start = super::PREFILL_READY_PREWARM_TASKS;
+        let critical = super::CRITICAL_PREWARM_TASKS;
+        assert_eq!(plan[start], StochasticGraph(1));
+        let mut original = Vec::new();
+        for &task in &plan[start..] {
+            match task {
+                GreedyGraph(_) | StochasticGraph(_) => {
+                    original.push((task, Some(0)));
+                    original.push((task, Some(1)));
+                }
+                _ => original.push((task, None)),
+            }
+        }
+        for (profile, split) in [
+            (HardwareProfile::rtx_pro_6000(), true),
+            (HardwareProfile::rtx_5090(), false),
+            (HardwareProfile::gb10_spark(), false),
+        ] {
+            let mut step = start;
+            let mut second = false;
+            let mut scheduled = Vec::new();
+            let mut polls = 0;
+            let mut ready_after = None;
+            while let Some(&task) = plan.get(step) {
+                let before = step;
+                let banks = super::idle_prewarm_banks(&profile, task, &mut step, &mut second);
+                polls += 1;
+                assert!(polls <= plan.len() * 2);
+                match task {
+                    GreedyGraph(_) | StochasticGraph(_) => {
+                        assert_eq!(banks.len(), if split { 1 } else { 2 });
+                        if second {
+                            assert_eq!(step, before);
+                            assert_eq!(banks, 0..1);
+                        } else {
+                            assert_eq!(step, before + 1);
+                        }
+                        scheduled.extend(banks.map(|bank| (task, Some(bank))));
+                    }
+                    _ => {
+                        assert_eq!(banks, 0..2);
+                        assert!(!second);
+                        scheduled.push((task, None));
+                    }
+                }
+                if step >= critical {
+                    ready_after.get_or_insert(polls);
+                }
+            }
+            assert_eq!(scheduled, original);
+            assert_eq!(ready_after, Some(if split {4} else {2}));
+            assert!(!second);
+            assert_eq!(step, plan.len());
+        }
+    }
+
+    #[test]
+    fn nvfp4_packing_matches_kernel_rounding_on_every_bfloat_and_boundary() {
+        use qwen4_kernels::encode_nvfp4_e2m1;
+        for raw in 0..=u16::MAX {
+            let bf = f32::from_bits((raw as u32) << 16);
+            for input in [bf, bf * 0.193, bf * 6.03125] {
+                assert_eq!(super::nvfp4_code(input), encode_nvfp4_e2m1(input));
+            }
+        }
+        for tie in [0.25f32, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0] {
+            for a in [tie.next_down(), tie, tie.next_up()] {
+                for x in [a, -a] {
+                    assert_eq!(super::nvfp4_code(x), encode_nvfp4_e2m1(x));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_pack_keeps_global_scale_and_all_block_bytes_identical() {
+        use qwen4_kernels::{decode_fp8_e4m3, encode_fp8_e4m3, encode_nvfp4_e2m1};
+        let maximum = |values: &[f32]| values.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        for (n, k, mask) in [(1, 16, 0u16), (13, 48, 0x807f), (219, 320, 0xbfff), (32, 2048, u16::MAX)] {
+            let values: Vec<_> = (0..n * k)
+                .map(|i| ((i as u16).wrapping_mul(29_357) & mask).to_le_bytes())
+                .collect();
+            let raw = values.as_flattened();
+            let source: Vec<_> = (0..n * k).map(|i| super::bf16_to_f32(raw, i)).collect();
+            let gmax = maximum(&source);
+            let ts = if gmax > 0.0 { gmax / 384.0 } else { 1.0 };
+            let mut codes = vec![0x9b; n * k / 2];
+            let mut scales = vec![0x9b; n * k / 16];
+            let actual = super::quantize_bf16_matrix_to_nvfp4(raw, &mut codes, &mut scales, 1).unwrap();
+            assert_eq!(actual.to_bits(), ts.to_bits());
+            for (i, block) in source.as_chunks::<16>().0.iter().enumerate() {
+                let bmax = maximum(block);
+                let expected = encode_fp8_e4m3(if bmax > 0.0 { bmax / (6.0 * ts) } else { 0.0 });
+                assert_eq!(scales[i], expected);
+                let scale = decode_fp8_e4m3(expected) * ts;
+                let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                for (j, pair) in block.as_chunks::<2>().0.iter().enumerate() {
+                    let lo = encode_nvfp4_e2m1(pair[0] * inv);
+                    let hi = encode_nvfp4_e2m1(pair[1] * inv);
+                    assert_eq!(codes[i * 8 + j], lo | (hi << 4));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn largest_quantized_matrix_can_start_before_expert_copies_without_layout_changes() {
+        use super::PackTask;
+        let matrix = |n| PackTask::QuantNvfp4 {
+            src_name: format!("dense.{n}"),
+            n, k: 2048, w_off: n, s_off: n + 1, swizzled_s_off: None, ts_off: n + 2,
+        };
+        let mut tasks = vec![
+            PackTask::CopyRaw { src_name: "raw".into(), dst_off: 123, len: 888 },
+            matrix(2048),
+            matrix(248_320),
+            matrix(128),
+        ];
+        super::prioritize_pack(&mut tasks);
+        assert!(matches!(tasks[0], PackTask::QuantNvfp4 { n: 248_320, w_off: 248_320, .. }));
+        assert!(matches!(tasks[1], PackTask::CopyRaw { dst_off: 123, .. }));
+        assert!(matches!(tasks[2], PackTask::QuantNvfp4 { n: 2048, .. }));
+        assert!(matches!(tasks[3], PackTask::QuantNvfp4 { n: 128, .. }));
+        super::prioritize_pack(&mut []);
+    }
+
+    #[test]
+    fn source_plan_and_cache_header_reserve_the_same_device_bytes_and_draft_width() {
+        use super::{StartupWeights, draft_upload_width};
+        use qwen4_weights::{FlatDType, FlatImageLayout};
+        let pro = HardwareProfile::rtx_pro_6000();
+        let check = |image| draft_upload_width(&pro, image, 94usize << 30, 10_240, 1_048_576);
+        assert!(StartupWeights::from_image(None, None).is_none());
+        for (dtype, width) in [(FlatDType::Nvfp4Packed, Some(10_240)), (FlatDType::Bf16, None)] {
+            let mut layout = FlatImageLayout::new();
+            layout.reserve("first", 12, vec![6], FlatDType::Bf16, 1.0);
+            layout.reserve("lm_head.weight", 4101, vec![super::VOCAB_SIZE, super::HIDDEN_SIZE], dtype, 1.0);
+            let source = StartupWeights::from_image(None, Some(&layout)).unwrap();
+            assert_eq!(source.bytes, 8192);
+            assert_eq!(check(Some(source)), width);
+            let header = layout.build_header_for_payload("dense", &[0; 8192]).unwrap();
+            let cache = StartupWeights::from_image(Some(&header), None).unwrap();
+            assert_eq!(source, cache);
+            let mut larger = FlatImageLayout::new();
+            larger.reserve("first", 1 << 30, vec![1], FlatDType::Bf16, 1.0);
+            assert_eq!(StartupWeights::from_image(Some(&header), Some(&larger)), Some(cache));
+            assert_eq!(check(Some(cache)), width);
+        }
+    }
+
+    #[test]
+    fn missing_source_index_fails_before_reserving_model_or_table_memory() {
+        let config = super::LiveEngineConfig {
+            checkpoint_dir: std::env::temp_dir().join(format!("missing-source-{}", std::process::id())),
+            ..Default::default()
+        };
+        let error = super::plan_source_weights(&config, super::DensePrecision::Nvfp4Dense, true).err().unwrap();
+        assert!(error.to_string().contains("open safetensors checkpoint directory"));
+    }
+
+    #[test]
+    fn source_upload_reuses_only_an_existing_full_snapshot_and_falls_back_if_setup_fails() {
+        let budget = super::SNAPSHOT_BUFFER_BYTES;
+        let bytes = 21_538_336_768;
+        for (reserved, len) in [(0, bytes), (budget, budget - 1), (budget / 2, bytes)] {
+            let result = super::source_upload_staging::<usize>(reserved, len, |_| {
+                panic!("disabled slot reservation attempted to allocate")
+            });
+            assert!(result.is_none());
+        }
+        assert_eq!(super::source_upload_staging(budget, bytes, Ok), Some(budget));
+        assert!(super::source_upload_staging::<usize>(budget, bytes, |_| {
+            anyhow::bail!("pinned allocation unavailable")
+        }).is_none());
+    }
+
+    #[test]
+    fn partial_pageable_copy_drains_the_other_workers_and_never_returns_a_success() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bytes: Vec<_> = (0..263).map(|i| (i % 241) as u8).collect();
+        let complete = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(2);
+        let result = super::stream_pageable_payload(&bytes, |offset, part| {
+            assert_eq!(part, &bytes[offset..offset + part.len()]);
+            if offset == 0 || offset == 17 {
+                start.wait();
+            }
+            if offset == 0 {
+                anyhow::bail!("first upload failed");
+            }
+            complete.fetch_add(part.len(), Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "first upload failed");
+        assert_eq!(complete.into_inner(), bytes.len() - 17);
+        assert!(super::stream_pageable_payload(&[], |_, _| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn failed_pinned_setup_falls_back_to_pageable_copy_with_exact_offsets_and_short_tail() {
+        let source: Vec<_> = (0..259).map(|i| (i % 251) as u8).collect();
+        let destination = std::sync::Mutex::new(vec![0xc3; source.len()]);
+        let calls = std::sync::Mutex::new(Vec::new());
+        let budget = super::SNAPSHOT_BUFFER_BYTES;
+        let staging = super::source_upload_staging::<usize>(budget, budget, |_| {
+            anyhow::bail!("stream setup failed")
+        });
+        assert!(staging.is_none());
+        super::stream_pageable_payload(&source, |offset, part| {
+            destination.lock().unwrap()[offset..offset + part.len()].copy_from_slice(part);
+            calls.lock().unwrap().push((offset, part.len()));
+            Ok(())
+        }).unwrap();
+        assert_eq!(destination.into_inner().unwrap(), source);
+        let mut calls = calls.into_inner().unwrap();
+        calls.sort_unstable();
+        let expected: Vec<_> = (0..source.len()).step_by(17)
+            .map(|i| (i, 17.min(source.len() - i))).collect();
+        assert_eq!(calls, expected);
+    }
+
+    #[test]
+    fn malformed_raw_and_expert_weights_abort_the_pack_without_replacing_the_old_image() {
+        use qwen4_core::DType;
+        use qwen4_weights::{LoadFilter, SafetensorsIndex, write_safetensors_file};
+        use super::{FlatPackBuffer, PackTask};
+        let dir = std::env::temp_dir().join(format!("invalid-expert-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("raw.safetensors");
+        let target = dir.join("previous.q4bin");
+        let key = "model.language_model.layers.1.mlp.experts.0.gate_proj.weight";
+        write_safetensors_file(&source, &[(key, DType::U8, &[32], &[4; 32])]).unwrap();
+        std::fs::write(&target, b"old image").unwrap();
+        let idx = SafetensorsIndex::open_for_packing(&dir, LoadFilter::all()).unwrap();
+        for task in [
+            PackTask::CopyRaw { src_name: key.into(), dst_off: 0, len: 31 },
+            PackTask::CopyRaw { src_name: "missing".into(), dst_off: 0, len: 32 },
+            PackTask::PackExperts {
+                layer: 1, proj: "gate_proj", u8_per_e: 32, sc_per_e: 4,
+                u8_off: 0, sc_off: 8192, ts_off: 9216,
+            },
+        ] {
+            let mut stage = FlatPackBuffer::mapped(12_288, &target, None).unwrap();
+            assert!(super::fill_packed_weights(&idx, &[task], stage.payload_mut()).is_err());
+            drop(stage);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+            assert_eq!(std::fs::read(&target).unwrap(), b"old image");
+        }
+        std::fs::remove_file(&source).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_packing_worker_owns_a_disjoint_slice_even_when_it_claims_the_last_tensor_first() {
+        let mut buffer = [0xaa; 129];
+        {
+            let regions = super::PackRegions::new(&mut buffer);
+            let tail = regions.take(111, 18).unwrap();
+            let mid = regions.take(37, 31).unwrap();
+            for (start, len) in [(37, 1), (36, 2), (67, 2), (110, 2), (129, 1), (9, usize::MAX)] {
+                assert!(regions.take(start, len).is_err());
+            }
+            let left = regions.take(0, 37).unwrap();
+            let right = regions.take(68, 43).unwrap();
+            tail.fill(3);
+            mid.fill(1);
+            left.fill(0);
+            right.fill(2);
+            assert!(regions.take(0, 129).is_err());
+        }
+        assert_eq!(buffer[..37], [0; 37]);
+        assert_eq!(buffer[37..68], [1; 31]);
+        assert_eq!(buffer[68..111], [2; 43]);
+        assert_eq!(buffer[111..], [3; 18]);
+    }
+
+    #[test]
+    fn overlapping_pack_claims_cannot_both_produce_writable_views() {
+        let mut payload = [0; 512];
+        let regions = super::PackRegions::new(&mut payload);
+        let winners = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..8).map(|_| scope.spawn(|| regions.take(50, 120))).collect();
+            tasks.into_iter().map(|job| usize::from(job.join().unwrap().is_ok())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn matrix_threads_use_one_global_scale_keep_partial_chunks_and_stay_within_budget() {
+        let mut raw: Vec<_> = (0..65616u32)
+            .map(|i| (0x3c00u16 + (i as u16).wrapping_mul(313) % 121).to_le_bytes()).collect();
+        *raw.last_mut().unwrap() = 0xc24cu16.to_le_bytes();
+        let input = raw.as_flattened();
+        let convert = |workers| {
+            let mut bytes = vec![0; input.len() / 4];
+            let mut scales = vec![0; input.len() / 32];
+            let ts = super::quantize_bf16_matrix_to_nvfp4(input, &mut bytes, &mut scales, workers).unwrap();
+            (ts.to_bits(), bytes, scales)
+        };
+        let baseline = convert(1);
+        for workers in [2, 3, 5, 7, 8] {
+            assert_eq!(convert(workers), baseline);
+        }
+        assert!(super::quantize_bf16_matrix_to_nvfp4(&[0; 31], &mut [0; 8], &mut [0; 1], 2).is_err());
+        assert!(super::quantize_bf16_matrix_to_nvfp4(&[0; 32], &mut [0; 9], &mut [0; 1], 2).is_err());
+        assert!(super::quantize_bf16_matrix_to_nvfp4(&[0; 32], &mut [0; 8], &mut [0; 0], 2).is_err());
+    }
+
+    #[test]
+    fn large_output_quantization_never_adds_workers_above_the_pack_budget() {
+        use super::{PackTask, pack_workers};
+        let weights = |n| PackTask::QuantNvfp4 {
+            src_name: "dense".to_owned(), n, k: 2048,
+            w_off: 1, s_off: 2, swizzled_s_off: None, ts_off: 3,
+        };
+        for cpus in 1usize..=64 {
+            let total = cpus.min(20);
+            let (outer, inner) = pack_workers(Some(&weights(248_320)), cpus);
+            assert_eq!(outer + inner - 1, total);
+            assert!((1..=8).contains(&inner));
+            assert_eq!(inner, total.div_ceil(2).min(8));
+            assert_eq!(pack_workers(Some(&weights(2048)), cpus), (total, 1));
+            assert_eq!(pack_workers(None, cpus), (total, 1));
+        }
+    }
+
+    #[test]
+    fn bf16_library_warmup_uses_only_active_dimensions_and_zero_workspace_bounds() {
+        use super::{Bf16Warmup, StartupWeights};
+        use qwen4_weights::{FlatDType, FlatImageLayout};
+        let mut layout = FlatImageLayout::new();
+        for (name, n) in [("gate", 256), ("a", 32), ("b", 32), ("index", 640), ("other", 128)] {
+            layout.reserve(name, n * 2048 * 2, vec![n, 2048], FlatDType::Bf16, 1.0);
+        }
+        let weights = StartupWeights::from_image(None, Some(&layout));
+        let pro = HardwareProfile::rtx_pro_6000();
+        let plan = Bf16Warmup::new(&pro, weights, 10_240, true).unwrap();
+        let widths = [8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 256];
+        assert_eq!(plan.shapes.len(), 3 * widths.len());
+        for &n in &[32, 256, 640] {
+            for &b in &widths {
+                assert!(plan.shapes.contains(&(n, b, 2048)));
+            }
+        }
+        assert!(plan.bytes <= 6 << 20);
+        assert_eq!(plan.input % 256, 0);
+        assert_eq!(plan.output % 256, 0);
+        for &(n, b, k) in &plan.shapes {
+            assert!((n * k * 2) as usize <= plan.input);
+            assert!(plan.input + (b * k * 2) as usize <= plan.output);
+            assert!(plan.output + (b * n * 4) as usize <= plan.bytes);
+        }
+        let small = Bf16Warmup::new(&pro, weights, 31, false).unwrap();
+        assert_eq!(small.shapes.len(), 6);
+        assert!(small.shapes.iter().all(|&(n, b, _)| n != 640 && b <= 31));
+        assert!(Bf16Warmup::new(&pro, weights, 7, true).is_none());
+        assert!(Bf16Warmup::new(&pro, None, 64, true).is_none());
+        for other in [HardwareProfile::rtx_5090(), HardwareProfile::gb10_spark()] {
+            assert!(Bf16Warmup::new(&other, weights, 10240, true).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_or_quantized_matrices_do_not_trigger_bf16_library_calls() {
+        use qwen4_weights::{FlatDType, FlatImageLayout};
+        let mut layout = FlatImageLayout::new();
+        layout.reserve("bad", 16, vec![256, 2048], FlatDType::Bf16, 1.0);
+        layout.reserve("low", 32 * 2048 * 2, vec![32, 2048], FlatDType::Nvfp4Packed, 1.0);
+        layout.reserve("odd", 640 * 2048 * 2, vec![640, 1024], FlatDType::Bf16, 1.0);
+        let weights = super::StartupWeights::from_image(None, Some(&layout));
+        let pro = HardwareProfile::rtx_pro_6000();
+        assert!(super::Bf16Warmup::new(&pro, weights, 10240, true).is_none());
+    }
+
+    #[test]
+    fn vision_binding_runs_once_and_waits_for_its_concurrent_plan_lookup() {
+        use super::{VisionBinding, with_plan_warmup};
+        use std::cell::Cell;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let local = std::thread::current().id();
+        for overlap in [false, true] {
+            let (signal, started) = mpsc::sync_channel(1);
+            let (finish, done) = mpsc::sync_channel(1);
+            let calls = Cell::new(0);
+            let bind = VisionBinding::schedule(overlap, || {
+                assert_eq!(std::thread::current().id(), local);
+                if overlap {
+                    started.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                calls.set(calls.get() + 1);
+                finish.send(()).unwrap();
+                Ok(23)
+            }).unwrap();
+            assert_eq!(calls.get(), usize::from(!overlap));
+            let result = with_plan_warmup(overlap.then_some(move || {
+                assert_ne!(std::thread::current().id(), local);
+                signal.send(()).unwrap();
+                done.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            }), || bind.finish());
+            assert_eq!(result.unwrap(), 23);
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn failed_vision_binding_is_never_retried_or_swallowed_by_plan_lookup() {
+        let failure = || -> anyhow::Result<()> { anyhow::bail!("vision data missing") };
+        assert!(super::VisionBinding::schedule(false, failure).is_err());
+        let bind = super::VisionBinding::schedule(true, failure).unwrap();
+        let error = super::with_plan_warmup(Some(|| anyhow::bail!("plans unavailable")), || {
+            bind.finish()
+        }).unwrap_err();
+        assert_eq!(error.to_string(), "vision data missing");
+    }
+
+
+    #[test]
+    fn resident_images_fill_the_entire_snapshot_budget_with_four_registered_slots() {
+        use qwen4_weights::{FlatLoadMode, FlatStreamOptions};
+        let pro = HardwareProfile::rtx_pro_6000();
+        let bytes = 21_538_336_768;
+        let direct = FlatStreamOptions::for_mode(FlatLoadMode::Direct, true);
+        let opts = super::weight_stream_options(&pro, bytes, direct, true);
+        assert!(opts.use_o_direct && opts.verify_checksum && !opts.sequential_read);
+        assert_eq!(super::v9_pinned_dma_ring_plan(bytes, &opts), (32 << 20, 4));
+        for limited in [
+            FlatStreamOptions { threads: 2, ..direct },
+            FlatStreamOptions { threads: 6, ..direct },
+            FlatStreamOptions { threads: 3, chunk_bytes: 4 << 20, ..direct },
+        ] {
+            assert_eq!(super::weight_stream_options(&pro, bytes, limited, true), limited);
+        }
+        let other = super::weight_stream_options(&HardwareProfile::rtx_5090(), bytes, direct, true);
+        assert_eq!(super::v9_pinned_dma_ring_plan(bytes, &other), (16 << 20, 12));
+    }
+
+    #[test]
+    fn speculative_history_maps_every_possible_active_verify_shape_without_moving_the_base() {
+        use qwen4_kernels::backend::ElasticVmmChunkPlan;
+        for cap in [16, 23, 32, 49, 64] {
+            for max_rows in [384, 512, 1024] {
+                let layout = super::ConcurrentSpecLayout::with_lmhead_and_max_rows(
+                    cap, super::VOCAB_SIZE, true, max_rows,
+                );
+                let startup = super::history_bytes(8, layout.b_max);
+                let mut plan = ElasticVmmChunkPlan::new(layout.gdn_conv_hist, 2 << 20, startup);
+                let mut mappings = 0;
+                for slots in 1..=cap {
+                    let group = super::resident_spec_slots(slots, cap, true);
+                    assert!((slots..=cap).contains(&group));
+                    assert!(group - slots < 8);
+                    let needed = super::history_bytes(group, layout.b_max);
+                    if let Some(range) = plan.chunks_to_map_for(needed) {
+                        assert_eq!(range.start, plan.mapped_chunks);
+                        plan.mapped_chunks = range.end;
+                        mappings += 1;
+                    }
+                    for k in 1..=super::CONCURRENT_SPEC_MAX_K {
+                        if slots * k > layout.b_max {
+                            continue;
+                        }
+                        let end = super::gdn_conv_hist_layer_offset_bytes(
+                            super::CONCURRENT_GDN_LAYERS, slots, k,
+                        );
+                        assert!(end <= needed && end <= plan.mapped_bytes());
+                    }
+                }
+                assert_eq!(mappings, cap.div_ceil(8));
+                assert_eq!(super::history_bytes(cap, layout.b_max), layout.gdn_conv_hist);
+                assert_eq!(plan.mapped_bytes(), plan.reserved_bytes());
+                let keep = plan.chunks_to_reclaim_above(0).unwrap();
+                assert_eq!(keep.start, plan.min_resident_chunks);
+                if cap == 64 && max_rows == 1024 {
+                    assert_eq!(plan.reserved_bytes(), 1140 << 20);
+                    assert_eq!(plan.min_resident_chunks * plan.granularity, 144 << 20);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_slot_growth_is_preserved_for_existing_fixed_history_pools() {
+        for slots in [0, 1, 8, 9, 16, 17, 63, 64, 65, usize::MAX] {
+            assert_eq!(super::resident_spec_slots(slots, 64, false), slots.min(64));
+            assert_eq!(super::resident_spec_slots(slots, 0, true), 0);
+        }
+        assert_eq!(super::resident_spec_slots(0, 64, true), 0);
+        assert_eq!(super::resident_spec_slots(9, 64, true), 16);
+        assert_eq!(super::resident_spec_slots(17, 18, true), 18);
+        assert_eq!(super::resident_spec_slots(usize::MAX, 64, true), 64);
+    }
+
+    #[test]
+    fn reclaim_only_unused_loader_heap_on_the_large_discrete_device() {
+        let pro = HardwareProfile::rtx_pro_6000();
+        let mut calls = Vec::new();
+        assert_eq!(super::release_loader_pages(&pro, |keep| {
+            calls.push(keep);
+            1
+        }), Some(true));
+        assert_eq!(calls, [0]);
+        assert_eq!(super::release_loader_pages(&pro, |_| 0), Some(false));
+        for other in [HardwareProfile::rtx_5090(), HardwareProfile::gb10_spark()] {
+            assert_eq!(super::release_loader_pages(&other, |_| panic!()), None);
+        }
+    }
+
+    #[test]
+    fn only_an_existing_pro_capture_reservation_can_fund_a_wider_upload() {
+        let pro = HardwareProfile::rtx_pro_6000();
+        let consumer = HardwareProfile::rtx_5090();
+        assert_eq!(super::capture_staging_bytes(&pro, true), 128 << 20);
+        assert_eq!(super::capture_staging_bytes(&pro, false), 0);
+        assert_eq!(super::capture_staging_bytes(&consumer, true), 0);
+        let mut previous = vec![0xaa; 512];
+        assert!(!super::prepare_capture(&mut previous, 0));
+        assert!(!super::prepare_capture(&mut previous, 512 + 1));
+        assert_eq!(previous, [0xaa; 512]);
+        assert!(super::prepare_capture(&mut previous, 512));
+        assert_eq!(previous, [0; 512]);
+    }
+
+    #[test]
+    fn only_explicit_tmpfs_destinations_on_the_pro_pack_in_place() {
+        let pro = HardwareProfile::rtx_pro_6000();
+        assert!(super::should_pack_mapped(&pro, "tmpfs"));
+        for fs in ["unavailable", "fuse", "nvme", "ext4", "nfs"] {
+            assert!(!super::should_pack_mapped(&pro, fs));
+        }
+        assert!(!super::should_pack_mapped(&HardwareProfile::rtx_5090(), "tmpfs"));
+        let mut shared = pro;
+        shared.unified_memory = true;
+        assert!(!super::should_pack_mapped(&shared, "tmpfs"));
+    }
+
+    #[test]
+    fn upload_streams_drain_on_bad_checksum_and_async_transfer_errors() {
+        let mut calls = Vec::new();
+        let first_error = super::finish_copies(
+            Err::<(), _>(anyhow::anyhow!("payload mismatch")),
+            (0..2).map(|i| {
+                calls.push(i);
+                anyhow::bail!("later transfer failed")
+            }),
+        );
+        assert_eq!(first_error.unwrap_err().to_string(), "payload mismatch");
+        assert_eq!(calls, [0, 1]);
+        calls.clear();
+        let async_error = super::finish_copies(
+            Ok(7),
+            (0..2).map(|i| {
+                calls.push(i);
+                anyhow::bail!("stream {i} failed")
+            }),
+        );
+        assert_eq!(async_error.unwrap_err().to_string(), "stream 0 failed");
+        assert_eq!(calls, [0, 1]);
+        assert_eq!(super::finish_copies(Ok(19), [Ok(()), Ok(())]).unwrap(), 19);
+    }
+
+    #[test]
+    fn a_table_upload_can_finish_after_the_inner_weight_readers_but_before_publication() {
+        let payload = std::thread::scope(|outer| {
+            let (go, ack) = std::sync::mpsc::sync_channel(0);
+            let pending = std::thread::scope(|inner| {
+                let table = outer.spawn(move || -> anyhow::Result<_> { Ok(ack.recv()?) });
+                let image = inner.spawn(|| Ok(13));
+                assert_eq!(super::finish_load("image", image).unwrap(), 13);
+                table
+            });
+            assert!(!pending.is_finished());
+            go.send(21).unwrap();
+            super::finish_load("table", pending).unwrap()
+        });
+        assert_eq!(payload, 21);
+        std::thread::scope(|scope| {
+            let err = scope.spawn(|| -> anyhow::Result<()> { anyhow::bail!("short read") });
+            assert_eq!(super::finish_load("table", err).unwrap_err().to_string(), "short read");
+        });
+    }
+
+    #[test]
+    fn host_preparation_builds_full_grammar_without_restricting_to_the_draft_vocabulary() {
+        let ranks = (0..256).map(|id| (vec![id as u8], id)).collect();
+        let specials = std::collections::HashMap::from([
+            (256, "<|endoftext|>".to_string()),
+            (257, "<|im_end|>".to_string()),
+        ]);
+        let tok = super::Qwen4Tokenizer::from_in_memory(ranks, specials).unwrap();
+        let (short, grammar) = super::prepare_vocab(&tok, 32);
+        assert_eq!(short, tok.build_english_json_shortlist(32));
+        assert_eq!(grammar.vocab_size, tok.vocab_size());
+        assert_eq!(grammar.raw_pieces[255], [255]);
+        assert!(grammar.eos_ids.contains(&256));
+        assert!(grammar.eos_ids.contains(&257));
+        let (wide, full) = super::prepare_vocab(&tok, super::WIDE_L2_SHORTLIST_MAX_TOKENS);
+        assert_eq!(wide, tok.build_qwen4_wide_shortlist());
+        assert_eq!(full.raw_pieces, grammar.raw_pieces);
+        assert_eq!(full.plain_string_mask, grammar.plain_string_mask);
+    }
+
+    #[test]
+    fn host_preparation_writes_only_active_triples_in_device_order() {
+        use qwen4_weights::SsdEngramRuntime;
+        let histories: &[&[i32]] = &[&[], &[1], &[9, 11], &[4, 8, 15, 16], &[22, 248044, 31]];
+        let triples: Vec<_> = histories.iter()
+            .map(|row| SsdEngramRuntime::normalized_ngram_triple(row)).collect();
+        let expected: &[u8] = bytemuck::cast_slice(&triples);
+        let mut buf = vec![0x55; expected.len() + 3];
+        assert!(super::write_ngram_triples(histories, &mut buf[..expected.len() - 1]).is_err());
+        assert!(buf.iter().all(|b| *b == 0x55));
+        let used = super::write_ngram_triples(histories, &mut buf[1..]).unwrap();
+        assert_eq!(used, expected.len());
+        assert_eq!(&buf[1..1 + used], expected);
+        assert_eq!(buf[0], 0x55);
+        assert_eq!(buf[1 + used..], [0x55; 2]);
+    }
+
+    #[test]
+    fn parallel_table_load_reserves_device_headroom_and_respects_explicit_policy() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        let pro = HardwareProfile::rtx_pro_6000();
+        let allowed = |profile: &HardwareProfile, mode, free, image| {
+            should_overlap_ple_upload(profile, mode, 96 * GIB, free, image, 20 * GIB)
+        };
+        assert!(allowed(&pro, PleVramMode::Auto, 94 * GIB, Some(21 * GIB)));
+        assert!(!allowed(&pro, PleVramMode::Auto, 70 * GIB, Some(21 * GIB)));
+        assert!(!allowed(&pro, PleVramMode::Auto, 94 * GIB, None));
+        assert!(!allowed(&pro, PleVramMode::Auto, 94 * GIB, Some(usize::MAX)));
+        assert!(!allowed(&pro, PleVramMode::ForceOff, 94 * GIB, Some(21 * GIB)));
+        for profile in [HardwareProfile::rtx_5090(), HardwareProfile::gb10_spark()] {
+            assert!(!allowed(&profile, PleVramMode::ForceOn, 94 * GIB, Some(21 * GIB)));
+        }
     }
 }

@@ -1,6 +1,10 @@
 
 use super::config_and_types::*;
 
+#[cfg(test)]
+#[path = "tests/qsa.rs"]
+mod tests;
+
 pub const QSA_MAX_TOKENS_BELOW_48_GIB: usize = 32_768;
 
 pub fn qsa_max_tokens(override_tokens: Option<usize>, max_seq_len: usize, total_vram_bytes: usize) -> usize {
@@ -72,7 +76,7 @@ pub fn qsa_forward_plan_at(
     max_tokens: usize,
     qsa_prefill_min_len: usize,
 ) -> Option<bool> {
-    let end = start_pos + b;
+    let end = start_pos.checked_add(b)?;
     (b > MAX_DECODE_BATCH && start_pos <= valid_len && end <= max_tokens)
         .then(|| end > qsa_prefill_min_len.max(QSA_DENSE_LEN))
 }
@@ -95,7 +99,7 @@ pub fn should_use_hc_bf16_for_qsa_indexer(
 }
 
 pub fn should_use_v34_qsa_score_topk_tc(use_sm120: bool, b: i32, loaded: bool) -> bool {
-    use_sm120 && loaded && b >= 16
+    use_sm120 && loaded && b > MAX_DECODE_BATCH as i32
 }
 
 pub const QSA_SCORE_SCRATCH_MAX_BYTES_DISCRETE: usize = 192 * 1024 * 1024;
@@ -176,6 +180,37 @@ pub fn qsa_tc_score_grid_and_stride(
     (aligned_grid.max(1), stride)
 }
 
+#[cfg(any(feature = "cuda", test))]
+fn qsa_selector_block(rows: usize, stride: usize) -> (usize, u32) {
+    if rows >= 768 && stride <= 24_576 { (0, 128) } else { (1, 512) }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn qsa_score_batches(
+    enabled: bool,
+    sm_count: usize,
+    rows: usize,
+    tile: usize,
+    grid: usize,
+    stride: usize,
+) -> impl Iterator<Item = (std::ops::Range<usize>, usize, usize)> {
+    let splits = if enabled
+        && sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+        && rows > MAX_DECODE_BATCH
+        && stride > QSA_SELECTED_BLOCKS
+    {
+        qsa_score_grid(sm_count).div_ceil(grid).max(2).min(stride.div_ceil(1024 / tile))
+    } else {
+        1
+    };
+    let capacity = if splits > 1 { grid * tile } else { rows };
+    (0..rows).step_by(capacity.max(1)).map(move |first| {
+        let region = first..(first + capacity).min(rows);
+        let blocks = grid.min(region.len().div_ceil(tile));
+        (region, blocks, splits)
+    })
+}
+
 pub fn qsa_indexer_cache_bytes(max_tokens: usize) -> usize {
     qwen4_core::NUM_FULL_ATTENTION_LAYERS
         * (max_tokens + max_tokens / QSA_BLOCK_TOKENS)
@@ -191,8 +226,69 @@ pub fn qsa_indexer_cache_bytes_bf16(max_tokens: usize) -> usize {
 }
 
 pub fn qsa_indexer_cache_bytes_fp8(max_tokens: usize, alignment: usize) -> usize {
+    qsa_indexer_cache_bytes_fp8_chunked(max_tokens, max_tokens, alignment)
+}
+
+pub fn qsa_raw_key_slots(max_b: usize) -> usize {
+    max_b.max(MAX_DECODE_BATCH)
+        .saturating_add(QSA_BLOCK_TOKENS - 1)
+        .min(i32::MAX as usize)
+        .next_power_of_two()
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[derive(Clone, Copy)]
+pub(in crate::gpu_engine) struct QsaSnapshot {
+    tokens: usize,
+    keys: usize,
+    scales: usize,
+    stride: usize,
+    pub(in crate::gpu_engine) tail_offset: usize,
+    pub(in crate::gpu_engine) bytes: usize,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl QsaSnapshot {
+    pub(in crate::gpu_engine) fn new(tokens: usize, slots: usize, layers: usize) -> Option<Self> {
+        if tokens == 0 || layers == 0 || slots < QSA_BLOCK_TOKENS || !slots.is_power_of_two() {
+            return None;
+        }
+        let blocks = tokens.div_ceil(QSA_BLOCK_TOKENS);
+        let keys = blocks.checked_mul(QSA_HEAD_DIM)?;
+        let scales = blocks.checked_mul(size_of::<f32>())?;
+        let tail = tokens % QSA_BLOCK_TOKENS;
+        let row = QSA_HEAD_DIM * size_of::<u16>();
+        let stride = keys.checked_add(scales)?.checked_add(tail * row)?;
+        Some(Self {
+            tokens,
+            keys,
+            scales,
+            stride,
+            tail_offset: ((tokens - tail) % slots).checked_mul(row)?,
+            bytes: stride.checked_mul(layers)?,
+        })
+    }
+
+    pub(in crate::gpu_engine) fn ranges(self, layer: usize) -> [std::ops::Range<usize>; 3] {
+        let start = self.stride * layer;
+        let scale = start + self.keys;
+        let raw = scale + self.scales;
+        [start..scale, scale..raw, raw..start + self.stride]
+    }
+
+    pub(in crate::gpu_engine) fn matches(self, prompt: usize, valid: usize, bytes: usize) -> bool {
+        self.tokens == prompt && self.tokens == valid && self.bytes == bytes
+    }
+}
+
+pub fn qsa_indexer_cache_bytes_fp8_chunked(
+    max_tokens: usize,
+    max_b: usize,
+    alignment: usize,
+) -> usize {
     let blocks = max_tokens.div_ceil(QSA_BLOCK_TOKENS);
-    let raw = (blocks * QSA_BLOCK_TOKENS * QSA_HEAD_DIM * 2).next_multiple_of(alignment);
+    let raw_rows = (blocks * QSA_BLOCK_TOKENS).min(qsa_raw_key_slots(max_b));
+    let raw = (raw_rows * QSA_HEAD_DIM * 2).next_multiple_of(alignment);
     let pooled = (blocks * QSA_HEAD_DIM).next_multiple_of(alignment);
     qwen4_core::NUM_FULL_ATTENTION_LAYERS * (raw + pooled + blocks * 4)
 }
@@ -300,8 +396,9 @@ mod cuda_part {
         pub(in crate::gpu_engine) _weights_buf: Option<DeviceBuffer>,
         pub(in crate::gpu_engine) max_tokens: usize,
         pub(in crate::gpu_engine) raw_k: Vec<ElasticKvBacking>,
+        raw_slots: usize,
         pub(in crate::gpu_engine) pooled_k: Vec<ElasticKvBacking>,
-        pub(in crate::gpu_engine) pooled_k_scales: Option<Vec<DeviceBuffer>>,
+        pooled_k_scales: Vec<DeviceBuffer>,
         pub(in crate::gpu_engine) qk: DeviceBuffer,
         pub(in crate::gpu_engine) idx_q: DeviceBuffer,
         pub(in crate::gpu_engine) positions: DeviceBuffer,
@@ -315,26 +412,59 @@ mod cuda_part {
         pub(in crate::gpu_engine) score_grid: u32,
         pub(in crate::gpu_engine) score_scratch_rows: u32,
         pub(in crate::gpu_engine) sm_count: usize,
-        pub(in crate::gpu_engine) bf16_cache: bool,
-        pub(in crate::gpu_engine) fp8_cache: bool,
         pub(in crate::gpu_engine) valid_len: usize,
     }
 
     impl QsaGpu {
         fn key_cache_bytes(&self, clamped: usize) -> (usize, usize) {
             let blocks = clamped.div_ceil(QSA_BLOCK_TOKENS);
-            let raw_elem = if self.bf16_cache { 2 } else { 4 };
-            let pool_elem = if self.fp8_cache {
-                1
-            } else if self.bf16_cache {
-                2
-            } else {
-                4
-            };
             (
-                clamped * QSA_HEAD_DIM * raw_elem,
-                blocks * QSA_HEAD_DIM * pool_elem,
+                clamped.min(self.raw_slots) * QSA_HEAD_DIM * 2,
+                blocks * QSA_HEAD_DIM,
             )
+        }
+
+        pub(in crate::gpu_engine) fn snapshot(&self, prompt: usize) -> Option<QsaSnapshot> {
+            if self.valid_len != prompt || prompt > self.max_tokens {
+                return None;
+            }
+            QsaSnapshot::new(prompt, self.raw_slots, self.layers.len())
+        }
+
+        pub(in crate::gpu_engine) fn regions(
+            &self,
+            plan: QsaSnapshot,
+        ) -> impl Iterator<Item = (std::ops::Range<usize>, u64)> {
+            (0..self.layers.len()).flat_map(move |l| {
+                let [keys, scales, tail] = plan.ranges(l);
+                [
+                    (keys, self.pooled_k[l].device_ptr()),
+                    (scales, self.pooled_k_scales[l].device_ptr()),
+                    (tail, self.raw_k[l].device_ptr() + plan.tail_offset as u64),
+                ]
+            }).filter(|(r, _)| !r.is_empty())
+        }
+
+        pub(in crate::gpu_engine) fn restore(
+            &mut self,
+            prompt: usize,
+            valid: usize,
+            bytes: usize,
+            mut copy: impl FnMut(u64, std::ops::Range<usize>) -> Result<()>,
+        ) -> Result<bool> {
+            let Some(plan) = QsaSnapshot::new(prompt, self.raw_slots, self.layers.len()) else {
+                return Ok(false);
+            };
+            if prompt > self.max_tokens || !plan.matches(prompt, valid, bytes) {
+                return Ok(false);
+            }
+            self.valid_len = 0;
+            self.ensure_key_caches_mapped(prompt)?;
+            for (range, dst) in self.regions(plan) {
+                copy(dst, range)?;
+            }
+            self.valid_len = prompt;
+            Ok(true)
         }
 
         pub(in crate::gpu_engine) fn ensure_key_caches_mapped(&mut self, end_tokens: usize) -> Result<()> {
@@ -351,13 +481,7 @@ mod cuda_part {
 
         pub(in crate::gpu_engine) fn ensure_mapped(&mut self, end_tokens: usize, is_prefill_tc: bool, b: usize) -> Result<()> {
             let clamped = end_tokens.min(self.max_tokens);
-            let (raw_bytes, pool_bytes) = self.key_cache_bytes(clamped);
-            for rk in &mut self.raw_k {
-                rk.ensure_mapped(raw_bytes)?;
-            }
-            for pk in &mut self.pooled_k {
-                pk.ensure_mapped(pool_bytes)?;
-            }
+            self.ensure_key_caches_mapped(clamped)?;
             let max_blocks = self.max_tokens / QSA_BLOCK_TOKENS;
             let max_pos = clamped.saturating_sub(1);
             let score_bytes = if is_prefill_tc {
@@ -369,8 +493,7 @@ mod cuda_part {
                     self.score_scratch_rows as usize,
                 );
                 let tc_bytes = tc_grid * 16 * stride * 2;
-                if self.fp8_cache
-                    && should_use_qsa_bm32_1pass_v36(true, self.sm_count, b.max(1), max_pos, true)
+                if should_use_qsa_bm32_1pass_v36(true, self.sm_count, b.max(1), max_pos, true)
                 {
                     let (bm32_grid, bm32_stride) = qsa_bm32_grid_and_stride(
                         self.sm_count,
@@ -392,16 +515,7 @@ mod cuda_part {
         }
 
         pub(in crate::gpu_engine) fn reclaim_idle(&mut self) {
-            let raw_elem = if self.bf16_cache { 2 } else { 4 };
-            let pool_elem = if self.fp8_cache {
-                1
-            } else if self.bf16_cache {
-                2
-            } else {
-                4
-            };
-            let idle_raw = 16_384 * QSA_HEAD_DIM * raw_elem;
-            let idle_pool = 4_096 * QSA_HEAD_DIM * pool_elem;
+            let (idle_raw, idle_pool) = self.key_cache_bytes(16_384);
             for rk in &mut self.raw_k {
                 let _ = rk.reclaim_idle_above(idle_raw);
             }
@@ -421,11 +535,9 @@ mod cuda_part {
                 idx_q: self.idx_q.device_ptr(),
                 positions: self.positions.device_ptr(),
                 raw_k: self.raw_k[full_idx].device_ptr(),
+                raw_mask: (self.raw_slots - 1) as u32,
                 pooled_k: self.pooled_k[full_idx].device_ptr(),
-                pooled_k_scales: self
-                    .pooled_k_scales
-                    .as_ref()
-                    .map_or(0u64, |v| v[full_idx].device_ptr()),
+                pooled_k_scales: self.pooled_k_scales[full_idx].device_ptr(),
                 max_tokens: self.max_tokens as i32,
                 selected: self.selected.device_ptr(),
                 num_selected: self.num_selected.device_ptr(),
@@ -436,7 +548,6 @@ mod cuda_part {
                 splitk_eq_buf: self.splitk_eq_buf.device_ptr(),
                 score_scratch_rows: self.score_scratch_rows,
                 sm_count: self.sm_count,
-                fp8_cache: self.fp8_cache,
                 sparse,
             }
         }
@@ -514,7 +625,6 @@ mod cuda_part {
         Ok(Some((layers, Some(dev))))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::gpu_engine) fn alloc_qsa_gpu(
         backend: &CudaBackend,
         (layers, weights_buf): (Vec<QsaLayerGpu>, Option<DeviceBuffer>),
@@ -522,20 +632,12 @@ mod cuda_part {
         max_b: usize,
         sm_count: usize,
         total_vram_bytes: usize,
-        bf16_cache: bool,
-        fp8_cache: bool,
+        raw_ring: bool,
     ) -> Result<QsaGpu> {
         let max_tokens = max_tokens.div_ceil(QSA_BLOCK_TOKENS) * QSA_BLOCK_TOKENS;
+        let raw_slots = qsa_raw_key_slots(if raw_ring { max_b.min(max_tokens) } else { max_tokens });
         let blocks = max_tokens / QSA_BLOCK_TOKENS;
         let full = layers.len();
-        let raw_elem = if bf16_cache { 2 } else { 4 };
-        let pool_elem = if fp8_cache {
-            1
-        } else if bf16_cache {
-            2
-        } else {
-            4
-        };
         let score_grid = qsa_score_grid(sm_count);
         let score_scratch_rows =
             qsa_score_scratch_rows_for_ctx_and_vram(sm_count, blocks, total_vram_bytes);
@@ -562,25 +664,19 @@ mod cuda_part {
                     .with_context(|| format!("alloc QSA {what}"))?,
             ))
         };
-        let raw_layer_bytes = max_tokens * QSA_HEAD_DIM * raw_elem;
-        let raw_init_bytes = 16_384.min(max_tokens) * QSA_HEAD_DIM * raw_elem;
-        let pool_layer_bytes = blocks * QSA_HEAD_DIM * pool_elem;
-        let pool_init_bytes = 4_096.min(blocks) * QSA_HEAD_DIM * pool_elem;
+        let raw_layer_bytes = max_tokens.min(raw_slots) * QSA_HEAD_DIM * 2;
+        let raw_init_bytes = raw_layer_bytes.min(16_384 * QSA_HEAD_DIM * 2);
+        let pool_layer_bytes = blocks * QSA_HEAD_DIM;
+        let pool_init_bytes = 4_096.min(blocks) * QSA_HEAD_DIM;
         let raw_k = (0..full)
             .map(|_| elastic_or_raw(raw_layer_bytes, raw_init_bytes, "raw key cache"))
             .collect::<Result<Vec<_>>>()?;
         let pooled_k = (0..full)
             .map(|_| elastic_or_raw(pool_layer_bytes, pool_init_bytes, "pooled key cache"))
             .collect::<Result<Vec<_>>>()?;
-        let pooled_k_scales = if fp8_cache {
-            Some(
-                (0..full)
-                    .map(|_| raw(blocks * 4, "pooled key FP8 scales"))
-                    .collect::<Result<Vec<_>>>()?,
-            )
-        } else {
-            None
-        };
+        let pooled_k_scales = (0..full)
+            .map(|_| raw(blocks * 4, "pooled key FP8 scales"))
+            .collect::<Result<Vec<_>>>()?;
         let score_total_bytes = score_scratch_rows * blocks * 4;
         let score = elastic_or_raw(
             score_total_bytes,
@@ -592,10 +688,11 @@ mod cuda_part {
             _weights_buf: weights_buf,
             max_tokens,
             raw_k,
+            raw_slots,
             pooled_k,
             pooled_k_scales,
             qk: raw(max_b * QSA_INDEX_QK_DIM * 4, "index_qk")?,
-            idx_q: raw(max_b * 4 * QSA_HEAD_DIM * raw_elem, "idx_q")?,
+            idx_q: raw(max_b * 4 * QSA_HEAD_DIM * 2, "idx_q")?,
             positions: raw(max_b * 4, "positions")?,
             selected: raw(max_b * QSA_SELECTED_BLOCKS * 4, "selected blocks")?,
             num_selected: raw(max_b * 4, "num selected")?,
@@ -607,8 +704,6 @@ mod cuda_part {
             score_grid: score_grid as u32,
             score_scratch_rows: score_scratch_rows as u32,
             sm_count,
-            bf16_cache,
-            fp8_cache,
             valid_len: 0,
         })
     }
@@ -622,6 +717,7 @@ mod cuda_part {
         pub(in crate::gpu_engine) idx_q: u64,
         pub(in crate::gpu_engine) positions: u64,
         pub(in crate::gpu_engine) raw_k: u64,
+        raw_mask: u32,
         pub(in crate::gpu_engine) pooled_k: u64,
         pub(in crate::gpu_engine) pooled_k_scales: u64,
         pub(in crate::gpu_engine) max_tokens: i32,
@@ -634,7 +730,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) splitk_eq_buf: u64,
         pub(in crate::gpu_engine) score_scratch_rows: u32,
         pub(in crate::gpu_engine) sm_count: usize,
-        pub(in crate::gpu_engine) fp8_cache: bool,
         pub(in crate::gpu_engine) sparse: bool,
     }
 
@@ -667,19 +762,18 @@ mod cuda_part {
         let mut max_tokens = qsa.max_tokens;
         let mut eps = 1e-6f32;
         let mut b_arg = b;
-        if !qsa.fp8_cache {
-            bail!("QSA indexer requires FP8 cache (qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120)");
-        }
         let Some(prep_fp8) = ctx.k.qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120.as_ref() else {
             bail!("FP8 QSA cache requires qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120");
         };
         let mut p_ph = s.pos_h.device_ptr() + (row_offset * 4) as u64;
         let mut p_pw = s.pos_w.device_ptr() + (row_offset * 4) as u64;
         let mut p_pool_sc = qsa.pooled_k_scales;
+        let mut raw_mask = qsa.raw_mask;
+        let params = 14 + usize::from(ctx.k.qsa_raw_ring);
         unsafe {
             let mut args = kernel_args![
                 p_qk, p_qn, p_kn, p_pos, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool,
-                p_pool_sc, max_tokens, eps, b_arg
+                p_pool_sc, max_tokens, eps, b_arg, raw_mask
             ];
             launch_pdl_if_supported(
                 prep_fp8,
@@ -688,97 +782,83 @@ mod cuda_part {
                 0,
                 ctx.stream,
                 ctx.use_pdl,
-                &mut args,
+                &mut args[..params],
             )?;
         }
         if !qsa.sparse {
             return Ok(());
         }
         let mut p_score = qsa.score;
-        let mut p_sel = qsa.selected;
-        let mut p_nsel = qsa.num_selected;
         let mut max_blocks = (qsa.max_tokens + QSA_BLOCK_TOKENS as i32 - 1) / QSA_BLOCK_TOKENS as i32;
         let mut p_pool_sc = qsa.pooled_k_scales;
         let max_pos = (start_pos + b - 1).max(0) as usize;
-        if should_use_qsa_bm32_1pass_v36(
-            ctx.use_sm120,
-            qsa.sm_count,
-            b as usize,
-            max_pos,
-            ctx.k
-                .qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120
-                .is_some(),
+        let wide = &ctx.k.qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120;
+        let narrow = &ctx.k.qsa_indexer_score_topk_tc_fp8_v35_sm120;
+        let rows = b as usize;
+        let (scorer, tile) = if should_use_qsa_bm32_1pass_v36(
+            ctx.use_sm120, qsa.sm_count, rows, max_pos, wide.is_some(),
         ) {
-            let bm32_fn = ctx
-                .k
-                .qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120
-                .as_ref()
-                .expect("checked above");
-            let (bm32_grid, stride) = qsa_bm32_grid_and_stride(
-                qsa.sm_count,
-                b as usize,
-                max_pos,
-                max_blocks as usize,
-                qsa.score_scratch_rows as usize,
-            );
-            let mut score_stride = stride as i32;
-            unsafe {
+            (wide.as_ref().expect("checked above"), 32)
+        } else if should_use_v34_qsa_score_topk_tc(ctx.use_sm120, b, narrow.is_some()) {
+            (narrow.as_ref().expect("checked above"), 16)
+        } else if b <= MAX_DECODE_BATCH as i32 && p_slot == 0 {
+            return dispatch_qsa_decode_splitk_fp8(ctx, qsa, p_pos, b);
+        } else {
+            bail!("FP8 QSA cache requires V35 FP8 TC prefill or Split-K decode kernels")
+        };
+        let plan = if tile == 32 { qsa_bm32_grid_and_stride } else { qsa_tc_score_grid_and_stride };
+        let (grid, stride) = plan(
+            qsa.sm_count, rows, max_pos, max_blocks as usize, qsa.score_scratch_rows as usize,
+        );
+        let batches = qsa_score_batches(
+            ctx.k.qsa_indexer_split && p_slot == 0, qsa.sm_count, rows, tile, grid, stride,
+        );
+        let mut score_stride = stride as i32;
+        for (region, blocks, splits) in batches {
+            let first = region.start;
+            let mut n = region.len() as i32;
+            let mut positions = p_pos + (first * size_of::<i32>()) as u64;
+            let mut selected = qsa.selected + (first * QSA_SELECTED_BLOCKS * size_of::<i32>()) as u64;
+            let mut counts = qsa.num_selected + (first * size_of::<i32>()) as u64;
+            let mut launch = |mut queries: u64, x: usize, y: usize| unsafe {
                 let mut args = kernel_args![
-                    p_idx_q, p_pool, p_pool_sc, p_pos, p_slot, p_score, p_sel, p_nsel,
-                    max_blocks, score_stride, b_arg
+                    queries, p_pool, p_pool_sc, positions, p_slot, p_score, selected, counts,
+                    max_blocks, score_stride, n
                 ];
                 launch_pdl_if_supported(
-                    bm32_fn,
-                    (bm32_grid as u32, 1, 1),
-                    (256, 1, 1),
+                    scorer,
+                    (x as u32, y as u32, 1),
+                    ((tile * 8) as u32, 1, 1),
+                    0,
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut args,
+                )
+            };
+            let queries = p_idx_q + (first * 4 * QSA_HEAD_DIM * size_of::<u16>()) as u64;
+            launch(queries, blocks, splits)?;
+            if splits == 1 {
+                continue;
+            }
+            let Some(selectors) = &ctx.k.qsa_ordered_selectors else {
+                launch(0, region.len(), 1)?;
+                continue;
+            };
+            let (index, threads) = qsa_selector_block(region.len(), stride);
+            unsafe {
+                let mut args = kernel_args![positions, p_score, selected, counts, max_blocks, score_stride];
+                launch_pdl_if_supported(
+                    &selectors[index],
+                    (region.len() as u32, 1, 1),
+                    (threads, 1, 1),
                     0,
                     ctx.stream,
                     ctx.use_pdl,
                     &mut args,
                 )?;
             }
-            return Ok(());
         }
-        if should_use_v34_qsa_score_topk_tc(
-            ctx.use_sm120,
-            b,
-            ctx.k.qsa_indexer_score_topk_tc_fp8_v35_sm120.is_some(),
-        ) {
-            let tc_fp8 = ctx
-                .k
-                .qsa_indexer_score_topk_tc_fp8_v35_sm120
-                .as_ref()
-                .expect("checked above");
-            let (tc_grid, stride) = qsa_tc_score_grid_and_stride(
-                qsa.sm_count,
-                b as usize,
-                max_pos,
-                max_blocks as usize,
-                qsa.score_scratch_rows as usize,
-            );
-            let mut score_stride = stride as i32;
-            unsafe {
-                let mut args = kernel_args![
-                    p_idx_q, p_pool, p_pool_sc, p_pos, p_slot, p_score, p_sel, p_nsel,
-                    max_blocks, score_stride, b_arg
-                ];
-                launch_pdl_if_supported(
-                    tc_fp8,
-                    (tc_grid as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    ctx.stream,
-                    ctx.use_pdl,
-                    &mut args,
-                )?;
-            }
-            return Ok(());
-        }
-        if b <= MAX_DECODE_BATCH as i32 && p_slot == 0 {
-            dispatch_qsa_decode_splitk_fp8(ctx, qsa, p_pos, b)?;
-            return Ok(());
-        }
-        bail!("FP8 QSA cache requires V35 FP8 TC prefill or Split-K decode kernels")
+        Ok(())
     }
 
     pub(in crate::gpu_engine) fn dispatch_qsa_decode_splitk_fp8(
@@ -877,10 +957,12 @@ mod cuda_part {
         let mut max_tokens = qsa.max_tokens;
         let mut eps = 1e-6f32;
         let mut b_arg = b;
+        let mut raw_mask = qsa.raw_mask;
+        let params = 14 + usize::from(ctx.k.qsa_raw_ring);
         unsafe {
             let mut args = kernel_args![
                 p_qk, p_qn, p_kn, p_pt, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool, p_pool_sc,
-                max_tokens, eps, b_arg
+                max_tokens, eps, b_arg, raw_mask
             ];
             launch_pdl_if_supported(
                 prep_fp8,
@@ -889,7 +971,7 @@ mod cuda_part {
                 0,
                 ctx.stream,
                 ctx.use_pdl,
-                &mut args,
+                &mut args[..params],
             )?;
         }
         dispatch_qsa_decode_splitk_fp8(ctx, qsa, p_pt, b)
@@ -901,81 +983,6 @@ mod cuda_part {
             if let Some(q) = self.wave3c.qsa.as_mut() {
                 q.valid_len = 0;
             }
-        }
-
-        pub(in crate::gpu_engine) fn pack_qsa_pooled_k_compact(&mut self, prompt_len: usize) -> Result<Option<(u64, usize, usize)>> {
-            let Some(qsa) = self.wave3c.qsa.as_ref() else {
-                return Ok(None);
-            };
-            if qsa.fp8_cache {
-                return Ok(None);
-            }
-            let valid_len = qsa.valid_len.min(prompt_len);
-            let valid_blocks = valid_len / QSA_BLOCK_TOKENS;
-            if valid_blocks == 0 {
-                return Ok(None);
-            }
-            let num_layers = qsa.layers.len();
-            let row_bytes = valid_blocks * QSA_HEAD_DIM * 2;
-            let compact_bytes = num_layers * row_bytes;
-            let cur_cap = self.qsa_compact_scratch.as_ref().map_or(0, DeviceBuffer::bytes);
-            if cur_cap < compact_bytes {
-                let alloc_bytes = compact_bytes.div_ceil(4096) * 4096;
-                self.qsa_compact_scratch = Some(
-                    self.backend
-                        .alloc_device_bytes_raw(alloc_bytes)
-                        .context("alloc qsa_compact_scratch")?,
-                );
-            }
-            let dst_ptr = self
-                .qsa_compact_scratch
-                .as_ref()
-                .expect("qsa_compact_scratch allocated")
-                .device_ptr();
-            if qsa.bf16_cache {
-                let stream = self.backend.raw_stream();
-                for l in 0..num_layers {
-                    self.mem_ops.memcpy_dtod_async(
-                        dst_ptr + (l * row_bytes) as u64,
-                        qsa.pooled_k[l].device_ptr(),
-                        row_bytes,
-                        stream,
-                    )?;
-                }
-                return Ok(Some((dst_ptr, compact_bytes, valid_blocks * QSA_BLOCK_TOKENS)));
-            }
-            Ok(None)
-        }
-
-        pub(in crate::gpu_engine) fn restore_qsa_pooled_k_from_dev(&mut self, src_bf16_dev: u64, bytes: usize, valid_len: usize) -> Result<bool> {
-            let Some(qsa) = self.wave3c.qsa.as_mut() else {
-                return Ok(false);
-            };
-            if qsa.fp8_cache {
-                return Ok(false);
-            }
-            let valid_blocks = valid_len / QSA_BLOCK_TOKENS;
-            let num_layers = qsa.layers.len();
-            let row_bytes = valid_blocks * QSA_HEAD_DIM * 2;
-            let expected = num_layers * row_bytes;
-            if valid_blocks == 0 || bytes != expected || valid_len > qsa.max_tokens {
-                return Ok(false);
-            }
-            qsa.ensure_mapped(valid_len, false, 1)?;
-            if qsa.bf16_cache {
-                let stream = self.backend.raw_stream();
-                for l in 0..num_layers {
-                    self.mem_ops.memcpy_dtod_async(
-                        qsa.pooled_k[l].device_ptr(),
-                        src_bf16_dev + (l * row_bytes) as u64,
-                        row_bytes,
-                        stream,
-                    )?;
-                }
-                qsa.valid_len = valid_blocks * QSA_BLOCK_TOKENS;
-                return Ok(true);
-            }
-            Ok(false)
         }
     }
 }

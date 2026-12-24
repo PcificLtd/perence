@@ -15,8 +15,9 @@ pub struct SuffixProposal {
 #[derive(Debug, Clone, Default)]
 pub struct SuffixDrafter {
     tokens: Vec<i32>,
-    short_index: HashMap<u64, Vec<u32>>,
-    long_index: HashMap<u64, Vec<u32>>,
+    short_index: HashMap<u64, u32>,
+    long_index: HashMap<u64, u32>,
+    previous: Vec<[u32; 2]>,
 }
 
 impl SuffixDrafter {
@@ -33,18 +34,22 @@ impl SuffixDrafter {
     }
 
     pub fn ingest_tokens(&mut self, tokens: &[i32]) {
+        self.tokens.reserve(tokens.len());
+        self.previous.reserve(tokens.len());
         for &token in tokens {
             self.tokens.push(token);
             let end = self.tokens.len();
-            for (order, index) in [
-                (MIN_SUFFIX_ORDER, &mut self.short_index),
-                (LONG_INDEX_ORDER, &mut self.long_index),
+            let mut links = [0; 2];
+            for (chain, order, index) in [
+                (0, MIN_SUFFIX_ORDER, &mut self.short_index),
+                (1, LONG_INDEX_ORDER, &mut self.long_index),
             ] {
                 if end >= order {
                     let key = gram_hash(&self.tokens[end - order..]);
-                    index.entry(key).or_default().push(end as u32);
+                    links[chain] = index.insert(key, end as u32).unwrap_or(0);
                 }
             }
+            self.previous.push(links);
         }
     }
 
@@ -66,9 +71,9 @@ impl SuffixDrafter {
             }
         };
         let mut best: Option<(usize, usize)> = None;
-        for (order, index) in [
-            (LONG_INDEX_ORDER, &self.long_index),
-            (MIN_SUFFIX_ORDER, &self.short_index),
+        for (chain, order, index) in [
+            (1, LONG_INDEX_ORDER, &self.long_index),
+            (0, MIN_SUFFIX_ORDER, &self.short_index),
         ] {
             if best.is_some_and(|(o, _)| o >= LONG_INDEX_ORDER) || total < order {
                 continue;
@@ -76,11 +81,13 @@ impl SuffixDrafter {
             let key = (total - order..total).fold(0xcbf2_9ce4_8422_2325u64, |h, idx| {
                 (h ^ u64::from(tok_at(idx) as u32)).wrapping_mul(0x0100_0000_01b3)
             });
-            let Some(ends) = index.get(&key) else {
-                continue;
-            };
-            for &end in ends.iter().rev().take(MAX_CANDIDATES) {
-                let end = end as usize;
+            let mut next = index.get(&key).copied().unwrap_or(0);
+            for _ in 0..MAX_CANDIDATES {
+                if next == 0 {
+                    break;
+                }
+                let end = next as usize;
+                next = self.previous[end - 1][chain];
                 if end >= len {
                     continue;
                 }
@@ -110,6 +117,9 @@ impl SuffixDrafter {
         self.tokens.fill(0);
         std::hint::black_box(&self.tokens);
         self.tokens.clear();
+        self.previous.fill([0; 2]);
+        std::hint::black_box(&self.previous);
+        self.previous.clear();
         self.short_index.clear();
         self.long_index.clear();
     }
@@ -134,6 +144,92 @@ mod tests {
         let mut d = SuffixDrafter::new();
         d.ingest_tokens(tokens);
         d
+    }
+
+    #[test]
+    fn suffix_indexes_keep_one_position_per_key_and_forget_cleared_content() {
+        let unique: Vec<i32> = (0..8192).collect();
+        let mut d = drafter(&unique);
+        for index in [&d.short_index, &d.long_index] {
+            assert!(index.len() > 8100);
+            assert_eq!(std::mem::size_of_val(index.values().next().unwrap()), 4);
+        }
+        for round in 0..8 {
+            d.clear();
+            let fresh = [0, 1, 2, -1 - round, 0, 1, 2];
+            d.ingest_tokens(&fresh);
+            assert_eq!(d.propose(1).tokens, [-1 - round]);
+            assert_eq!(d.propose_after(&[10, 11, 12], 8), SuffixProposal::default());
+            assert_eq!(d.len(), fresh.len());
+        }
+    }
+
+    fn reverse_scan(tokens: &[i32], extra: &[i32], cap: usize) -> SuffixProposal {
+        let mut best = SuffixProposal::default();
+        let query = [tokens, extra].concat();
+        for order in [LONG_INDEX_ORDER, MIN_SUFFIX_ORDER] {
+            if cap == 0 || query.len() < order || best.match_order >= LONG_INDEX_ORDER {
+                continue;
+            }
+            let key = gram_hash(&query[query.len() - order..]);
+            let candidates = (order..=tokens.len())
+                .rev()
+                .filter(|&end| gram_hash(&tokens[end - order..end]) == key)
+                .take(MAX_CANDIDATES);
+            for end in candidates {
+                if end == tokens.len() {
+                    continue;
+                }
+                let matched = tokens[..end]
+                    .iter()
+                    .rev()
+                    .zip(query.iter().rev())
+                    .take(MAX_SUFFIX_ORDER)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let n = cap.min(tokens.len() - end);
+                if matched >= MIN_SUFFIX_ORDER
+                    && (matched, n) > (best.match_order, best.tokens.len())
+                {
+                    best = SuffixProposal {
+                        tokens: tokens[end..end + n].to_vec(),
+                        match_order: matched,
+                        confidence: (matched as f32 / 8.0).min(1.0),
+                    };
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn suffix_candidates_match_bounded_reverse_scan_on_repeated_and_varied_inputs() {
+        let mut seed = 0x2498_0201u32;
+        let varied: Vec<i32> = (0..1536)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed % 7) as i32 - 3
+            })
+            .collect();
+        let code = bytes(include_str!("paged_slot_pool.rs"));
+        let mut d = SuffixDrafter::new();
+        for source in [&[4; 320][..], &code[..1536], &varied] {
+            d.clear();
+            for chunk in source.chunks(31) {
+                d.ingest_tokens(chunk);
+                let prefix = &source[..d.len()];
+                for extra in [&[][..], &[4, 4, 4], &prefix[3..10]] {
+                    for cap in [0, 1, 11, 64] {
+                        assert_eq!(
+                            d.propose_after(extra, cap),
+                            reverse_scan(prefix, extra, cap)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

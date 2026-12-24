@@ -249,7 +249,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_candidate_selector_
 ) {
     __shared__ __align__(16) float s_a[1024];
     __shared__ float s_scores[32];
-    __shared__ float s_probs[32];
     __shared__ int s_chosen;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1206,7 +1205,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_candidate_selector_
 ) {
     __shared__ __align__(16) float s_a[1024];
     __shared__ float s_scores[32];
-    __shared__ float s_probs[32];
     __shared__ int s_chosen;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;

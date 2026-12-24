@@ -864,6 +864,7 @@ mod cuda_impl {
     const CUDA_SUCCESS: CuResult = 0;
     const CUBLAS_STATUS_SUCCESS: CublasStatus = 0;
     const CU_MEM_ATTACH_GLOBAL: c_uint = 0x01;
+    const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
     const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
     const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
     const CU_MEM_ALLOCATION_TYPE_PINNED: c_uint = 0x01;
@@ -1102,6 +1103,8 @@ mod cuda_impl {
     type FnCuMemAllocManaged =
         unsafe extern "C" fn(*mut CuDevicePtr, usize, c_uint) -> CuResult;
     type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
+    type FnCuMemHostRegister = unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CuResult;
+    type FnCuMemHostUnregister = unsafe extern "C" fn(*mut c_void) -> CuResult;
     type FnCuMemHostGetDevicePointer =
         unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult;
     type FnCuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> CuResult;
@@ -1228,6 +1231,8 @@ mod cuda_impl {
         cu_stream_wait_event: FnCuStreamWaitEvent,
         cu_mem_alloc_managed: FnCuMemAllocManaged,
         cu_mem_host_alloc: FnCuMemHostAlloc,
+        cu_mem_host_register: Option<FnCuMemHostRegister>,
+        cu_mem_host_unregister: Option<FnCuMemHostUnregister>,
         cu_mem_host_get_device_pointer: FnCuMemHostGetDevicePointer,
         cu_mem_free_host: FnCuMemFreeHost,
         cu_mem_alloc: FnCuMemAlloc,
@@ -1293,6 +1298,19 @@ mod cuda_impl {
     }
 
     impl CudaDriverApi {
+        fn finish_default_stream(&self) -> Result<()> {
+            check_cu("cuStreamSynchronize", unsafe {
+                (self.cu_stream_synchronize)(std::ptr::null_mut())
+            })
+        }
+
+        fn upload(&self, ptr: CuDevicePtr, src: &[u8]) -> Result<()> {
+            check_cu("cuMemcpyHtoD_v2", unsafe {
+                (self.cu_memcpy_htod)(ptr, src.as_ptr().cast(), src.len())
+            })?;
+            self.finish_default_stream()
+        }
+
         fn load() -> Result<Self> {
             let guard = DlHandleGuard(open_any_library(&["libcuda.so.1", "libcuda.so"])?);
             let lib = guard.0;
@@ -1331,6 +1349,8 @@ mod cuda_impl {
                     cu_stream_wait_event: load_symbol(lib, "cuStreamWaitEvent")?,
                     cu_mem_alloc_managed: load_symbol(lib, "cuMemAllocManaged")?,
                     cu_mem_host_alloc: load_symbol(lib, "cuMemHostAlloc")?,
+                    cu_mem_host_register: load_symbol(lib, "cuMemHostRegister_v2").ok(),
+                    cu_mem_host_unregister: load_symbol(lib, "cuMemHostUnregister").ok(),
                     cu_mem_host_get_device_pointer: load_symbol(
                         lib,
                         "cuMemHostGetDevicePointer_v2",
@@ -2072,9 +2092,7 @@ mod cuda_impl {
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            check_cu("cuMemcpyHtoD_v2", unsafe {
-                (self.driver.cu_memcpy_htod)(self.ptr, src.as_ptr().cast(), src.len())
-            })
+            self.driver.upload(self.ptr, src)
         }
 
         pub fn copy_from_host_at(&mut self, dst_offset: usize, src: &[u8]) -> Result<()> {
@@ -2094,13 +2112,7 @@ mod cuda_impl {
             check_cu("cuCtxSetCurrent", unsafe {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
-            check_cu("cuMemcpyHtoD_v2", unsafe {
-                (self.driver.cu_memcpy_htod)(
-                    self.ptr + dst_offset as u64,
-                    src.as_ptr().cast(),
-                    src.len(),
-                )
-            })
+            self.driver.upload(self.ptr + dst_offset as u64, src)
         }
 
         pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<()> {
@@ -2172,7 +2184,77 @@ mod cuda_impl {
         }
     }
 
+    fn wants_registered_staging(profile: &HardwareProfile, bytes: usize) -> bool {
+        bytes >= 64 << 20
+            && profile.target_arch == "sm_120a"
+            && profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+            && !profile.unified_memory
+    }
+
+    struct RegisteredHostPages {
+        base: *mut c_void,
+        mapped: usize,
+        ptr: *mut u8,
+        unregister: FnCuMemHostUnregister,
+    }
+
+    impl RegisteredHostPages {
+        fn try_new(
+            bytes: usize,
+            register: Option<FnCuMemHostRegister>,
+            unregister: Option<FnCuMemHostUnregister>,
+        ) -> Option<Self> {
+            const ALIGN: usize = 2 << 20;
+            let (register, unregister) = (register?, unregister?);
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+            if bytes == 0 || !page.is_power_of_two() || page > ALIGN {
+                return None;
+            }
+            let span = bytes.checked_next_multiple_of(page)?;
+            let mapped = span.checked_add(ALIGN)?;
+            if mapped > isize::MAX as usize {
+                return None;
+            }
+            let base = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    mapped,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return None;
+            }
+            let offset = base.cast::<u8>().align_offset(ALIGN);
+            if !base.is_null() && offset < ALIGN {
+                let ptr = base.cast::<u8>().wrapping_add(offset);
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    libc::madvise(ptr.cast(), span, libc::MADV_HUGEPAGE);
+                }
+                let status = unsafe { register(ptr.cast(), span, CU_MEMHOSTREGISTER_PORTABLE) };
+                if status == CUDA_SUCCESS {
+                    return Some(Self { base, mapped, ptr, unregister });
+                }
+            }
+            unsafe { libc::munmap(base, mapped) };
+            None
+        }
+    }
+
+    impl Drop for RegisteredHostPages {
+        fn drop(&mut self) {
+            if unsafe { (self.unregister)(self.ptr.cast()) } == CUDA_SUCCESS {
+                unsafe { libc::munmap(self.base, self.mapped) };
+            }
+        }
+    }
+
     pub struct PinnedHostBuffer {
+        registration: Option<(RegisteredHostPages, Arc<CudaBackend>)>,
         driver: Arc<CudaDriverApi>,
         context: CuContext,
         ptr: *mut u8,
@@ -2183,6 +2265,10 @@ mod cuda_impl {
     unsafe impl Sync for PinnedHostBuffer {}
 
     impl PinnedHostBuffer {
+        pub fn is_registered(&self) -> bool {
+            self.registration.is_some()
+        }
+
         pub fn as_ptr(&self) -> *const u8 {
             self.ptr
         }
@@ -2228,7 +2314,13 @@ mod cuda_impl {
 
     impl Drop for PinnedHostBuffer {
         fn drop(&mut self) {
-            if !self.ptr.is_null() {
+            if let Some((pages, backend)) = self.registration.take() {
+                if backend.make_current().is_ok() {
+                    drop(pages);
+                } else {
+                    std::mem::forget(pages);
+                }
+            } else if !self.ptr.is_null() {
                 unsafe {
                     let _ = (self.driver.cu_ctx_set_current)(self.context);
                     let _ = (self.driver.cu_mem_free_host)(self.ptr.cast());
@@ -3722,10 +3814,37 @@ mod cuda_impl {
             })
         }
 
+        pub fn alloc_staging_host_bytes(self: &Arc<Self>, bytes: usize) -> Result<PinnedHostBuffer> {
+            if cfg!(target_os = "linux")
+                && wants_registered_staging(&self.props.hardware_profile(), bytes)
+            {
+                self.make_current()?;
+                if let Some(pages) = RegisteredHostPages::try_new(
+                    bytes,
+                    self.driver.cu_mem_host_register,
+                    self.driver.cu_mem_host_unregister,
+                ) {
+                    return Ok(PinnedHostBuffer {
+                        driver: Arc::clone(&self.driver),
+                        context: self.context,
+                        ptr: pages.ptr,
+                        len: bytes,
+                        registration: Some((pages, Arc::clone(self))),
+                    });
+                }
+            }
+            let mut fallback = self.alloc_pinned_host_bytes(bytes)?;
+            if !fallback.is_empty() {
+                unsafe { fallback.as_mut_ptr().write_bytes(0, bytes) };
+            }
+            Ok(fallback)
+        }
+
         pub fn alloc_pinned_host_bytes(&self, bytes: usize) -> Result<PinnedHostBuffer> {
             self.make_current()?;
             if bytes == 0 {
                 return Ok(PinnedHostBuffer {
+                    registration: None,
                     driver: Arc::clone(&self.driver),
                     context: self.context,
                     ptr: ptr::null_mut(),
@@ -3737,6 +3856,7 @@ mod cuda_impl {
                 (self.driver.cu_mem_host_alloc)(&mut raw, bytes, CU_MEMHOSTALLOC_PORTABLE)
             })?;
             Ok(PinnedHostBuffer {
+                registration: None,
                 driver: Arc::clone(&self.driver),
                 context: self.context,
                 ptr: raw.cast::<u8>(),
@@ -3889,13 +4009,7 @@ mod cuda_impl {
                 return Ok(());
             }
             self.make_current()?;
-            check_cu("cuMemcpyHtoD_v2", unsafe {
-                (self.driver.cu_memcpy_htod)(
-                    dst_base_ptr + dst_offset as u64,
-                    src.as_ptr().cast(),
-                    src.len(),
-                )
-            })
+            self.driver.upload(dst_base_ptr + dst_offset as u64, src)
         }
 
         pub fn alloc_device_bytes(&self, bytes: usize) -> Result<DeviceBuffer> {
@@ -3915,7 +4029,9 @@ mod cuda_impl {
             })?;
             if let Err(err) = check_cu("cuMemsetD8_v2", unsafe {
                 (self.driver.cu_memset_d8)(ptr, 0, bytes)
-            }) {
+            })
+            .and_then(|()| self.driver.finish_default_stream())
+            {
                 unsafe {
                     let _ = (self.driver.cu_mem_free)(ptr);
                 }
@@ -4508,6 +4624,82 @@ mod cuda_impl {
             Err(KernelError::Unsupported(
                 "CudaBackend::qsa_sparse_attention is not implemented on the host-slice trait; dispatch precompiled qwen4_sm120.cubin kernels or use CpuBackend".into(),
             ))
+        }
+    }
+
+    #[cfg(test)]
+    mod registered_staging_tests {
+        use super::*;
+        use std::cell::Cell;
+
+        thread_local! {
+            static REGISTERED: Cell<(usize, usize, c_uint)> = const { Cell::new((0, 0, 0)) };
+            static RELEASED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+
+        unsafe extern "C" fn register(ptr: *mut c_void, bytes: usize, flags: c_uint) -> CuResult {
+            REGISTERED.set((ptr as usize, bytes, flags));
+            CUDA_SUCCESS
+        }
+
+        unsafe extern "C" fn refuse(_: *mut c_void, _: usize, _: c_uint) -> CuResult {
+            1
+        }
+
+        unsafe extern "C" fn unregister(ptr: *mut c_void) -> CuResult {
+            RELEASED.set((ptr as usize, RELEASED.get().1 + 1));
+            CUDA_SUCCESS
+        }
+
+        #[test]
+        fn only_large_discrete_pro_transfers_use_registered_pages() {
+            let mut pro = HardwareProfile::rtx_pro_6000();
+            assert!(wants_registered_staging(&pro, 105_447_680));
+            assert!(wants_registered_staging(&pro, 128 << 20));
+            assert!(!wants_registered_staging(&pro, 0));
+            assert!(!wants_registered_staging(&pro, 1 << 20));
+            for other in [HardwareProfile::rtx_5090(), HardwareProfile::gb10_spark()] {
+                assert!(!wants_registered_staging(&other, 128 << 20));
+            }
+            pro.unified_memory = true;
+            assert!(!wants_registered_staging(&pro, 128 << 20));
+            pro.unified_memory = false;
+            pro.target_arch = "sm_121a".into();
+            assert!(!wants_registered_staging(&pro, 128 << 20));
+        }
+
+        #[test]
+        fn registration_owns_zeroed_aligned_pages_until_the_final_borrower_leaves() {
+            let bytes = (2 << 20) + 257;
+            let region = RegisteredHostPages::try_new(bytes, Some(register), Some(unregister)).unwrap();
+            let (address, span, flags) = REGISTERED.get();
+            assert_eq!(address, region.ptr as usize);
+            assert_eq!(address % (2 << 20), 0);
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            assert_eq!(span, bytes.next_multiple_of(page));
+            assert_eq!(flags, 1);
+            let raw = unsafe { std::slice::from_raw_parts_mut(region.ptr, bytes) };
+            assert!(raw.iter().all(|&byte| byte == 0));
+            raw[bytes - 1] = 0xcc;
+            let buffer = std::rc::Rc::new(region);
+            let pending = buffer.clone();
+            drop(buffer);
+            assert_eq!(RELEASED.get(), (0, 0));
+            assert_eq!(unsafe { *pending.ptr.add(bytes - 1) }, 0xcc);
+            drop(pending);
+            assert_eq!(RELEASED.get(), (address, 1));
+        }
+
+        #[test]
+        fn failed_registration_returns_control_without_freeing_unowned_pages() {
+            for bytes in [0, usize::MAX, isize::MAX as usize] {
+                assert!(RegisteredHostPages::try_new(bytes, Some(register), Some(unregister)).is_none());
+            }
+            assert!(RegisteredHostPages::try_new(4096, None, Some(unregister)).is_none());
+            assert!(RegisteredHostPages::try_new(4096, Some(register), None).is_none());
+            assert!(RegisteredHostPages::try_new(4096, Some(refuse), Some(unregister)).is_none());
+            assert_eq!(REGISTERED.get(), (0, 0, 0));
+            assert_eq!(RELEASED.get(), (0, 0));
         }
     }
 }

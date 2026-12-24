@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use half::bf16;
@@ -84,22 +85,67 @@ impl LoadReport {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawTensorHeader {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [usize; 2],
+pub(crate) struct RawTensorHeader {
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) data_offsets: [usize; 2],
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TensorText<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+pub(crate) fn tensor_entries<'de, D, T, Skip>(
+    deserializer: D,
+    include: fn(&str) -> bool,
+) -> Result<Vec<(String, T)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+    Skip: Deserialize<'de>,
+{
+    struct Entries<T, Skip>(fn(&str) -> bool, std::marker::PhantomData<(T, Skip)>);
+
+    impl<'de, T: Deserialize<'de>, Skip: Deserialize<'de>> serde::de::Visitor<'de> for Entries<T, Skip> {
+        type Value = Vec<(String, T)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a tensor map")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut selected = Vec::new();
+            while let Some(TensorText(name)) = entries.next_key()? {
+                if (self.0)(&name) {
+                    selected.push((name.into_owned(), entries.next_value()?));
+                } else {
+                    entries.next_value::<Skip>()?;
+                }
+            }
+            Ok(selected)
+        }
+    }
+
+    deserializer.deserialize_map(Entries::<T, Skip>(include, std::marker::PhantomData))
 }
 
 #[derive(Debug)]
 pub struct SafetensorsIndex {
     shard_paths: Vec<PathBuf>,
-    mmaps: Vec<Mmap>,
+    shards: Vec<(Mmap, Option<File>)>,
     tensors: BTreeMap<String, TensorMeta>,
     report: LoadReport,
 }
 
 impl SafetensorsIndex {
     pub fn open_dir(dir: &Path, filter: LoadFilter) -> Result<Self, WeightsError> {
+        Self::open_index(dir, filter, false)
+    }
+
+    pub fn open_for_packing(dir: &Path, filter: LoadFilter) -> Result<Self, WeightsError> {
+        Self::open_index(dir, filter, true)
+    }
+
+    fn open_index(dir: &Path, filter: LoadFilter, keep_files: bool) -> Result<Self, WeightsError> {
         let mut shard_paths = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -117,7 +163,7 @@ impl SafetensorsIndex {
             )));
         }
 
-        let mut mmaps = Vec::with_capacity(shard_paths.len());
+        let mut shards = Vec::with_capacity(shard_paths.len());
         let mut tensors = BTreeMap::new();
         let mut report = LoadReport::default();
 
@@ -152,15 +198,12 @@ impl SafetensorsIndex {
                 )));
             }
 
-            let raw_map: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_slice(&mmap[8..data_base])?;
-
-            for (name, value) in raw_map {
-                if name == "__metadata__" {
-                    continue;
-                }
-
-                let raw: RawTensorHeader = serde_json::from_value(value)?;
+            let mut parser = serde_json::Deserializer::from_slice(&mmap[8..data_base]);
+            let entries = tensor_entries::<_, RawTensorHeader, serde::de::IgnoredAny>(
+                &mut parser, |name| name != "__metadata__",
+            )?;
+            parser.end()?;
+            for (name, raw) in entries {
                 let [rel_start, rel_end] = raw.data_offsets;
                 if rel_start > rel_end {
                     return Err(WeightsError::InvalidSafetensorsHeader(format!(
@@ -218,30 +261,25 @@ impl SafetensorsIndex {
                     )));
                 }
 
-                if tensors.contains_key(&name) {
+                let std::collections::btree_map::Entry::Vacant(slot) = tensors.entry(name.clone()) else {
                     return Err(WeightsError::InvalidSafetensorsHeader(format!(
-                        "duplicate tensor `{name}` across shards"
+                        "duplicate tensor `{name}` in checkpoint"
                     )));
-                }
-
+                };
                 report.loaded_tensors += 1;
                 report.loaded_bytes += byte_len as u64;
-
-                tensors.insert(
-                    name.clone(),
-                    TensorMeta {
-                        name,
-                        dtype,
-                        shape: raw.shape,
-                        shard_index,
-                        file_offset,
-                        byte_len,
-                        category,
-                    },
-                );
+                slot.insert(TensorMeta {
+                    name,
+                    dtype,
+                    shape: raw.shape,
+                    shard_index,
+                    file_offset,
+                    byte_len,
+                    category,
+                });
             }
 
-            mmaps.push(mmap);
+            shards.push((mmap, keep_files.then_some(file)));
         }
 
         info!(
@@ -256,7 +294,7 @@ impl SafetensorsIndex {
 
         Ok(Self {
             shard_paths,
-            mmaps,
+            shards,
             tensors,
             report,
         })
@@ -305,8 +343,50 @@ impl SafetensorsIndex {
             .tensors
             .get(name)
             .ok_or_else(|| WeightsError::TensorNotFound(name.to_string()))?;
-        let mmap = &self.mmaps[meta.shard_index];
+        let (mmap, _) = &self.shards[meta.shard_index];
         Ok(&mmap[meta.file_offset..meta.file_offset + meta.byte_len])
+    }
+
+    pub fn packing_bytes<'a>(
+        &'a self,
+        name: &str,
+        scratch: &'a mut Vec<u8>,
+        limit: usize,
+    ) -> Result<&'a [u8], WeightsError> {
+        let meta = self.tensor_meta(name)
+            .ok_or_else(|| WeightsError::TensorNotFound(name.to_owned()))?;
+        let len = meta.byte_len;
+        if self.shards[meta.shard_index].1.is_none() || len > limit {
+            return self.tensor_bytes(name);
+        }
+        if scratch.len() < len {
+            if scratch.try_reserve_exact(len - scratch.len()).is_err() {
+                return self.tensor_bytes(name);
+            }
+            scratch.resize(len, 0);
+        }
+        self.read_tensor_into(name, &mut scratch[..len])?;
+        Ok(&scratch[..len])
+    }
+
+    pub fn read_tensor_into(&self, name: &str, output: &mut [u8]) -> Result<(), WeightsError> {
+        let meta = self.tensor_meta(name)
+            .ok_or_else(|| WeightsError::TensorNotFound(name.to_owned()))?;
+        if output.len() != meta.byte_len {
+            return Err(WeightsError::ShapeMismatch(format!(
+                "tensor {name} has {} bytes, expected {}", meta.byte_len, output.len()
+            )));
+        }
+        let (mmap, file) = &self.shards[meta.shard_index];
+        if let Some(file) = file {
+            if let Err(err) = file.read_exact_at(output, meta.file_offset as u64) {
+                output.fill(0);
+                return Err(err.into());
+            }
+        } else {
+            output.copy_from_slice(&mmap[meta.file_offset..meta.file_offset + meta.byte_len]);
+        }
+        Ok(())
     }
 
     pub fn read_bf16(&self, name: &str) -> Result<Vec<bf16>, WeightsError> {
@@ -322,8 +402,8 @@ impl SafetensorsIndex {
         }
         let bytes = self.tensor_bytes(name)?;
         let mut out = Vec::with_capacity(bytes.len() / 2);
-        for chunk in bytes.chunks_exact(2) {
-            out.push(bf16::from_le_bytes([chunk[0], chunk[1]]));
+        for &chunk in bytes.as_chunks::<2>().0 {
+            out.push(bf16::from_le_bytes(chunk));
         }
         Ok(out)
     }
@@ -341,8 +421,8 @@ impl SafetensorsIndex {
         }
         let bytes = self.tensor_bytes(name)?;
         let mut out = Vec::with_capacity(bytes.len() / 4);
-        for chunk in bytes.chunks_exact(4) {
-            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in bytes.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(chunk));
         }
         Ok(out)
     }

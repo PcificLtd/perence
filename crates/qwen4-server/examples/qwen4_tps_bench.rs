@@ -3345,8 +3345,8 @@ mod gpu_bench {
             scratch.logits.copy_to_host(&mut logits_row0).unwrap();
             let mut nan_cnt = 0usize;
             let mut max_logit = f32::NEG_INFINITY;
-            for chunk in logits_row0.chunks_exact(4) {
-                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for &chunk in logits_row0.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
                 if !v.is_finite() {
                     nan_cnt += 1;
                 } else if v > max_logit {
@@ -3458,8 +3458,8 @@ mod gpu_bench {
                 scratch.logits.copy_to_host(&mut log_b).unwrap();
                 let mut nans = 0usize;
                 let mut ml = f32::NEG_INFINITY;
-                for c in log_b.chunks_exact(4) {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                for &chunk in log_b.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(chunk);
                     if !v.is_finite() {
                         nans += 1;
                     } else if v > ml {

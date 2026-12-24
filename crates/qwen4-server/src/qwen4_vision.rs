@@ -47,14 +47,11 @@ pub fn fast_content_hash64(bytes: &[u8]) -> u64 {
     const K3: u64 = 0x94d0_49bb_1331_11eb;
 
     let mut h = (bytes.len() as u64).wrapping_mul(K1) ^ 0xa076_1d64_78bd_642f;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
         h = (h ^ word.wrapping_mul(K2)).rotate_left(27).wrapping_mul(K3);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -138,8 +135,8 @@ const SHA256_K: [u32; 64] = [
 
 fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
     let mut w = [0u32; 64];
-    for (i, word) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*word);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -186,23 +183,22 @@ pub fn hash_image_bytes_sha256(bytes: &[u8]) -> [u8; 32] {
         0x1f83_d9ab,
         0x5be0_cd19,
     ];
-    let mut blocks = bytes.chunks_exact(64);
-    for block in &mut blocks {
+    let (blocks, rem) = bytes.as_chunks::<64>();
+    for block in blocks {
         sha256_compress(&mut state, block);
     }
-    let rem = blocks.remainder();
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
     let tail_len = if rem.len() < 56 { 64 } else { 128 };
     let bit_len = (bytes.len() as u64).wrapping_mul(8);
     tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
-    for block in tail[..tail_len].chunks_exact(64) {
+    for block in tail[..tail_len].as_chunks::<64>().0 {
         sha256_compress(&mut state, block);
     }
 
     let mut out = [0u8; 32];
-    for (dst, word) in out.chunks_exact_mut(4).zip(state) {
+    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         dst.copy_from_slice(&word.to_be_bytes());
     }
     out
@@ -365,7 +361,7 @@ fn parse_sha256_ref(prefix: &str, hex: &str) -> anyhow::Result<[u8; 32]> {
         bail!("`{prefix}` reference must be exactly 64 hex characters");
     }
     let mut digest = [0u8; 32];
-    for (dst, pair) in digest.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    for (dst, pair) in digest.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         let pair = std::str::from_utf8(pair).context("non-UTF-8 hex digest")?;
         *dst = u8::from_str_radix(pair, 16).context("invalid hex digest")?;
     }
@@ -1311,6 +1307,120 @@ pub fn vit_fp8_gemm_shape_supported(m: i32, n: i32, k: i32) -> bool {
     m > 0 && n > 0 && k > 0 && m % 16 == 0 && n % 16 == 0 && k % 16 == 0
 }
 
+#[cfg(any(feature = "cuda", test))]
+struct VitFp8Slot {
+    data: usize,
+    elems: usize,
+    scale: usize,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl VitFp8Slot {
+    fn end(&self) -> usize {
+        self.scale + 256
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn vit_fp8_slots(depth: usize) -> Option<Vec<VitFp8Slot>> {
+    if !(1..=VIT_DEPTH).contains(&depth) {
+        return None;
+    }
+    let hidden = VIT_HIDDEN_SIZE;
+    let merged = hidden * VIT_SPATIAL_MERGE_SIZE * VIT_SPATIAL_MERGE_SIZE;
+    let block = [
+        3 * hidden * hidden,
+        hidden * hidden,
+        VIT_INTERMEDIATE_SIZE * hidden,
+        hidden * VIT_INTERMEDIATE_SIZE,
+    ];
+    let mut data = 0;
+    let sizes = std::iter::repeat_n(block, depth)
+        .flatten()
+        .chain([merged * merged, VIT_OUT_HIDDEN_SIZE * merged]);
+    Some(sizes.map(|elems| {
+        let slot = VitFp8Slot { data, elems, scale: (data + elems).next_multiple_of(256) };
+        data = slot.end();
+        slot
+    }).collect())
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn first_vit_fp8_block(profile: &qwen4_core::HardwareProfile) -> usize {
+    if profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+        && profile.target_arch == "sm_120a"
+        && !profile.unified_memory
+    {
+        3
+    } else {
+        0
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn use_vit_dynamic_fp8(first_block: Option<usize>) -> bool {
+    first_block == Some(0)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn reserve_vit_fp8_arena<T>(
+    profile: &qwen4_core::HardwareProfile,
+    bytes: usize,
+    allocate: impl FnOnce(usize) -> Option<T>,
+) -> Option<T> {
+    if first_vit_fp8_block(profile) == 0 {
+        return None;
+    }
+    allocate(bytes)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn run_vit_fp8_uploads<T, E>(
+    uploads: &[T],
+    launch: impl FnMut(&T) -> Result<(), E>,
+    wait: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    uploads.iter().try_for_each(launch).and(wait())
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn vit_prewarm_bytes(max_patches: usize, full_grid: bool) -> Option<usize> {
+    if max_patches == 0 {
+        return Some(0);
+    }
+    if max_patches > usize::from(u16::MAX) {
+        return None;
+    }
+    if full_grid {
+        let frames = max_patches.div_ceil(VIT_SPATIAL_MERGE_SIZE * VIT_SPATIAL_MERGE_SIZE);
+        Some(VitPackedInputLayout::compute(max_patches, frames + 1, frames, false).total_bytes)
+    } else {
+        Some(max_patches * (VIT_PATCH_DIM * 4 + 256) + 64 * 1024)
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn take_vit_reservation<T>(
+    existing: &mut Option<T>,
+    reserved: Option<T>,
+    bytes: usize,
+    capacity: impl Fn(&T) -> usize,
+) {
+    if existing.as_ref().is_none_or(|b| capacity(b) < bytes)
+        && let Some(buffer) = reserved.filter(|b| capacity(b) >= bytes)
+    {
+        *existing = Some(buffer);
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn device_patch_bytes(height: usize, width: usize) -> Option<usize> {
+    height
+        .checked_mul(width)?
+        .checked_mul(VIT_PATCH_DIM * size_of::<f32>())
+        .filter(|&n| n != 0)
+}
+
 #[cfg(feature = "cuda")]
 mod cuda_vit {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1364,35 +1474,38 @@ mod cuda_vit {
     ) -> c_int;
     type CublasDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
+    type CreateMatmulDescFn = unsafe extern "C" fn(*mut *mut c_void, c_int, c_int) -> c_int;
+    type SetMatmulDescAttrFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, usize) -> c_int;
+    type CreateMatrixLayoutFn = unsafe extern "C" fn(*mut *mut c_void, c_int, u64, u64, i64) -> c_int;
+    type VisionMatmulFn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+        usize,
+        *mut c_void,
+    ) -> c_int;
+
     struct CublasLtFp8VisionGemm {
         lib: *mut c_void,
         handle: *mut c_void,
         workspace: DeviceBuffer,
-        create_matmul_desc: unsafe extern "C" fn(*mut *mut c_void, c_int, c_int) -> c_int,
-        destroy_matmul_desc: unsafe extern "C" fn(*mut c_void) -> c_int,
-        set_matmul_desc_attr:
-            unsafe extern "C" fn(*mut c_void, c_int, *const c_void, usize) -> c_int,
-        create_matrix_layout:
-            unsafe extern "C" fn(*mut *mut c_void, c_int, u64, u64, i64) -> c_int,
-        destroy_matrix_layout: unsafe extern "C" fn(*mut c_void) -> c_int,
-        matmul: unsafe extern "C" fn(
-            *mut c_void,
-            *mut c_void,
-            *const c_void,
-            *const c_void,
-            *mut c_void,
-            *const c_void,
-            *mut c_void,
-            *const c_void,
-            *const c_void,
-            *mut c_void,
-            *mut c_void,
-            *mut c_void,
-            *const c_void,
-            *mut c_void,
-            usize,
-            *mut c_void,
-        ) -> c_int,
+        create_matmul_desc: CreateMatmulDescFn,
+        destroy_matmul_desc: CublasDestroyFn,
+        set_matmul_desc_attr: SetMatmulDescAttrFn,
+        create_matrix_layout: CreateMatrixLayoutFn,
+        destroy_matrix_layout: CublasDestroyFn,
+        matmul: VisionMatmulFn,
         destroy_handle: unsafe extern "C" fn(*mut c_void) -> c_int,
     }
 
@@ -1467,12 +1580,12 @@ mod cuda_vit {
                     lib,
                     handle,
                     workspace,
-                    create_matmul_desc: std::mem::transmute(p_desc_create),
-                    destroy_matmul_desc: std::mem::transmute(p_desc_destroy),
-                    set_matmul_desc_attr: std::mem::transmute(p_desc_attr),
-                    create_matrix_layout: std::mem::transmute(p_lay_create),
-                    destroy_matrix_layout: std::mem::transmute(p_lay_destroy),
-                    matmul: std::mem::transmute(p_matmul),
+                    create_matmul_desc: std::mem::transmute::<*mut c_void, CreateMatmulDescFn>(p_desc_create),
+                    destroy_matmul_desc: std::mem::transmute::<*mut c_void, CublasDestroyFn>(p_desc_destroy),
+                    set_matmul_desc_attr: std::mem::transmute::<*mut c_void, SetMatmulDescAttrFn>(p_desc_attr),
+                    create_matrix_layout: std::mem::transmute::<*mut c_void, CreateMatrixLayoutFn>(p_lay_create),
+                    destroy_matrix_layout: std::mem::transmute::<*mut c_void, CublasDestroyFn>(p_lay_destroy),
+                    matmul: std::mem::transmute::<*mut c_void, VisionMatmulFn>(p_matmul),
                     destroy_handle,
                 })
             }
@@ -1615,8 +1728,8 @@ mod cuda_vit {
     }
 
     struct VitFp8Weight {
-        data: DeviceBuffer,
-        scale: DeviceBuffer,
+        data: VitWeightBuf,
+        scale: VitWeightBuf,
     }
 
     struct VitFp8BlockWeights {
@@ -1628,9 +1741,11 @@ mod cuda_vit {
 
     struct VitFp8Pack {
         lt: CublasLtFp8VisionGemm,
+        first_block: usize,
         blocks: Vec<VitFp8BlockWeights>,
         merger_fc1_w: VitFp8Weight,
         merger_fc2_w: VitFp8Weight,
+        _arena: Option<DeviceBuffer>,
     }
 
     struct CublasVisionGemm {
@@ -1646,27 +1761,6 @@ mod cuda_vit {
     unsafe impl Sync for CublasVisionGemm {}
 
     impl CublasVisionGemm {
-        fn open_libcublas() -> anyhow::Result<*mut c_void> {
-            unsafe extern "C" {
-                fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-            }
-            const RTLD_LAZY: c_int = 1;
-            let mut lib = ptr::null_mut();
-            for cand in ["libcublas.so.12", "libcublas.so.13", "libcublas.so"] {
-                let c = CString::new(cand).context("invalid library name")?;
-                lib = unsafe { dlopen(c.as_ptr(), RTLD_LAZY) };
-                if !lib.is_null() {
-                    break;
-                }
-            }
-            if lib.is_null() {
-                bail!(
-                    "failed to load libcublas (tried libcublas.so.12, libcublas.so.13, libcublas.so)"
-                );
-            }
-            Ok(lib)
-        }
-
         fn load_sym(lib: *mut c_void, name: &str) -> anyhow::Result<*mut c_void> {
             unsafe extern "C" {
                 fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -1683,7 +1777,7 @@ mod cuda_vit {
             unsafe extern "C" {
                 fn dlclose(handle: *mut c_void) -> c_int;
             }
-            let lib = Self::open_libcublas()?;
+            let lib = crate::open_cublas().context("failed to load cuBLAS for vision")?;
             let init_res: anyhow::Result<Self> = (|| {
                 let p_create = Self::load_sym(lib, "cublasCreate_v2")?;
                 let p_set_stream = Self::load_sym(lib, "cublasSetStream_v2")?;
@@ -1733,7 +1827,7 @@ mod cuda_vit {
             if handle.is_null() {
                 bail!("shared cublasHandle_t must not be null");
             }
-            let lib = Self::open_libcublas()?;
+            let lib = crate::open_cublas().context("failed to load shared cuBLAS for vision")?;
             let init_res: anyhow::Result<Self> = (|| {
                 let p_set_stream = Self::load_sym(lib, "cublasSetStream_v2")?;
                 let p_gemm_ex = Self::load_sym(lib, "cublasGemmEx")?;
@@ -2216,6 +2310,8 @@ mod cuda_vit {
         d_out: Option<DeviceBuffer>,
     }
 
+    type PatchGeometry = ((usize, usize, usize), usize, usize);
+
     pub struct VisionEncoderGpu {
         pos_embed_bf16: VitWeightBuf,
         patch_embed_w: VitWeightBuf,
@@ -2386,9 +2482,9 @@ mod cuda_vit {
             backend: &CudaBackend,
             raw_bytes: &[u8],
             max_pixels: u64,
-            d_patches_out: u64,
-            stream: *mut c_void,
-        ) -> anyhow::Result<Option<((usize, usize, usize), usize, usize)>> {
+            d_patches_out: &mut DeviceBuffer,
+            stream: &CudaStream,
+        ) -> anyhow::Result<Option<PatchGeometry>> {
             let (Some(nvjpeg), Some(patch_fn)) = (
                 self.nvjpeg.as_ref(),
                 self.kernels.vit_resize_norm_patchify_rgb_v35_sm120.as_ref(),
@@ -2396,7 +2492,7 @@ mod cuda_vit {
                 return Ok(None);
             };
             let Some((dev_rgb, src_h, src_w)) =
-                nvjpeg.decode_jpeg_to_vram(backend, raw_bytes, stream)?
+                nvjpeg.decode_jpeg_to_vram(backend, raw_bytes, stream.raw())?
             else {
                 return Ok(None);
             };
@@ -2415,6 +2511,11 @@ mod cuda_vit {
             );
             let grid_h = (dst_h as usize) / super::VIT_PATCH_SIZE;
             let grid_w = (dst_w as usize) / super::VIT_PATCH_SIZE;
+            let required = super::device_patch_bytes(grid_h, grid_w)
+                .context("invalid GPU patch dimensions")?;
+            if required > d_patches_out.bytes() {
+                bail!("image needs {required} patch bytes but got {}", d_patches_out.bytes());
+            }
             let num_patches = grid_h * grid_w;
             let num_merged = (grid_h / VIT_SPATIAL_MERGE_SIZE) * (grid_w / VIT_SPATIAL_MERGE_SIZE);
             let mut p_src = dev_rgb.device_ptr();
@@ -2422,7 +2523,7 @@ mod cuda_vit {
             let mut sw = src_w as i32;
             let mut dh = dst_h as i32;
             let mut dw = dst_w as i32;
-            let mut p_out = d_patches_out;
+            let mut p_out = d_patches_out.device_ptr();
             unsafe {
                 let mut args: [*mut c_void; 6] = [
                     (&mut p_src as *mut u64).cast(),
@@ -2432,9 +2533,9 @@ mod cuda_vit {
                     (&mut dh as *mut i32).cast(),
                     (&mut dw as *mut i32).cast(),
                 ];
-                patch_fn.launch((num_patches as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)?;
+                patch_fn.launch((num_patches as u32, 1, 1), (256, 1, 1), 0, stream.raw(), &mut args)?;
             }
-            backend.synchronize()?;
+            stream.synchronize()?;
             Ok(Some(((1, grid_h, grid_w), num_patches, num_merged)))
         }
 
@@ -2451,7 +2552,8 @@ mod cuda_vit {
             {
                 return None;
             }
-            if backend.device_properties().sm_major < 12 {
+            let props = backend.device_properties();
+            if props.sm_major < 12 {
                 return None;
             }
             let (Some(absmax_fn), Some(quant_fn)) = (
@@ -2462,60 +2564,68 @@ mod cuda_vit {
             };
             let lt = CublasLtFp8VisionGemm::try_new(backend)?;
             let stream = backend.raw_stream();
-            let quantize_w = |src_ptr: u64, elems: usize| -> anyhow::Result<VitFp8Weight> {
-                let data = backend.alloc_device_bytes_raw(elems)?;
-                let scale = backend.alloc_device_bytes(4)?;
-                Self::launch_bf16_to_fp8_raw(
-                    backend,
-                    (absmax_fn, quant_fn),
-                    stream,
-                    (src_ptr, data.device_ptr(), scale.device_ptr()),
-                    elems,
-                )?;
-                Ok(VitFp8Weight { data, scale })
+            let profile = props.hardware_profile();
+            let first_block = super::first_vit_fp8_block(&profile);
+            let blocks = blocks.get(first_block..)?;
+            let slots = super::vit_fp8_slots(blocks.len())?;
+            let arena = super::reserve_vit_fp8_arena(
+                &profile,
+                slots.last()?.end(),
+                |bytes| backend.alloc_device_bytes_raw(bytes).ok(),
+            );
+            let mut uploads = Vec::with_capacity(slots.len());
+            let mut slots = slots.into_iter();
+            let mut prepare = |src_ptr| {
+                let slot = slots.next()?;
+                let (data, scale) = if let Some(buf) = &arena {
+                    let base = buf.device_ptr();
+                    (
+                        VitWeightBuf::View(base + slot.data as u64),
+                        VitWeightBuf::View(base + slot.scale as u64),
+                    )
+                } else {
+                    (
+                        VitWeightBuf::Owned(backend.alloc_device_bytes_raw(slot.elems).ok()?),
+                        VitWeightBuf::Owned(backend.alloc_device_bytes(4).ok()?),
+                    )
+                };
+                uploads.push(((src_ptr, data.device_ptr(), scale.device_ptr()), slot.elems));
+                Some(VitFp8Weight { data, scale })
             };
             let mut fp8_blocks = Vec::with_capacity(blocks.len());
             for blk in blocks {
-                let qkv_w = quantize_w(blk.qkv_w.device_ptr(), VIT_QKV_DIM * VIT_HIDDEN_SIZE).ok()?;
-                let proj_w =
-                    quantize_w(blk.proj_w.device_ptr(), VIT_HIDDEN_SIZE * VIT_HIDDEN_SIZE).ok()?;
-                let fc1_w = quantize_w(
-                    blk.fc1_w.device_ptr(),
-                    VIT_INTERMEDIATE_SIZE * VIT_HIDDEN_SIZE,
-                )
-                .ok()?;
-                let fc2_w = quantize_w(
-                    blk.fc2_w.device_ptr(),
-                    VIT_HIDDEN_SIZE * VIT_INTERMEDIATE_SIZE,
-                )
-                .ok()?;
                 fp8_blocks.push(VitFp8BlockWeights {
-                    qkv_w,
-                    proj_w,
-                    fc1_w,
-                    fc2_w,
+                    qkv_w: prepare(blk.qkv_w.device_ptr())?,
+                    proj_w: prepare(blk.proj_w.device_ptr())?,
+                    fc1_w: prepare(blk.fc1_w.device_ptr())?,
+                    fc2_w: prepare(blk.fc2_w.device_ptr())?,
                 });
             }
-            let merger_fc1_w = quantize_w(
-                merger.fc1_w.device_ptr(),
-                VIT_MERGER_HIDDEN_SIZE * VIT_MERGER_HIDDEN_SIZE,
-            )
-            .ok()?;
-            let merger_fc2_w = quantize_w(
-                merger.fc2_w.device_ptr(),
-                VIT_OUT_HIDDEN_SIZE * VIT_MERGER_HIDDEN_SIZE,
-            )
-            .ok()?;
-            let _ = backend.synchronize();
+            let merger_fc1_w = prepare(merger.fc1_w.device_ptr())?;
+            let merger_fc2_w = prepare(merger.fc2_w.device_ptr())?;
+            if let Err(error) = super::run_vit_fp8_uploads(
+                &uploads,
+                |&(ptrs, elems)| {
+                    Self::launch_bf16_to_fp8_raw(backend, (absmax_fn, quant_fn), stream, ptrs, elems)
+                },
+                || backend.synchronize_raw_stream(stream).map_err(Into::into),
+            ) {
+                tracing::warn!(%error, "vision FP8 conversion failed");
+                return None;
+            }
             tracing::info!(
                 blocks = fp8_blocks.len(),
-                "Item E: quantized 0.89 GB BF16 ViT linears to FP8 E4M3 (214 TFLOPS Blackwell Tensor Cores)"
+                arena = arena.is_some(),
+                first_block,
+                "prepared FP8 vision weights"
             );
             Some(VitFp8Pack {
                 lt,
+                first_block,
                 blocks: fp8_blocks,
                 merger_fc1_w,
                 merger_fc2_w,
+                _arena: arena,
             })
         }
 
@@ -2606,7 +2716,9 @@ mod cuda_vit {
             y_bf16: u64,
             dims: (i32, i32, i32),
         ) -> anyhow::Result<()> {
-            if let Some(fp8_fn) = self.kernels.v9.vit_gemm_fp8_tc_v34_sm120.as_ref() {
+            if super::use_vit_dynamic_fp8(self.fp8.as_ref().map(|p| p.first_block))
+                && let Some(fp8_fn) = self.kernels.v9.vit_gemm_fp8_tc_v34_sm120.as_ref()
+            {
                 return self.launch_vit_fp8_gemm(fp8_fn, stream, (w_bf16, x_bf16, y_bf16, 0), dims, 1);
             }
             self.cublas.bind_stream(stream)?;
@@ -2621,7 +2733,9 @@ mod cuda_vit {
             y_f32: u64,
             dims: (i32, i32, i32),
         ) -> anyhow::Result<()> {
-            if let Some(fp8_fn) = self.kernels.v9.vit_gemm_fp8_tc_v34_sm120.as_ref() {
+            if super::use_vit_dynamic_fp8(self.fp8.as_ref().map(|p| p.first_block))
+                && let Some(fp8_fn) = self.kernels.v9.vit_gemm_fp8_tc_v34_sm120.as_ref()
+            {
                 return self.launch_vit_fp8_gemm(fp8_fn, stream, (w_bf16, x_bf16, 0, y_f32), dims, 0);
             }
             self.cublas.gemm_bf16_f32(w_bf16, x_bf16, y_f32, dims)
@@ -2761,6 +2875,15 @@ mod cuda_vit {
             backend: &CudaBackend,
             max_patches: usize,
         ) -> anyhow::Result<()> {
+            self.prewarm_scratch_arena_with_input(backend, max_patches, None)
+        }
+
+        pub(crate) fn prewarm_scratch_arena_with_input(
+            &self,
+            backend: &CudaBackend,
+            max_patches: usize,
+            reserved: Option<PinnedHostBuffer>,
+        ) -> anyhow::Result<()> {
             if max_patches == 0 {
                 return Ok(());
             }
@@ -2771,8 +2894,14 @@ mod cuda_vit {
                 .map_err(|_| anyhow::anyhow!("VisionEncoderGpu scratch mutex poisoned"))?;
             let max_merged = max_patches.div_ceil(4).max(1);
             let act_elem_bytes = if self.using_v9_pure_bf16_kernels() { 2 } else { 4 };
-            let packed_bytes = max_patches * (VIT_PATCH_DIM * 4 + 256) + 64 * 1024;
+            let full_grid = backend.device_properties().sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+                && self.using_v9_pure_bf16_kernels();
+            let packed_bytes = super::vit_prewarm_bytes(max_patches, full_grid)
+                .context("vision scratch exceeds the maximum patch grid")?;
             let _ = ensure_device_buf(&mut scratch.d_packed_in, backend, packed_bytes)?;
+            super::take_vit_reservation(
+                &mut scratch.h_pinned_in, reserved, packed_bytes, PinnedHostBuffer::len,
+            );
             let _ = ensure_pinned_buf(&mut scratch.h_pinned_in, backend, packed_bytes)?;
             let _ = ensure_device_buf(
                 &mut scratch.d_norm,
@@ -3278,12 +3407,13 @@ mod cuda_vit {
                         )?;
                     }
 
-                    let qkv_fp8_ok = self
-                        .fp8
-                        .as_ref()
+                    let packed = self.fp8.as_ref().and_then(|p| {
+                        p.blocks.get(blk_idx.checked_sub(p.first_block)?)
+                    });
+                    let qkv_fp8_ok = packed
                         .map(|p| {
                             fp8_gemm_f32(
-                                &p.blocks[blk_idx].qkv_w,
+                                &p.qkv_w,
                                 d_norm_ptr,
                                 d_qkv_or_mlp_ptr,
                                 (VIT_QKV_DIM as i32, n_i32, VIT_HIDDEN_SIZE as i32),
@@ -3324,12 +3454,10 @@ mod cuda_vit {
                         (num_segs_i32, n_i32),
                     )?;
 
-                    let proj_fp8_ok = self
-                        .fp8
-                        .as_ref()
+                    let proj_fp8_ok = packed
                         .map(|p| {
                             fp8_gemm_bf16(
-                                &p.blocks[blk_idx].proj_w,
+                                &p.proj_w,
                                 d_attn_or_proj_ptr,
                                 d_bf16_ptr,
                                 (VIT_HIDDEN_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
@@ -3354,12 +3482,10 @@ mod cuda_vit {
                         (n_i32, VIT_HIDDEN_SIZE as i32),
                     )?;
 
-                    let fc1_fp8_ok = self
-                        .fp8
-                        .as_ref()
+                    let fc1_fp8_ok = packed
                         .map(|p| {
                             fp8_gemm_bf16(
-                                &p.blocks[blk_idx].fc1_w,
+                                &p.fc1_w,
                                 d_norm_ptr,
                                 d_bf16_ptr,
                                 (VIT_INTERMEDIATE_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
@@ -3384,12 +3510,10 @@ mod cuda_vit {
                         (n_i32, VIT_INTERMEDIATE_SIZE as i32),
                         true,
                     )?;
-                    let fc2_fp8_ok = self
-                        .fp8
-                        .as_ref()
+                    let fc2_fp8_ok = packed
                         .map(|p| {
                             fp8_gemm_bf16(
-                                &p.blocks[blk_idx].fc2_w,
+                                &p.fc2_w,
                                 d_bf16_ptr,
                                 d_attn_or_proj_ptr,
                                 (VIT_HIDDEN_SIZE as i32, n_i32, VIT_INTERMEDIATE_SIZE as i32),
@@ -3903,6 +4027,125 @@ mod tests {
     }
 
     #[test]
+    fn vit_fp8_arena_owns_each_original_matrix_and_scale_once_in_kernel_order() {
+        let slots = vit_fp8_slots(VIT_DEPTH).unwrap();
+        let specs = vit_tensor_specs()
+            .into_iter()
+            .filter(|s| {
+                s.name.ends_with(".weight")
+                    && (s.name.contains(".attn.")
+                        || s.name.contains(".mlp.")
+                        || s.name.contains(".merger.linear_fc"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slots.len(), 110);
+        assert_eq!(slots.len(), specs.len());
+        let mut end = 0;
+        for (slot, spec) in slots.iter().zip(&specs) {
+            assert_eq!(slot.elems, spec.num_elems, "{}", spec.name);
+            assert_eq!(slot.data, end);
+            assert_eq!(slot.data % 256, 0);
+            assert_eq!(slot.scale % 256, 0);
+            assert!(slot.data + slot.elems <= slot.scale);
+            assert!(slot.scale + size_of::<f32>() <= slot.end());
+            end = slot.end();
+        }
+        assert_eq!(end, specs.iter().map(|s| s.num_elems + 256).sum::<usize>());
+        for depth in [0, VIT_DEPTH + 1, usize::MAX] {
+            assert!(vit_fp8_slots(depth).is_none());
+        }
+    }
+
+    #[test]
+    fn vision_precision_preserves_sensitive_blocks_and_respects_opt_out() {
+        use qwen4_core::HardwareProfile;
+        let pro = HardwareProfile::rtx_pro_6000();
+        let start = first_vit_fp8_block(&pro);
+        assert_eq!(start, 3);
+        let slots = vit_fp8_slots(VIT_DEPTH - start).unwrap();
+        assert_eq!(slots.len(), (VIT_DEPTH - start) * 4 + 2);
+        assert!(!use_vit_dynamic_fp8(None));
+        assert!(!use_vit_dynamic_fp8(Some(start)));
+        for other in [HardwareProfile::rtx_5090(), HardwareProfile::gb10_spark()] {
+            assert_eq!(first_vit_fp8_block(&other), 0);
+            assert!(use_vit_dynamic_fp8(Some(0)));
+        }
+    }
+
+    #[test]
+    fn vit_fp8_arena_fallback_preserves_other_cards_and_fragmented_allocations() {
+        use qwen4_core::HardwareProfile;
+        let pro = HardwareProfile::rtx_pro_6000();
+        let bytes = vit_fp8_slots(VIT_DEPTH).unwrap().last().unwrap().end();
+        assert_eq!(reserve_vit_fp8_arena(&pro, bytes, Some), Some(bytes));
+        assert!(reserve_vit_fp8_arena::<usize>(&pro, bytes, |_| None).is_none());
+        for other in [HardwareProfile::rtx_5090(), HardwareProfile::gb10_spark()] {
+            assert!(reserve_vit_fp8_arena::<usize>(&other, bytes, |_| panic!()).is_none());
+        }
+    }
+
+    #[test]
+    fn vit_fp8_pack_never_publishes_after_a_failed_launch_or_failed_stream_wait() {
+        use std::cell::RefCell;
+        for fail_at in [None, Some(0), Some(1), Some(2)] {
+            for wait_ok in [true, false] {
+                let order = RefCell::new(Vec::new());
+                let done = run_vit_fp8_uploads(
+                    &[0, 1, 2],
+                    |&i| {
+                        order.borrow_mut().push(i);
+                        if Some(i) == fail_at { Err("kernel") } else { Ok(()) }
+                    },
+                    || {
+                        order.borrow_mut().push(99);
+                        if wait_ok { Ok(()) } else { Err("wait") }
+                    },
+                );
+                let mut expected = (0..=fail_at.unwrap_or(2)).collect::<Vec<_>>();
+                expected.push(99);
+                assert_eq!(order.into_inner(), expected);
+                assert_eq!(done, match (fail_at, wait_ok) {
+                    (Some(_), _) => Err("kernel"),
+                    (None, false) => Err("wait"),
+                    (None, true) => Ok(()),
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn vit_full_arena_includes_both_rotary_tables_and_all_aligned_offsets() {
+        assert_eq!(vit_prewarm_bytes(0, true), Some(0));
+        assert_eq!(vit_prewarm_bytes(usize::MAX, true), None);
+        assert_eq!(vit_prewarm_bytes(16_384, false), Some(104_923_136));
+        let reserved = vit_prewarm_bytes(16_384, true).unwrap();
+        assert_eq!(reserved, 105_447_680);
+        for count in [4, 64, 256, 4096, 8192, 16384] {
+            let maximum = vit_prewarm_bytes(count, true).unwrap();
+            for images in [1, count / 4] {
+                let packed = VitPackedInputLayout::compute(count, count / 4 + 1, images, false);
+                assert!(maximum >= packed.total_bytes);
+                assert!(reserved >= maximum);
+            }
+        }
+    }
+
+    #[test]
+    fn vit_input_accepts_only_complete_reservations_and_keeps_reusable_larger_buffers() {
+        let mut existing: Option<usize> = None;
+        take_vit_reservation(&mut existing, Some(7), 8, |b| *b);
+        assert_eq!(existing, None);
+        take_vit_reservation(&mut existing, Some(9), 8, |b| *b);
+        assert_eq!(existing, Some(9));
+        take_vit_reservation(&mut existing, Some(8), 8, |b| *b);
+        assert_eq!(existing, Some(9));
+        take_vit_reservation(&mut existing, None, 10, |b| *b);
+        assert_eq!(existing, Some(9));
+        take_vit_reservation(&mut existing, Some(10), 10, |b| *b);
+        assert_eq!(existing, Some(10));
+    }
+
+    #[test]
     fn smart_resize_preserves_aspect_ratio_and_factor_alignment() {
         let (h, w) = smart_resize(
             1080,
@@ -4412,8 +4655,8 @@ mod tests {
         expected_patches.extend_from_slice(&prep_b.patches_f32);
         let packed_patches = &staging[layout_with_pos.patches_offset
             ..layout_with_pos.patches_offset + layout_with_pos.patches_bytes];
-        for (i, chunk) in packed_patches.chunks_exact(4).enumerate() {
-            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in packed_patches.as_chunks::<4>().0.iter().enumerate() {
+            let v = f32::from_le_bytes(*chunk);
             assert_eq!(
                 v.to_bits(),
                 expected_patches[i].to_bits(),
@@ -4424,16 +4667,22 @@ mod tests {
         let packed_cu = &staging[layout_with_pos.cu_seqlens_offset
             ..layout_with_pos.cu_seqlens_offset + layout_with_pos.cu_seqlens_bytes];
         let got_cu: Vec<i32> = packed_cu
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes)
             .collect();
         assert_eq!(got_cu, cu_seqlens);
 
         let packed_grids = &staging[layout_with_pos.grid_thw_offset
             ..layout_with_pos.grid_thw_offset + layout_with_pos.grid_thw_bytes];
         let got_grids: Vec<i32> = packed_grids
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes)
             .collect();
         assert_eq!(
             got_grids,
@@ -4449,8 +4698,8 @@ mod tests {
 
         let packed_pos = &staging[layout_with_pos.pos_embed_offset
             ..layout_with_pos.pos_embed_offset + layout_with_pos.pos_embed_bytes];
-        for (i, chunk) in packed_pos.chunks_exact(4).enumerate() {
-            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in packed_pos.as_chunks::<4>().0.iter().enumerate() {
+            let v = f32::from_le_bytes(*chunk);
             assert_eq!(
                 v.to_bits(),
                 pos_embed[i].to_bits(),
@@ -4689,6 +4938,14 @@ mod tests {
         assert!(vit_fp8_gemm_shape_supported(2048, 64, 4608));
         assert!(!vit_fp8_gemm_shape_supported(3456, 20, 1152));
         assert!(!vit_fp8_gemm_shape_supported(0, 64, 1152));
+    }
+
+    #[test]
+    fn gpu_patch_storage_covers_rgb_temporal_channels_and_refuses_overflow() {
+        assert_eq!(device_patch_bytes(4, 4), Some(16 * 16 * 16 * 6 * 4));
+        assert_eq!(device_patch_bytes(0, 2), None);
+        assert_eq!(device_patch_bytes(usize::MAX, 2), None);
+        assert_eq!(device_patch_bytes(usize::MAX / 2, 1), None);
     }
 
     #[test]

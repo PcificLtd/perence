@@ -2,7 +2,7 @@
 use qwen4_core::HardwareProfile;
 
 use super::config_and_types::*;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 use super::scheduler::*;
 #[cfg(feature = "cuda")]
 use super::prefix_and_caches::*;
@@ -209,12 +209,72 @@ pub(crate) fn prefill_limit_for_decode_graph(
     planned
 }
 
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn checkpoint_tail_plan(
+    hw: &HardwareProfile,
+    job: &ConcurrentJob,
+    active_decode: usize,
+    start: usize,
+    split: Option<usize>,
+    static_split: Option<usize>,
+    mut warm: impl FnMut(u32, DualStreamSmMode) -> bool,
+) -> Option<DualStreamDispatchPlan> {
+    let end = split?;
+    let rows = end.checked_sub(start)?;
+    let prompt = job.input.prompt_tokens.len();
+    if hw.sm_count != qwen4_core::RTX_PRO_6000_SM_COUNT || hw.unified_memory
+        || !(1..=4).contains(&active_decode) || start == 0 || end >= prompt
+        || rows <= MAX_DECODE_BATCH || prompt - start > DUAL_STREAM_COMPUTE_BW_MIN_TOKENS
+        || static_split.is_some() || job.is_cancelled()
+        || job.ext.contract.is_some() || job.ext.tools_json.is_some()
+        || job.input.tool_hint.is_some() || job.input.json_schema.is_some()
+        || job.input.json_lookahead.is_some() || !job.input.images.is_empty()
+        || !resolve_static_prefix_policy(&job.ext).is_some_and(|(_, _, save)| save)
+    {
+        return None;
+    }
+    let (prefill_sms, mode) = [(112, DualStreamSmMode::HeavyMixed), (96, DualStreamSmMode::LightMixed)]
+        .into_iter().find(|&(target, mode)| warm(target, mode))?;
+    Some(DualStreamDispatchPlan {
+        mode,
+        use_dual_stream: true,
+        prefill_sms,
+        decode_sms: hw.sm_count as u32 - prefill_sms,
+        prefill_chunk_tokens: rows,
+        prefill_l2_streaming: true,
+        decode_l2_persist: true,
+    })
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn checkpoint_tail_owner<'a>(
+    bg: Option<&'a PendingBgPrefill>,
+    owner: &(u64, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    state: (usize, usize, usize, Option<usize>),
+    start: usize,
+    end: usize,
+) -> anyhow::Result<Option<&'a ConcurrentJob>> {
+    let Some(bg) = bg.filter(|bg| {
+        !bg.parked_in_slot && bg.cursor == start
+            && state == (bg.slot, start, bg.job.input.prompt_tokens.len(), Some(end))
+            && bg.job.job_id == owner.0 && std::sync::Arc::ptr_eq(&bg.job.stop_flag, &owner.1)
+    }) else {
+        anyhow::bail!("background checkpoint no longer belongs to the submitting request");
+    };
+    Ok((!bg.job.is_cancelled()).then_some(&bg.job))
+}
+
 pub const DUAL_STREAM_ACTIVATION_MIN_REMAINING: usize = 3072;
 
 pub(crate) const RTX5090_LONG_DECODE_SMS: u32 = 80;
 
 pub const PRO6000_DUAL_STREAM_ACTIVATION_MIN_REMAINING: usize = 1024;
 pub const PRO6000_MIN_DECODE_SMS: u32 = 60;
+const PRO6000_HANDOFF_ROWS: usize = 256;
+
+fn pro6000_resumed_prompt(sm_count: usize, active_decode: usize, prompt_len: usize, remaining: usize) -> bool {
+    sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT && (1..=4).contains(&active_decode) && remaining < prompt_len
+}
 
 pub fn plan_dual_stream_green_ctx_dispatch(
     sm_count: usize,
@@ -274,7 +334,12 @@ pub(crate) fn plan_green_ctx_chunk(
                 } else if prefill_remaining >= 4096 {
                     (DualStreamSmMode::HeavyMixed, 112, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 4096)
                 } else if prefill_remaining >= 2048 {
-                    (DualStreamSmMode::LightMixed, 96, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 2800)
+                    let limit = if sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT {
+                        (prefill_remaining - PRO6000_HANDOFF_ROWS).max(2800)
+                    } else {
+                        2800
+                    };
+                    (DualStreamSmMode::LightMixed, 96, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, limit)
                 } else {
                     let pf = if active_decode <= 2 { 96 } else { 80 };
                     (DualStreamSmMode::LightMixed, pf, DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 1536)
@@ -344,12 +409,13 @@ pub(crate) fn plan_green_ctx_chunk(
         };
     }
     let decode_sms = total_sms.saturating_sub(prefill_sms);
-    let cap = max_chunk.min(max_dual);
-    let chunk = if rtx5090 {
-        let handoff = if mode == DualStreamSmMode::MegaPrefillMixed { 64 } else { 256 };
+    let resumed = is_pro6000 && pro6000_resumed_prompt(sm_count, active_decode, prompt_len, prefill_remaining);
+    let cap = max_chunk.min(if resumed { 4096 } else { max_dual });
+    let chunk = if rtx5090 || resumed {
+        let handoff = if resumed || mode == DualStreamSmMode::MegaPrefillMixed { 64 } else { 256 };
         let chunk = prefill_remaining.saturating_sub(handoff).min(cap);
         let next = prefill_remaining - chunk;
-        if long_5090 && (handoff + 1..activation_min).contains(&next)
+        if (long_5090 || resumed) && (handoff + 1..activation_min).contains(&next)
             && prefill_remaining >= activation_min + DUAL_STREAM_COMPUTE_BW_MIN_TOKENS
         {
             prefill_remaining - activation_min
@@ -923,6 +989,7 @@ mod cuda_part {
     use super::*;
     use super::super::LiveQwen4Engine;
     use super::super::config_and_types::cuda_reexports::*;
+    use super::super::prefix_and_caches::cuda_reexports::session_prefix_for;
 
     use super::super::spec_and_grammar::cuda_reexports::*;
 
@@ -950,6 +1017,7 @@ mod cuda_part {
     use crate::qwen4_sampler::TokenSampler;
 
     pub(in crate::gpu_engine) struct InFlightDualPrefill {
+        checkpoint_owner: Option<(u64, Arc<std::sync::atomic::AtomicBool>)>,
         pub(in crate::gpu_engine) mode: super::DualStreamSmMode,
         pub(in crate::gpu_engine) target_prefill_sms: u32,
         decode_l2_bytes: usize,
@@ -1182,11 +1250,22 @@ mod cuda_part {
             self.sync_live_shm_l2_and_publish();
         }
 
+        fn rollback_checkpoint_tail(&mut self, target: u32, mode: DualStreamSmMode) {
+            if let Some(rt) = self.dual_stream_green_ctx.as_mut() {
+                let stream = rt.pair_for_target(target, mode).compute_stream_raw();
+                let _ = self.backend.synchronize_raw_stream(stream);
+                rt.in_flight = None;
+            }
+            self.bg_prefill = None;
+            self.live_single_prefix = None;
+            self.vram_state_clean_key = None;
+            qwen4_kernels::global_kernel_coverage().set_dual_stream_active(false);
+        }
+
         pub(in crate::gpu_engine) fn try_launch_dual_stream_bg_prefill_cuda(
             &mut self,
             slot: usize,
-            input: &GenerateInput,
-            ext: &GenerateRequestExt,
+            job: &ConcurrentJob,
             expected_cursor: usize,
             active_decode: usize,
             force_dflash2_prefill: bool,
@@ -1194,6 +1273,7 @@ mod cuda_part {
             if self.dual_stream_green_ctx.is_none() || self.dual_stream_prefill_in_flight() {
                 return None;
             }
+            let input = &job.input;
             let prompt_len = input.prompt_tokens.len();
             let remaining_est = prompt_len.saturating_sub(expected_cursor);
             let plan = super::plan_green_ctx_chunk(
@@ -1206,44 +1286,71 @@ mod cuda_part {
             );
             let is_pro6000 =
                 !self.hardware_profile.unified_memory && self.hardware_profile.sm_count >= 180;
-            if !plan.use_dual_stream
-                || (!is_pro6000 && remaining_est <= plan.prefill_chunk_tokens)
-                || (is_pro6000
-                    && remaining_est < super::PRO6000_DUAL_STREAM_ACTIVATION_MIN_REMAINING)
-            {
+            let tail = if !plan.use_dual_stream {
+                let cur = self.bg_prefill.as_ref()?;
+                if !self.use_cuda_graphs || !self.concurrent_graphs_env
+                    || (cur.slot, cur.start, cur.prompt_len) != (slot, expected_cursor, prompt_len)
+                {
+                    return None;
+                }
+                let bucket = super::concurrent_decode_graph_bucket(
+                    active_decode,
+                    self.wave3c.w4a4_prefill_min_b.saturating_sub(1),
+                    qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS,
+                )?;
+                let rt = self.dual_stream_green_ctx.as_mut()?;
+                Some(super::checkpoint_tail_plan(
+                    &self.hardware_profile, job, active_decode, cur.start,
+                    cur.checkpoint_split, cur.static_prefix_split,
+                    |target, mode| {
+                        let cache = rt.graph_cache_mut_for_target(target, mode);
+                        cache.decode_graphs.keys().any(|key| key.0 == bucket && !cache.graph_failures.is_disabled(key))
+                    },
+                ).filter(|p| p.prefill_chunk_tokens <= self.max_prefill_chunk)?)
+            } else if !is_pro6000 && remaining_est <= plan.prefill_chunk_tokens {
                 return None;
-            }
+            } else {
+                None
+            };
 
             let res: Result<Option<usize>> = (|| {
                 self.backend.make_current()?;
-                if expected_cursor == 0 || self.bg_prefill.as_ref().is_none_or(|c| c.slot != slot) {
-                    let _ = self.step_bg_prefill_chunk(
-                        slot,
-                        input,
-                        ext,
-                        0,
-                        0,
-                        force_dflash2_prefill,
-                    )?;
+                if needs_bg_prefill_init(
+                    self.bg_prefill.as_ref().map(|c| (c.slot, c.prompt_len, c.start)),
+                    slot,
+                    prompt_len,
+                    expected_cursor,
+                )? {
+                    self.with_prefill_stop(&job.stop_flag, |engine| {
+                        engine.step_bg_prefill_chunk(slot, input, &job.ext, 0, 0, force_dflash2_prefill)
+                    })?;
+                }
+                if job.is_cancelled() {
+                    return Ok(None);
                 }
                 let cur_ref = self
                     .bg_prefill
                     .as_ref()
                     .ok_or_else(|| anyhow!("missing background prefill cursor after init"))?;
                 let remaining = cur_ref.prompt_len.saturating_sub(cur_ref.start);
-                let plan = super::plan_green_ctx_chunk(
+                let plan = tail.unwrap_or_else(|| super::plan_green_ctx_chunk(
                     self.hardware_profile.sm_count,
                     self.hardware_profile.unified_memory,
                     active_decode,
                     cur_ref.prompt_len,
                     remaining,
                     self.max_prefill_chunk,
-                );
+                ));
                 if !plan.use_dual_stream {
                     return Ok(None);
                 }
-                let non_final_cap = if is_pro6000 && remaining > super::DUAL_STREAM_COMPUTE_BW_MIN_TOKENS + 256 {
-                    cur_ref.prompt_len.saturating_sub(256)
+                let non_final_cap = if is_pro6000
+                    && !super::pro6000_resumed_prompt(
+                        self.hardware_profile.sm_count, active_decode, cur_ref.prompt_len, remaining,
+                    )
+                    && remaining > super::DUAL_STREAM_COMPUTE_BW_MIN_TOKENS + super::PRO6000_HANDOFF_ROWS
+                {
+                    cur_ref.prompt_len.saturating_sub(super::PRO6000_HANDOFF_ROWS)
                 } else {
                     cur_ref.prompt_len
                 };
@@ -1268,9 +1375,9 @@ mod cuda_part {
                     .min(cur_ref.static_prefix_split.unwrap_or(usize::MAX));
                 let b = end.saturating_sub(cur_ref.start);
                 if end >= cur_ref.prompt_len
-                    || (b < super::DUAL_STREAM_COMPUTE_BW_MIN_TOKENS
+                    || (tail.is_none() && b < super::DUAL_STREAM_COMPUTE_BW_MIN_TOKENS
                         && (limit == plan.prefill_chunk_tokens || b < limit))
-                    || cur_ref.checkpoint_split == Some(end)
+                    || (cur_ref.checkpoint_split == Some(end)) != tail.is_some()
                     || cur_ref.static_prefix_split == Some(end)
                 {
                     return Ok(None);
@@ -1357,6 +1464,7 @@ mod cuda_part {
                         rt.prefill_done_event.record_on_raw(compute_stream)?;
                     }
                     rt.in_flight = Some(InFlightDualPrefill {
+                        checkpoint_owner: tail.map(|_| (job.job_id, Arc::clone(&job.stop_flag))),
                         mode: plan.mode,
                         target_prefill_sms: plan.prefill_sms,
                         decode_l2_bytes: 0,
@@ -1379,23 +1487,38 @@ mod cuda_part {
             match res {
                 Ok(Some(b)) => Some(Ok(b)),
                 Ok(None) => None,
-                Err(err) => Some(Err(err)),
+                Err(err) => {
+                    if let Some(plan) = tail {
+                        self.rollback_checkpoint_tail(plan.prefill_sms, plan.mode);
+                    }
+                    Some(Err(err))
+                }
             }
         }
 
-        pub(in crate::gpu_engine) fn poll_dual_stream_bg_prefill_cuda(&mut self, force_wait: bool) -> Result<Option<usize>> {
+        pub(in crate::gpu_engine) fn poll_dual_stream_bg_prefill_cuda(
+            &mut self, force_wait: bool, pending: Option<&PendingBgPrefill>,
+        ) -> Result<Option<usize>> {
             let ready = {
                 let Some(rt) = self.dual_stream_green_ctx.as_ref() else {
                     return Ok(None);
                 };
-                if rt.in_flight.is_none() {
+                let Some(flight) = rt.in_flight.as_ref() else {
                     return Ok(None);
-                }
-                if force_wait {
-                    rt.prefill_done_event.synchronize()?;
-                    true
+                };
+                let status = if force_wait {
+                    rt.prefill_done_event.synchronize().map(|()| true)
                 } else {
-                    rt.prefill_done_event.is_ready()?
+                    rt.prefill_done_event.is_ready()
+                };
+                match status {
+                    Ok(ready) => ready,
+                    Err(err) => {
+                        if flight.checkpoint_owner.is_some() {
+                            self.rollback_checkpoint_tail(flight.target_prefill_sms, flight.mode);
+                        }
+                        return Err(err.into());
+                    }
                 }
             };
             if !ready {
@@ -1418,27 +1541,41 @@ mod cuda_part {
             if let Some(ref cublas) = self.cublas {
                 let _ = cublas.set_stream(primary_stream);
             }
-            let prompt_len = self
-                .bg_prefill
-                .as_ref()
-                .map_or(in_flight.chunk_end, |c| c.prompt_len);
+            let mut cur = self.bg_prefill.take().ok_or_else(|| anyhow!("background prefill cursor missing"))?;
+            let checkpoint_job = if let Some(ref owner) = in_flight.checkpoint_owner {
+                let job = super::checkpoint_tail_owner(
+                    pending, owner, (cur.slot, cur.start, cur.prompt_len, cur.checkpoint_split),
+                    in_flight.chunk_start, in_flight.chunk_end,
+                )?;
+                cur.checkpoint_split = None;
+                job
+            } else {
+                None
+            };
             if in_flight.need_dflash2 {
                 self.dflash2_ingest_forward(
                     in_flight.chunk_start,
                     in_flight.chunk_tokens,
-                    prompt_len,
+                    cur.prompt_len,
                 )?;
+            }
+            if let Some(job) = checkpoint_job {
+                anyhow::ensure!(self.backend.raw_stream() == primary_stream, "wrong checkpoint stream");
+                let sp = session_prefix_for(&job.input, &job.ext).filter(|sp| sp.save)
+                    .ok_or_else(|| anyhow!("lost background session checkpoint policy"))?;
+                if !job.is_cancelled() {
+                    self.with_prefill_stop(&job.stop_flag, |engine| {
+                        engine.save_bg_session_checkpoint(&job.input, &sp, in_flight.chunk_end, cur.next_rope_pos);
+                    });
+                }
             }
 
             let elapsed_ms = in_flight.started_at.elapsed().as_secs_f32() * 1000.0;
-            if let Some(cur) = self.bg_prefill.as_mut() {
-                cur.t_prefill_us = cur
-                    .t_prefill_us
-                    .saturating_add((elapsed_ms * 1000.0) as u64);
-                cur.start = in_flight.chunk_end;
-                self.cur_pos = in_flight.chunk_end as i32;
-                self.next_rope_pos = cur.next_rope_pos;
-            }
+            cur.t_prefill_us = cur.t_prefill_us.saturating_add((elapsed_ms * 1000.0) as u64);
+            cur.start = in_flight.chunk_end;
+            self.cur_pos = in_flight.chunk_end as i32;
+            self.next_rope_pos = cur.next_rope_pos;
+            self.bg_prefill = Some(cur);
             self.live_shm_state.prefill_step_ms = elapsed_ms;
             if elapsed_ms > 0.05 {
                 self.live_shm_state.prefill_tok_per_s =

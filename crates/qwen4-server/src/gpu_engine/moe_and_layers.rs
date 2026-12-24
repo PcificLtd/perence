@@ -21,6 +21,25 @@ use super::spec_and_grammar::cuda_reexports::*;
 use super::qsa::*;
 use super::qsa::cuda_reexports::*;
 
+fn launch_gdn_conv_f32(
+    (conv, update): &(CudaFunction, Option<CudaFunction>),
+    [mut qkv, mut w, mut state, mut out]: [u64; 4],
+    mut rows: i32,
+    stream: *mut c_void,
+    use_pdl: bool,
+) -> Result<()> {
+    let grid = gdn_conv_f32_grid(rows, update.is_some());
+    let mut args = kernel_args![qkv, w, state, out, rows];
+    unsafe {
+        launch_pdl_if_supported(conv, grid, (256, 1, 1), 0, stream, use_pdl, &mut args)?;
+        if let Some(update) = update {
+            let mut args = kernel_args![qkv, state, rows];
+            launch_pdl_if_supported(update, (32, 1, 1), (256, 1, 1), 0, stream, use_pdl, &mut args)?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::gpu_engine) fn launch_v25(
     k: &Kernels,
     idx: usize,
@@ -219,7 +238,7 @@ pub(in crate::gpu_engine) fn dispatch_gdn_verify_multi_slot(
             p_okv, p_ogb, p_z, p_nw, p_out, p_out16, p_done, c_a, k_a, steps
         ];
         if ctx.sm_grid.sm_count >= 120
-            && let Some(c4_fn) = ctx.k.gdn_verify_deferred_replay_cluster4_rtx5090_sm120a.as_ref()
+            && let Some((replay, tiles)) = ctx.k.gdn_replay.as_ref()
         {
             if k_a <= super::CONCURRENT_SPEC_REPLAY_ROWS as i32 {
                 p_out_tbl = 0;
@@ -227,8 +246,8 @@ pub(in crate::gpu_engine) fn dispatch_gdn_verify_multi_slot(
             }
             unsafe {
                 launch_pdl_if_supported(
-                    c4_fn,
-                    (32, 4, c_u),
+                    replay,
+                    (32, *tiles, c_u),
                     (256, 1, 1),
                     0,
                     ctx.stream,
@@ -539,7 +558,7 @@ pub(in crate::gpu_engine) fn launch_dense_nvfp4_fp16x(
         }
         return Ok(true);
     }
-    if let Some(func) = ctx.k.gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a.as_ref()
+    if let Some((func, single_block)) = ctx.k.gemv_splitk.as_ref()
         && should_use_v36_tc_dense_splitk_cluster4(
             ctx.v17_gate(),
             ctx.use_sm120,
@@ -560,7 +579,7 @@ pub(in crate::gpu_engine) fn launch_dense_nvfp4_fp16x(
             (&mut k_arg as *mut i32).cast(),
             (&mut b_arg as *mut i32).cast(),
         ];
-        let (grid, block) = v36_tc_gemv_splitk_cluster4_launch(*n as usize);
+        let (grid, block) = tc_gemv_splitk_launch(*n as usize, *single_block);
         unsafe {
             launch_pdl_if_supported(func, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)?;
         }
@@ -1439,17 +1458,7 @@ pub(in crate::gpu_engine) fn launch_hc_mix(
     b: i32,
     hc_state: &mut HcPingPongState,
 ) -> Result<Option<u64>> {
-    let out = launch_hc_mix_at_inner(
-        ctx,
-        hc,
-        s,
-        s.hc_streams.device_ptr(),
-        b,
-        hc_state,
-        &[],
-        HcMixExtra::default(),
-    )?;
-    Ok(out.x_fp16)
+    launch_hc_mix_at(ctx, hc, s, s.hc_streams.device_ptr(), b, hc_state)
 }
 
 pub(in crate::gpu_engine) fn launch_hc_mix_with_quant(
@@ -1465,8 +1474,7 @@ pub(in crate::gpu_engine) fn launch_hc_mix_with_quant(
         ctx,
         hc,
         s,
-        s.hc_streams.device_ptr(),
-        b,
+        (s.hc_streams.device_ptr(), b),
         hc_state,
         quant_weights,
         extra,
@@ -1485,8 +1493,7 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at(
         ctx,
         hc,
         s,
-        hc_streams_src_ptr,
-        b,
+        (hc_streams_src_ptr, b),
         hc_state,
         &[],
         HcMixExtra::default(),
@@ -1494,12 +1501,11 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at(
     Ok(out.x_fp16)
 }
 
-pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
+fn launch_hc_mix_at_inner(
     ctx: &DenseCtx<'_>,
     hc: &HcWeightsGpu,
     s: &ScratchGpu,
-    hc_streams_src_ptr: u64,
-    b: i32,
+    (hc_streams_src_ptr, b): (u64, i32),
     hc_state: &mut HcPingPongState,
     quant_weights: &[&DenseWeight],
     extra: HcMixExtra,
@@ -2453,19 +2459,12 @@ pub(in crate::gpu_engine) fn launch_hc_inject_rmsnorm_v7(
             let DenseWeight::Bf16 { buf, .. } = inject else {
                 bail!("missing BF16 fused_hc_inject_rmsnorm_fp16 weight");
             };
-            let use_cluster4 = !ctx.unified_memory
-                && ctx.sm_count >= 120
-                && (1..=16).contains(&b)
-                && ctx.k.fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a.is_some();
-            let (fused_fn, grid, block) = if use_cluster4 {
-                (
-                    ctx.k
-                        .fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a
-                        .as_ref()
-                        .expect("checked above"),
-                    (16u32, b as u32, 1u32),
-                    (128u32, 1u32, 1u32),
-                )
+            let wide = ctx.k.hc_wide_inject.as_ref().filter(|_| {
+                !ctx.unified_memory && ctx.sm_count >= 120 && (1..=16).contains(&b)
+            });
+            let (fused_fn, grid, block) = if let Some(f) = wide {
+                let (grid, block) = hc_wide_inject_shape(b, ctx.k.hc_inject_single_block);
+                (f, grid, block)
             } else {
                 let Some(f) = ctx.k.fused_hc_inject_rmsnorm_fp16_bf16_sm120.as_ref() else {
                     bail!("missing BF16 fused_hc_inject_rmsnorm_fp16 kernel");
@@ -3587,7 +3586,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core_devpos(
     }
 
     if let Some(qsa) = qsa_sparse
-        && qsa.fp8_cache
         && let (Some(qsa_dec_fn), Some(reduce_fp16_fn)) = (
             k.full_attn_qsa_sparse_decode_devpos_v35_sm120.as_ref(),
             k.full_attn_splitkv_reduce_fp16_d256.as_ref(),
@@ -5051,8 +5049,8 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 Some(c) => (c.ssm_in_bank, c.ssm_out_bank, c.recording_verify),
                 None => (0, 0, false),
             };
-            let has_gdn_norm = k.gdn_rmsnorm_silu_gate_fp16_d128.is_some()
-                || k.gdn_rmsnorm_silu_gate_d128.is_some();
+            let has_gdn_norm = k.gdn_gate_f16.is_some()
+                || k.gdn_gate_f32.is_some();
             let gdn_oproj_nvfp4_ok = if let (
                 Some(lt),
                 DenseWeight::Nvfp4 {
@@ -5104,12 +5102,25 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 k.gdn_conv1d_silu_bf16_io_v34_sm120.is_some()
                     && k.gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120.is_some()
                     && k.gdn_recur_2warp_bf16ws_v34_sm120.is_some()
-                    && k.gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120.is_some(),
+                    && k.gdn_gate.is_some(),
                 gdn_oproj_nvfp4_ok,
             );
 
+            let gdn_tiles = || {
+                let cap = resolve_gdn_l2_subtile_max_b();
+                (
+                    gdn_prefill_subtile_slices_with_cap(b as usize, cap),
+                    v27_gdn_workspace_chunks16_with_cap(s.max_b, cap),
+                )
+            };
+            let deep_tiles = (gdn_bf16_deep && ctx.multi_slot.is_none()).then(gdn_tiles);
+            let conv_prep = k.gdn_conv_prep32.as_ref().filter(|_| {
+                k.gdn_recur32.is_some() && deep_tiles.as_ref().is_some_and(|(tiles, max)| {
+                    can_fuse_gdn_conv32(ctx.sm_grid.sm_count, tiles, *max)
+                })
+            });
             let mut p_qkv = s.qkv_buf.device_ptr();
-            if !conv_already_done && ctx.multi_slot.is_none() {
+            if !conv_already_done && ctx.multi_slot.is_none() && conv_prep.is_none() {
                 let mut p_cw = la.conv1d_w.device_ptr();
                 let mut p_cs = la.conv_state.device_ptr();
                 if gdn_bf16_deep
@@ -5132,48 +5143,17 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 } else if should_use_v9_gdn_conv_2d(
                     ctx.use_sm120,
                     b,
-                    k.gdn_conv1d_silu_prefill_2d_sm120.is_some()
-                        && k.gdn_conv1d_update_state_sm120.is_some(),
-                ) && let (Some(conv_2d_fn), Some(conv_upd_fn)) = (
-                    k.gdn_conv1d_silu_prefill_2d_sm120.as_ref(),
-                    k.gdn_conv1d_update_state_sm120.as_ref(),
-                ) {
-                    let mut p_qkv_out = s.hc_up.device_ptr();
-                    unsafe {
-                        let mut args_conv: [*mut c_void; 5] = [
-                            (&mut p_qkv as *mut u64).cast(),
-                            (&mut p_cw as *mut u64).cast(),
-                            (&mut p_cs as *mut u64).cast(),
-                            (&mut p_qkv_out as *mut u64).cast(),
-                            (&mut b_arg as *mut i32).cast(),
-                        ];
-                        launch_pdl_if_supported(
-                            conv_2d_fn,
-                            (32, b as u32, 1),
-                            (256, 1, 1),
-                            0,
-                            stream,
-                            ctx.use_pdl,
-                            &mut args_conv,
-                        )?;
-                    }
-                    unsafe {
-                        let mut args_upd: [*mut c_void; 3] = [
-                            (&mut p_qkv as *mut u64).cast(),
-                            (&mut p_cs as *mut u64).cast(),
-                            (&mut b_arg as *mut i32).cast(),
-                        ];
-                        launch_pdl_if_supported(
-                            conv_upd_fn,
-                            (32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            stream,
-                            ctx.use_pdl,
-                            &mut args_upd,
-                        )?;
-                    }
-                    p_qkv = p_qkv_out;
+                    k.gdn_conv_f32.is_some(),
+                ) && let Some(conv) = k.gdn_conv_f32.as_ref() {
+                    let out = s.hc_up.device_ptr();
+                    launch_gdn_conv_f32(
+                        conv,
+                        [p_qkv, p_cw, p_cs, out],
+                        b_arg,
+                        stream,
+                        ctx.use_pdl,
+                    )?;
+                    p_qkv = out;
                 } else {
                     unsafe {
                         let mut args_conv: [*mut c_void; 4] = [
@@ -5209,73 +5189,24 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                                         mut b_n: i32|
              -> Result<Option<u64>> {
                 let mut p_raw = p_raw_out;
-                if can_use_gdn_rmsnorm_silu_gate_fp16(
-                    ctx.use_sm120,
-                    b,
-                    k.gdn_rmsnorm_silu_gate_fp16_d128.is_some(),
-                ) && let Some(ref norm_fp16_fn) = k.gdn_rmsnorm_silu_gate_fp16_d128
+                let half = can_use_gdn_rmsnorm_silu_gate_fp16(ctx.use_sm120, b, k.gdn_gate_f16.is_some());
+                if let Some((norm_fn, warps)) = &k.gdn_gate_f16
+                    && (half || k.gdn_gate_f32.is_none())
                 {
-                    let mut p_out_fp16 = s.x_bf16_tmp.device_ptr();
+                    let (grid, block) = gdn_half_gate_grid(*warps, b as u32);
+                    let output = half.then(|| s.x_bf16_tmp.device_ptr());
+                    let mut p_half = output.unwrap_or_default();
+                    let mut args = kernel_args![p_raw, p_z_arg, p_nw_arg, p_out_arg, p_half, b_n];
                     unsafe {
-                        let mut args_norm: [*mut c_void; 6] = [
-                            (&mut p_raw as *mut u64).cast(),
-                            (&mut p_z_arg as *mut u64).cast(),
-                            (&mut p_nw_arg as *mut u64).cast(),
-                            (&mut p_out_arg as *mut u64).cast(),
-                            (&mut p_out_fp16 as *mut u64).cast(),
-                            (&mut b_n as *mut i32).cast(),
-                        ];
-                        launch_pdl_if_supported(
-                            norm_fp16_fn,
-                            (32, b as u32, 1),
-                            (32, 1, 1),
-                            0,
-                            stream,
-                            ctx.use_pdl,
-                            &mut args_norm,
-                        )?;
+                        launch_pdl_if_supported(norm_fn, grid, block, 0, stream, ctx.use_pdl, &mut args)?;
                     }
-                    return Ok(Some(s.x_bf16_tmp.device_ptr()));
+                    return Ok(output);
                 }
-                if let Some(ref norm_fn) = k.gdn_rmsnorm_silu_gate_d128 {
+                if let Some((norm_fn, warps)) = &k.gdn_gate_f32 {
+                    let (grid, block) = gdn_gate_rows(*warps, b as u32);
+                    let mut args = kernel_args![p_raw, p_z_arg, p_nw_arg, p_out_arg, b_n];
                     unsafe {
-                        let mut args_norm: [*mut c_void; 5] = [
-                            (&mut p_raw as *mut u64).cast(),
-                            (&mut p_z_arg as *mut u64).cast(),
-                            (&mut p_nw_arg as *mut u64).cast(),
-                            (&mut p_out_arg as *mut u64).cast(),
-                            (&mut b_n as *mut i32).cast(),
-                        ];
-                        launch_pdl_if_supported(
-                            norm_fn,
-                            (32, b as u32, 1),
-                            (32, 1, 1),
-                            0,
-                            stream,
-                            ctx.use_pdl,
-                            &mut args_norm,
-                        )?;
-                    }
-                } else if let Some(ref norm_fp16_fn) = k.gdn_rmsnorm_silu_gate_fp16_d128 {
-                    let mut p_out_fp16 = 0u64;
-                    unsafe {
-                        let mut args_norm: [*mut c_void; 6] = [
-                            (&mut p_raw as *mut u64).cast(),
-                            (&mut p_z_arg as *mut u64).cast(),
-                            (&mut p_nw_arg as *mut u64).cast(),
-                            (&mut p_out_arg as *mut u64).cast(),
-                            (&mut p_out_fp16 as *mut u64).cast(),
-                            (&mut b_n as *mut i32).cast(),
-                        ];
-                        launch_pdl_if_supported(
-                            norm_fp16_fn,
-                            (32, b as u32, 1),
-                            (32, 1, 1),
-                            0,
-                            stream,
-                            ctx.use_pdl,
-                            &mut args_norm,
-                        )?;
+                        launch_pdl_if_supported(norm_fn, grid, block, 0, stream, ctx.use_pdl, &mut args)?;
                     }
                 }
                 Ok(None)
@@ -5291,7 +5222,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 ssm_ptr_table,
                 conv_ptr_table,
                 conv_tickets,
-                count,
                 slices,
             }) = ctx.multi_slot
             {
@@ -5300,7 +5230,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 }
                 let mut p_cw = la.conv1d_w.device_ptr();
                 if decode_c > 0 {
-                    let Some(ms_fn) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
+                    let Some((ms_fn, column_tiles)) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
                         bail!("mixed short GDN requires gdn_decode_multi_slot_v13_sm120");
                     };
                     let mut p_ssm_tbl = ssm_ptr_table;
@@ -5323,7 +5253,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         ];
                         launch_pdl_if_supported(
                             ms_fn,
-                            (32, 8, decode_c as u32),
+                            (32, *column_tiles, decode_c as u32),
                             (128, 1, 1),
                             0,
                             stream,
@@ -5332,44 +5262,23 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         )?;
                     }
                 }
-                for sl in &slices[..count] {
+                for sl in slices {
                     if sl.len == 0 {
                         continue;
                     }
                     let mut p_qkv_s = s.qkv_buf.device_ptr() + (sl.row_offset * 8192 * 4) as u64;
                     let mut p_cs_s = sl.conv_ptr;
                     let mut sb_arg = sl.len as i32;
-                    if let (Some(conv_2d_fn), Some(conv_upd_fn)) = (
-                        k.gdn_conv1d_silu_prefill_2d_sm120.as_ref(),
-                        k.gdn_conv1d_update_state_sm120.as_ref(),
-                    ) {
-                        let mut p_qkv_out_s = s.hc_up.device_ptr() + (sl.row_offset * 8192 * 4) as u64;
-                        unsafe {
-                            let mut args_conv =
-                                kernel_args![p_qkv_s, p_cw, p_cs_s, p_qkv_out_s, sb_arg];
-                            launch_pdl_if_supported(
-                                conv_2d_fn,
-                                (32, sl.len as u32, 1),
-                                (256, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args_conv,
-                            )?;
-                        }
-                        unsafe {
-                            let mut args_upd = kernel_args![p_qkv_s, p_cs_s, sb_arg];
-                            launch_pdl_if_supported(
-                                conv_upd_fn,
-                                (32, 1, 1),
-                                (256, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args_upd,
-                            )?;
-                        }
-                        p_qkv_s = p_qkv_out_s;
+                    if let Some(conv) = k.gdn_conv_f32.as_ref() {
+                        let out = s.hc_up.device_ptr() + (sl.row_offset * 8192 * 4) as u64;
+                        launch_gdn_conv_f32(
+                            conv,
+                            [p_qkv_s, p_cw, p_cs_s, out],
+                            sb_arg,
+                            stream,
+                            ctx.use_pdl,
+                        )?;
+                        p_qkv_s = out;
                     } else {
                         unsafe {
                             let mut args_conv = kernel_args![p_qkv_s, p_cw, p_cs_s, sb_arg];
@@ -5450,7 +5359,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 } else {
                     k.gdn_decode_multi_slot_v13_sm120.as_ref()
                 };
-                let Some(ms_fn) = ms_fn_opt else {
+                let Some((ms_fn, column_tiles)) = ms_fn_opt else {
                     bail!("mixed GDN requires gdn_decode_multi_slot kernel");
                 };
                 if !has_gdn_norm {
@@ -5477,7 +5386,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     ];
                     launch_pdl_if_supported(
                         ms_fn,
-                        (32, 8, decode_c as u32),
+                        (32, *column_tiles, decode_c as u32),
                         (128, 1, 1),
                         0,
                         stream,
@@ -5580,46 +5489,17 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     if should_use_v9_gdn_conv_2d(
                         ctx.use_sm120,
                         p_rows,
-                        k.gdn_conv1d_silu_prefill_2d_sm120.is_some()
-                            && k.gdn_conv1d_update_state_sm120.is_some(),
-                    ) && let (Some(conv_2d_fn), Some(conv_upd_fn)) = (
-                        k.gdn_conv1d_silu_prefill_2d_sm120.as_ref(),
-                        k.gdn_conv1d_update_state_sm120.as_ref(),
-                    ) {
-                        let mut p_qkv_out = s.hc_up.device_ptr();
-                        unsafe {
-                            let mut args_conv: [*mut c_void; 5] = [
-                                (&mut p_qkv_p as *mut u64).cast(),
-                                (&mut p_cw as *mut u64).cast(),
-                                (&mut p_cs as *mut u64).cast(),
-                                (&mut p_qkv_out as *mut u64).cast(),
-                                (&mut pb_arg as *mut i32).cast(),
-                            ];
-                            launch_pdl_if_supported(
-                                conv_2d_fn,
-                                (32, p_rows as u32, 1),
-                                (256, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args_conv,
-                            )?;
-                            let mut args_upd: [*mut c_void; 3] = [
-                                (&mut p_qkv_p as *mut u64).cast(),
-                                (&mut p_cs as *mut u64).cast(),
-                                (&mut pb_arg as *mut i32).cast(),
-                            ];
-                            launch_pdl_if_supported(
-                                conv_upd_fn,
-                                (32, 1, 1),
-                                (256, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args_upd,
-                            )?;
-                        }
-                        p_qkv_p = p_qkv_out;
+                        k.gdn_conv_f32.is_some(),
+                    ) && let Some(conv) = k.gdn_conv_f32.as_ref() {
+                        let out = s.hc_up.device_ptr();
+                        launch_gdn_conv_f32(
+                            conv,
+                            [p_qkv_p, p_cw, p_cs, out],
+                            pb_arg,
+                            stream,
+                            ctx.use_pdl,
+                        )?;
+                        p_qkv_p = out;
                     } else {
                         unsafe {
                             let mut args_conv: [*mut c_void; 4] = [
@@ -5701,7 +5581,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 conv_tickets,
             }) = ctx.multi_slot
             {
-                let Some(ms_fn) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
+                let Some((ms_fn, column_tiles)) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
                     bail!("multi-slot decode requires gdn_decode_multi_slot_v13_sm120");
                 };
                 if !has_gdn_norm {
@@ -5727,7 +5607,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     ];
                     launch_pdl_if_supported(
                         ms_fn,
-                        (32, 8, b as u32),
+                        (32, *column_tiles, b as u32),
                         (128, 1, 1),
                         0,
                         stream,
@@ -5744,10 +5624,8 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 let mut p_wm = s.v27_ws_mqk.device_ptr();
                 let (qkv_row_bytes, z_row_bytes, out_row_bytes) =
                     gdn_prefill_subtile_row_bytes(gdn_bf16_deep);
-                for (sl_off, sl_b) in gdn_prefill_subtile_slices_with_cap(
-                    b as usize,
-                    resolve_gdn_l2_subtile_max_b(),
-                ) {
+                let (tiles, max_chunks16) = deep_tiles.unwrap_or_else(gdn_tiles);
+                for (sl_off, sl_b) in tiles {
                     let mut sl_b_arg = sl_b as i32;
                     let mut num_chunks = sl_b.div_ceil(V27_GDN_CHUNK) as i32;
                     let mut p_qkv_sl = p_qkv + (sl_off * qkv_row_bytes) as u64;
@@ -5755,46 +5633,44 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     let mut p_b_sl = p_b + (sl_off * 32 * 4) as u64;
                     let mut p_z_sl = p_z + (sl_off * z_row_bytes) as u64;
                     let mut p_out_sl = p_out + (sl_off * out_row_bytes) as u64;
-                    let max_chunks16 = v27_gdn_workspace_chunks16_with_cap(
-                        s.max_b,
-                        resolve_gdn_l2_subtile_max_b(),
-                    );
-                    if gdn_bf16_deep
-                        && should_use_gdn_chunk32_v36(
-                            ctx.use_sm120,
-                            ctx.sm_grid.sm_count,
-                            sl_b,
-                            max_chunks16,
-                            k.gdn_prefill_tc_chunk32_prep_bf16ws_v36_sm120.is_some()
-                                && k.gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120.is_some(),
-                        )
-                    {
-                        let prep32_fn = k
-                            .gdn_prefill_tc_chunk32_prep_bf16ws_v36_sm120
-                            .as_ref()
-                            .expect("checked above");
-                        let recur32_fn = k
-                            .gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120
-                            .as_ref()
-                            .expect("checked above");
+                    let legacy_prep = k.gdn_prefill_tc_chunk32_prep_bf16ws_v36_sm120.as_ref();
+                    if conv_prep.is_some() || (gdn_bf16_deep && should_use_gdn_chunk32_v36(
+                        ctx.use_sm120,
+                        ctx.sm_grid.sm_count,
+                        sl_b,
+                        max_chunks16,
+                        legacy_prep.is_some() && k.gdn_recur32.is_some(),
+                    )) {
+                        let (recur32_fn, r32_dims) = k.gdn_recur32.as_ref().expect("checked above");
                         let mut num_chunks32 = sl_b.div_ceil(32) as i32;
-                        unsafe {
+                        if let Some(prep) = conv_prep {
+                            let mut p_cw = la.conv1d_w.device_ptr();
+                            let mut p_cs = la.conv_state.device_ptr();
+                            let mut p_values = s.hc_up.device_ptr() + (sl_off * qkv_row_bytes) as u64;
+                            let mut args_prep = kernel_args![
+                                p_qkv_sl, p_cw, p_cs, p_values, p_a_sl, p_b_sl, p_alog, p_dt,
+                                p_wq, p_wk, p_wg, p_ws, p_wm, sl_b_arg, num_chunks32
+                            ];
+                            unsafe {
+                                launch_pdl_if_supported(
+                                    prep, (num_chunks32 as u32, 32, 1), (256, 1, 1),
+                                    0, stream, ctx.use_pdl, &mut args_prep,
+                                )?;
+                            }
+                            p_qkv_sl = p_values;
+                        } else {
                             let mut args_prep = kernel_args![
                                 p_qkv_sl, p_a_sl, p_b_sl, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws,
                                 p_wm, sl_b_arg, num_chunks32
                             ];
-                            launch_pdl_if_supported(
-                                prep32_fn,
-                                gdn_prep_chunk32_grid(num_chunks32),
-                                (128, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args_prep,
-                            )?;
+                            unsafe {
+                                launch_pdl_if_supported(
+                                    legacy_prep.expect("checked above"), gdn_prep_chunk32_grid(num_chunks32),
+                                    (128, 1, 1), 0, stream, ctx.use_pdl, &mut args_prep,
+                                )?;
+                            }
                         }
                         let mut p_raw_nw = 0u64;
-                        let r32_dims = gdn_recur_2warp_splitk_chunk32_dims();
                         unsafe {
                             let mut args_rec = kernel_args![
                                 p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_raw_nw, p_ssm,
@@ -5880,11 +5756,11 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 ctx.use_sm120,
                 b,
                 recording_verify,
-                k.gdn_prefill_wy_chunk64_prep_sm120.is_some()
+                k.wy_prep.is_some()
                     && k.gdn_prefill_wy_chunk64_recur_out_sm120.is_some(),
             ) && has_gdn_norm
-                && let (Some(wy_prep_fn), Some(wy_recur_fn)) = (
-                    k.gdn_prefill_wy_chunk64_prep_sm120.as_ref(),
+                && let (Some((wy_prep_fn, threads)), Some(wy_recur_fn)) = (
+                    k.wy_prep.as_ref(),
                     k.gdn_prefill_wy_chunk64_recur_out_sm120.as_ref(),
                 ) {
                 let mut num_chunks = (b as usize).div_ceil(64) as i32;
@@ -5911,7 +5787,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     launch_pdl_if_supported(
                         wy_prep_fn,
                         (num_chunks as u32, 32, 1),
-                        (128, 1, 1),
+                        (*threads, 1, 1),
                         0,
                         stream,
                         ctx.use_pdl,
@@ -6126,7 +6002,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 if gdn_z_is_bf16
                     && gdn_bf16_deep
                     && let (
-                        Some(norm_q_fn),
+                        Some((norm_q_fn, warps)),
                         Some(lt),
                         DenseWeight::Nvfp4 {
                             w: wbuf,
@@ -6138,7 +6014,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                             ..
                         },
                     ) = (
-                        k.gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120.as_ref(),
+                        k.gdn_gate.as_ref(),
                         ctx.cublaslt_nvfp4,
                         &la.out_proj,
                     )
@@ -6180,10 +6056,11 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                             let mut args = kernel_args![
                                 p_raw, p_z_bf16, p_norm_w, p_packed, p_swz, act_ts, b_arg, m_pad
                             ];
+                            let (grid, block) = gdn_gate_grid(*warps, b_gemm as usize);
                             launch_pdl_if_supported(
                                 norm_q_fn,
-                                (32, m_scales_padded as u32, 1),
-                                (32, 1, 1),
+                                grid,
+                                block,
                                 0,
                                 stream,
                                 ctx.use_pdl,
@@ -6263,6 +6140,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 attn_out_fp16 = dispatch_paged_attn_verify_multi_slot(ctx, fa, s, v, b)?;
             } else if let Some(MultiSlotLayer::BatchedPrefillAttn {
                 decode_c,
+                scatter,
                 k_pages,
                 v_pages,
                 k_scales,
@@ -6270,7 +6148,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 page_tables,
                 seq_lens,
                 max_pages_per_seq,
-                count,
                 slices,
             }) = ctx.multi_slot
             {
@@ -6292,7 +6169,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 };
                 let kv_row = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
                 let scale_row = qwen4_core::NUM_KV_HEADS * 4;
-                for sl in &slices[..count] {
+                for (i, sl) in slices.iter().enumerate() {
                     if sl.len == 0 {
                         continue;
                     }
@@ -6309,6 +6186,9 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         sl.len as i32,
                         0,
                     )?;
+                    if super::prefill::launch_short_prefill_scatter(ctx, scatter, i, sl.len)? {
+                        continue;
+                    }
                     let copies = kv_page_copy_plan(&sl.page_table[..sl.num_pages], sl.len);
                     for cp in &copies {
                         for (src_ptr, dst_ptr, row_bytes) in [
@@ -6792,17 +6672,13 @@ pub(in crate::gpu_engine) fn launch_v18_router_shared_gu(
     let mut n_sh = *gn;
     let mut k_arg = *gk;
     let mut b_arg = b;
-    let (grid, block) = v18_router_shared_gu_launch(n_sh as usize);
-    let (launch_fn, launch_grid) = if ctx.sm_grid.sm_count >= 120
+    let (launch_fn, (launch_grid, block)) = if ctx.sm_grid.sm_count >= 120
         && (k_arg & 255) == 0
-        && let Some(c4_fn) = ctx
-            .k
-            .fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a
-            .as_ref()
+        && let Some((splitk, single_block)) = ctx.k.router_shared_gu_splitk.as_ref()
     {
-        (c4_fn, (grid.0 * 4, 1, 1))
+        (splitk, v18_router_shared_gu_splitk_launch(n_sh as usize, *single_block))
     } else {
-        (func, grid)
+        (func, v18_router_shared_gu_launch(n_sh as usize))
     };
     unsafe {
         let mut args: [*mut c_void; 16] = [
@@ -6960,7 +6836,7 @@ pub(in crate::gpu_engine) fn launch_v19_moe_down_atomic(
     let mut p_ent = em.group_entries;
     let mut p_out = out;
     let (v19_grid, block) = v19_moe_down_atomic_launch(b as usize);
-    let grid = (32, v19_grid.1, 1);
+    let grid = (ctx.k.moe_down_grid_x, v19_grid.1, 1);
     unsafe {
         let mut args: [*mut c_void; 10] = [
             (&mut p_du8 as *mut u64).cast(),
@@ -7076,6 +6952,15 @@ fn dispatch_rtx5090_grouped_fp16(ctx: &DenseCtx<'_>, moe: &MoeGpu, s: &ScratchGp
     Ok(())
 }
 
+fn prefill_moe_tiles(ctx: &DenseCtx<'_>, b: i32) -> Option<V34MoeTiles> {
+    v34_moe_tiles(
+        b,
+        (ctx.v30.moe_m16, ctx.k.has_v34_moe_m16()),
+        (ctx.v31_moe_m64, ctx.k.has_v34_tma_moe()),
+        ctx.k.pro6000_moe_plan,
+    )
+}
+
 pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
     ctx: &DenseCtx<'_>,
     moe: &MoeGpu,
@@ -7091,119 +6976,44 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
         bail!("W4A4 MoE prefill needs `moe_group_experts_sm120` and `moe_reduce_8slots_shared_sm120`");
     };
     let rows = b as usize;
-    let m64 = should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v34_tma_moe());
-    if m64 && k.has_v34_tma_moe() {
-        let mut p_xpk = if hc_routed_nvfp4_ready {
-            ctx.act_nvfp4_packed
+    if let Some(tiles) = prefill_moe_tiles(ctx, b) {
+        let short_down = tiles == V34MoeTiles::M16;
+        let short_gate = tiles != V34MoeTiles::M64;
+        let dual = !short_down && k.pro6000_moe_plan;
+        let plan = if short_down {
+            k.moe_w4a4_group_and_plan_m16_v34_sm120.as_ref()
         } else {
-            launch_v26_quantize_rows(
-                ctx,
-                (s.x_in.device_ptr(), 0),
-                (s.v26_x_packed.device_ptr(), s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr()),
-                rows,
-                HIDDEN_SIZE,
-            )?;
-            s.v26_x_packed.device_ptr()
+            k.v34[V34_MOE_GROUP_AND_PLAN].as_ref()
         };
-        let mut p_ids = s.topk_ids.device_ptr();
-        let mut p_cnt = s.expert_counts.device_ptr();
-        let mut p_off = s.expert_offsets.device_ptr();
-        let mut p_srt = s.sorted_tok_slot.device_ptr();
-        let mut p_act = s.active_experts.device_ptr();
-        let mut p_tiles = s.v26_tile_offsets.device_ptr();
-        let mut b_arg = b;
-        launch_v34(
-            k,
-            V34_MOE_GROUP_AND_PLAN,
-            ((1, 1, 1), (256, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, p_tiles, b_arg],
-        )?;
-        let gate_up_ctas = v34_tma_moe_gate_up_grid(ctx.sm_grid.sm_count, b);
-        let down_ctas = v34_tma_moe_grid(ctx.sm_grid.sm_count, b);
-        let mut p_gu8 = moe.gate_u8.device_ptr();
-        let mut p_gsc = moe.gate_sc.device_ptr();
-        let mut p_gts = moe.gate_ts.device_ptr();
-        let mut p_uu8 = moe.up_u8.device_ptr();
-        let mut p_usc = moe.up_sc.device_ptr();
-        let mut p_uts = moe.up_ts.device_ptr();
-        let mut p_xsc = s.v26_x_scales.device_ptr();
-        let mut p_xgs = s.v26_x_gs.device_ptr();
-        let mut p_mpk = s.v26_mid_packed.device_ptr();
-        let mut p_msc = s.v26_mid_scales.device_ptr();
-        let mut p_mgs = s.v26_mid_gs.device_ptr();
-        let (mut p_sho, mut p_shg) = v34_tma_moe_seed_ptrs(
-            block_out_pre_seeded,
-            s.sh_out.device_ptr(),
-            s.sh_gate_scalar.device_ptr(),
-        );
-        let mut p_out = s.block_out.device_ptr();
-        launch_v34(
-            k,
-            V34_MOE_TMA_GATE_UP_QUANT,
-            ((gate_up_ctas, 1, 1), (256, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![
-                p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_tiles, p_srt, p_xpk,
-                p_xsc, p_xgs, p_mpk, p_msc, p_mgs, p_sho, p_shg, p_out, b_arg
-            ],
-        )?;
-        let mut p_du8 = moe.down_u8.device_ptr();
-        let mut p_dsc = moe.down_sc.device_ptr();
-        let mut p_dts = moe.down_ts.device_ptr();
-        let mut p_w = s.topk_weights.device_ptr();
-        let wide_l2_down_fn = if ctx.sm_grid.sm_count >= 120 {
-            if super::wide_l2_moe_down_use_1strip(b, ctx.l2_cache_bytes) {
-                k.moe_w4a4_tma_down_reduce_rtx5090_sm120a.as_ref()
+        let gate = if short_gate {
+            k.moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120.as_ref()
+        } else {
+            k.v34[V34_MOE_TMA_GATE_UP_QUANT].as_ref()
+        };
+        let down = if short_down {
+            k.moe_w4a4_tma_down_reduce_m16_v34_sm120.as_ref()
+        } else {
+            let wide = if ctx.sm_grid.sm_count < 120 {
+                None
             } else {
-                k.moe_w4a4_tma_down_reduce_2strip_rtx5090_sm120a
-                    .as_ref()
-                    .or(k.moe_w4a4_tma_down_reduce_rtx5090_sm120a.as_ref())
-            }
-        } else {
-            None
+                let one = k.moe_w4a4_tma_down_reduce_rtx5090_sm120a.as_ref();
+                let two = k.moe_w4a4_tma_down_reduce_2strip_rtx5090_sm120a.as_ref();
+                match super::v34_moe_down_strips(b, ctx.l2_cache_bytes, dual) {
+                    4 => k.moe_w4a4_tma_down_reduce_4strip_pro6000_sm120a.as_ref().or(two).or(one),
+                    2 => two.or(one),
+                    _ => one,
+                }
+            };
+            wide.or(k.v34[V34_MOE_TMA_DOWN_REDUCE].as_ref())
         };
-        if let Some(down_5090_fn) = wide_l2_down_fn {
-            unsafe {
-                let mut args = kernel_args![
-                    p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc,
-                    p_mgs, p_out
-                ];
-                launch_pdl_if_supported(
-                    down_5090_fn,
-                    (down_ctas, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    ctx.stream,
-                    ctx.use_pdl,
-                    &mut args,
-                )?;
-            }
-        } else {
-            launch_v34(
-                k,
-                V34_MOE_TMA_DOWN_REDUCE,
-                ((down_ctas, 1, 1), (256, 1, 1)),
-                ctx.stream,
-                ctx.use_pdl,
-                &mut kernel_args![
-                    p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc,
-                    p_mgs, p_out
-                ],
-            )?;
-        }
-        return Ok(());
-    }
-    if !m64
-        && should_use_v34_moe_m16(ctx.v30.moe_m16, b, k.has_v34_moe_m16())
-        && let (Some(plan_fn), Some(gu_fn), Some(dn_fn)) = (
-            k.moe_w4a4_group_and_plan_m16_v34_sm120.as_ref(),
-            k.moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120.as_ref(),
-            k.moe_w4a4_tma_down_reduce_m16_v34_sm120.as_ref(),
-        )
-    {
+        let (Some(plan), Some(gate), Some(down)) = (plan, gate, down) else {
+            bail!("incomplete V34 expert kernels for {tiles:?}");
+        };
+        let launch = |func: &CudaFunction, blocks: u32, threads: u32, args: &mut [*mut c_void]| unsafe {
+            launch_pdl_if_supported(
+                func, (blocks, 1, 1), (threads, 1, 1), 0, ctx.stream, ctx.use_pdl, args,
+            )
+        };
         let mut p_xpk = if hc_routed_nvfp4_ready {
             ctx.act_nvfp4_packed
         } else {
@@ -7223,18 +7033,12 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
         let mut p_act = s.active_experts.device_ptr();
         let mut p_tiles = s.v26_tile_offsets.device_ptr();
         let mut b_arg = b;
-        unsafe {
-            let mut args = kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, p_tiles, b_arg];
-            launch_pdl_if_supported(
-                plan_fn,
-                (1, 1, 1),
-                (256, 1, 1),
-                0,
-                ctx.stream,
-                ctx.use_pdl,
-                &mut args,
-            )?;
-        }
+        let plan_blocks = if dual { 32 } else { 1 };
+        let mut plan_args: [*mut c_void; V34_KERNEL_ABI[V34_MOE_GROUP_AND_PLAN].1] =
+            kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, p_tiles, b_arg];
+        launch(plan, plan_blocks, 256, &mut plan_args)?;
+        let mut p_down_tiles = if dual { p_act } else { p_tiles };
+        let mut p_gate_tiles = if short_gate { p_tiles } else { p_down_tiles };
         let m16_ctas = v34_moe_m16_grid(ctx.sm_grid.sm_count, b);
         let mut p_gu8 = moe.gate_u8.device_ptr();
         let mut p_gsc = moe.gate_sc.device_ptr();
@@ -7253,39 +7057,28 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
             s.sh_gate_scalar.device_ptr(),
         );
         let mut p_out = s.block_out.device_ptr();
-        unsafe {
-            let mut args = kernel_args![
-                p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_tiles, p_srt, p_xpk,
-                p_xsc, p_xgs, p_mpk, p_msc, p_mgs, p_sho, p_shg, p_out, b_arg
-            ];
-            launch_pdl_if_supported(
-                gu_fn,
-                (m16_ctas, 1, 1),
-                (128, 1, 1),
-                0,
-                ctx.stream,
-                ctx.use_pdl,
-                &mut args,
-            )?;
+        let mut gate_args: [*mut c_void; V34_KERNEL_ABI[V34_MOE_TMA_GATE_UP_QUANT].1] = kernel_args![
+            p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_gate_tiles, p_srt, p_xpk,
+            p_xsc, p_xgs, p_mpk, p_msc, p_mgs, p_sho, p_shg, p_out, b_arg
+        ];
+        if short_gate {
+            launch(gate, m16_ctas, 128, &mut gate_args)?;
+        } else {
+            let gate_up_ctas = v34_tma_moe_gate_up_grid(ctx.sm_grid.sm_count, b);
+            launch(gate, gate_up_ctas, 256, &mut gate_args)?;
         }
         let mut p_du8 = moe.down_u8.device_ptr();
         let mut p_dsc = moe.down_sc.device_ptr();
         let mut p_dts = moe.down_ts.device_ptr();
         let mut p_w = s.topk_weights.device_ptr();
-        unsafe {
-            let mut args = kernel_args![
-                p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc, p_mgs,
-                p_out
-            ];
-            launch_pdl_if_supported(
-                dn_fn,
-                (m16_ctas, 1, 1),
-                (128, 1, 1),
-                0,
-                ctx.stream,
-                ctx.use_pdl,
-                &mut args,
-            )?;
+        let mut down_args: [*mut c_void; V34_KERNEL_ABI[V34_MOE_TMA_DOWN_REDUCE].1] = kernel_args![
+            p_du8, p_dsc, p_dts, p_cnt, p_off, p_down_tiles, p_srt, p_w, p_mpk, p_msc, p_mgs, p_out
+        ];
+        if short_down {
+            launch(down, m16_ctas, 128, &mut down_args)?;
+        } else {
+            let down_ctas = v34_tma_moe_grid(ctx.sm_grid.sm_count, b);
+            launch(down, down_ctas, 256, &mut down_args)?;
         }
         return Ok(());
     }
@@ -7388,8 +7181,7 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
     let moe = &layer.moe;
     let bf16_hc_active = hc_state.bf16_prefill;
     let w4a4_tma_moe_active = should_use_w4a4_prefill_moe(b, ctx.w4a4_prefill_min_b, ctx.use_sm120)
-        && ((should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v34_tma_moe()) && k.has_v34_tma_moe())
-            || should_use_v34_moe_m16(ctx.v30.moe_m16, b, k.has_v34_moe_m16()));
+        && prefill_moe_tiles(ctx, b).is_some();
     let moe_quant_weights: &[&DenseWeight] =
         if matches!(moe.router_gate, DenseWeight::Nvfp4 { .. }) {
             &[]
@@ -7790,6 +7582,7 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
         false
     };
 
+    let mut projected_down = None;
     let mut block_out_pre_seeded = false;
     let shared_pre_gated = if shared_pre_gated {
         true
@@ -7828,22 +7621,36 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
                 {
                     let mut p_hist = ctx.v13.moe_hist_base
                         + (row * crate::telemetry::MOE_HIST_EXPERTS * 4) as u64;
-                    let mut hist_args: [*mut c_void; 5] = [
-                        (&mut p_rl as *mut u64).cast(),
-                        (&mut p_ids as *mut u64).cast(),
-                        (&mut p_w as *mut u64).cast(),
-                        (&mut p_hist as *mut u64).cast(),
-                        (&mut b_arg as *mut i32).cast(),
-                    ];
-                    launch_pdl_if_supported(
-                        hist_router,
-                        (b as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        stream,
-                        ctx.use_pdl,
-                        &mut hist_args,
-                    )?;
+                    if let (true, Some((router, down)), Some(mut p_gate_w)) =
+                        (v14_gated, &k.projected_moe, shared_gate_w_ptr)
+                    {
+                        let mut p_x_in = s.x_in.device_ptr();
+                        let mut p_scalar = s.sh_gate_scalar.device_ptr();
+                        let mut args = kernel_args![
+                            p_rl, p_ids, p_w, p_hist, b_arg, p_gate_w, p_x_in, p_scalar
+                        ];
+                        launch_pdl_if_supported(
+                            router,
+                            (b as u32, 1, 1),
+                            (288, 1, 1),
+                            0,
+                            stream,
+                            ctx.use_pdl,
+                            &mut args,
+                        )?;
+                        projected_down = Some(down);
+                    } else {
+                        let mut hist_args = kernel_args![p_rl, p_ids, p_w, p_hist, b_arg];
+                        launch_pdl_if_supported(
+                            hist_router,
+                            (b as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            ctx.use_pdl,
+                            &mut hist_args,
+                        )?;
+                    }
                 } else if let Some(ref warp_router) = k.moe_router_top8_256_prefill_warp_v34_sm120 {
                     launch_pdl_if_supported(
                         warp_router,
@@ -8038,34 +7845,24 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
                     let mut p_shsc = sh_sc.device_ptr();
                     let mut shts = *sh_ts;
                     let mut p_sh_mid = s.sh_gate.device_ptr();
-                    let mut p_gate_w = gate_buf.device_ptr();
-                    let mut p_x_in = s.x_in.device_ptr();
                     let (grid, block) = v14_moe_down_shared_reduce_launch(b);
                     unsafe {
-                        let mut args: [*mut c_void; V14_MOE_DOWN_SHARED_GATED_REDUCE_ARGS] = [
-                            (&mut p_du8 as *mut u64).cast(),
-                            (&mut p_dsc as *mut u64).cast(),
-                            (&mut p_dts as *mut u64).cast(),
-                            (&mut p_ids as *mut u64).cast(),
-                            (&mut p_w as *mut u64).cast(),
-                            (&mut p_mid as *mut u64).cast(),
-                            (&mut p_shu8 as *mut u64).cast(),
-                            (&mut p_shsc as *mut u64).cast(),
-                            (&mut shts as *mut f32).cast(),
-                            (&mut p_sh_mid as *mut u64).cast(),
-                            (&mut p_gate_w as *mut u64).cast(),
-                            (&mut p_x_in as *mut u64).cast(),
-                            (&mut p_out as *mut u64).cast(),
-                        ];
-                        launch_pdl_if_supported(
-                            v14_fn,
-                            grid,
-                            block,
-                            0,
-                            stream,
-                            ctx.use_pdl,
-                            &mut args,
-                        )?;
+                        if let Some(down) = projected_down {
+                            let mut p_scalar = s.sh_gate_scalar.device_ptr();
+                            let mut args = kernel_args![
+                                p_du8, p_dsc, p_dts, p_ids, p_w, p_mid, p_shu8, p_shsc, shts,
+                                p_sh_mid, p_scalar, p_out
+                            ];
+                            launch_pdl_if_supported(down, grid, block, 0, stream, ctx.use_pdl, &mut args)?;
+                        } else {
+                            let mut p_gate_w = gate_buf.device_ptr();
+                            let mut p_x_in = s.x_in.device_ptr();
+                            let mut args: [*mut c_void; V14_MOE_DOWN_SHARED_GATED_REDUCE_ARGS] = kernel_args![
+                                p_du8, p_dsc, p_dts, p_ids, p_w, p_mid, p_shu8, p_shsc, shts,
+                                p_sh_mid, p_gate_w, p_x_in, p_out
+                            ];
+                            launch_pdl_if_supported(v14_fn, grid, block, 0, stream, ctx.use_pdl, &mut args)?;
+                        }
                     }
                     return finish_moe_hc_exit(ctx, layer, exit, s, b, hc_state);
                 }
@@ -8418,6 +8215,9 @@ impl LiveQwen4Engine {
             let mut piece_idx = 0usize;
             for l in 1..self.layers.len() {
                 if let AttnGpu::Full(ref fa) = self.layers[l].attn {
+                    if prefill_cancelled(self.single_stop.as_ref()) {
+                        bail!("request cancelled before prefill graph at layer {l}");
+                    }
                     {
                         let pg = self.prefill_graphs.get(&pkey).expect("checked");
                         let (ref g, next_hc_state) = pg.pieces[piece_idx];
@@ -8446,6 +8246,9 @@ impl LiveQwen4Engine {
                 .get(&pkey)
                 .and_then(|pg| pg.final_post.as_ref())
             {
+                if prefill_cancelled(self.single_stop.as_ref()) {
+                    bail!("request cancelled before final prefill graph");
+                }
                 g.launch_on(&self.backend)?;
                 hc_state = *next_hc_state;
             }
@@ -8513,6 +8316,9 @@ impl LiveQwen4Engine {
             let mut seg_start = 1usize;
             for l in 1..self.layers.len() {
                 if let AttnGpu::Full(ref fa) = self.layers[l].attn {
+                    if prefill_cancelled(self.single_stop.as_ref()) {
+                        bail!("request cancelled before prefill graph capture at layer {l}");
+                    }
                     if capture_ok {
                         let seg_hc_in = hc_state;
                         let seg_res = match self.backend.begin_graph_capture() {
@@ -8830,9 +8636,7 @@ impl LiveQwen4Engine {
                         && l.is_multiple_of(PREFILL_PROGRESS_CHECK_INTERVAL)
                     {
                         let ready = progress.is_ready()?;
-                        if ready {
-                            in_flight_intervals = 0;
-                        }
+                        in_flight_intervals = prefill_progress_intervals(in_flight_intervals, ready);
                         ready
                     } else {
                         true

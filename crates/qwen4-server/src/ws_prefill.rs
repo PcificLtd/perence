@@ -2199,13 +2199,16 @@ mod tests {
                 "text": "Explain how the radix prefix cache ",
                 "min_delta_tokens": 1
             }),
+            serde_json::json!({"type": "ping"}),
         ] {
             client
                 .send(WsMessage::Text(frame.to_string().into()))
                 .await
                 .unwrap();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let buffered = client.next().await.expect("drafts buffered").expect("pong");
+        let pong: WsPrefillServerMsg = serde_json::from_str(buffered.to_text().unwrap()).unwrap();
+        assert_eq!(pong, WsPrefillServerMsg::Pong);
 
         let backend: Arc<dyn WsSessionBackend> = Arc::new(MockBackend {
             prefill_calls: Arc::clone(&prefill_calls),

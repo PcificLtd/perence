@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
 use std::time::Instant;
 
@@ -105,6 +105,24 @@ pub struct FlatImageHeader {
     pub data_len: u64,
     pub checksum_fnv1a64: u64,
     pub tensors: Vec<FlatTensorMeta>,
+}
+
+impl FlatImageHeader {
+    fn validate_tensor_bounds(&self) -> Result<(), WeightsError> {
+        for meta in &self.tensors {
+            let end = meta.offset.checked_add(meta.len).ok_or_else(|| {
+                WeightsError::InvalidFlatImage(format!("tensor `{}` offset overflow", meta.name))
+            })?;
+            if end > self.data_len {
+                return Err(WeightsError::TensorOutOfBounds {
+                    name: meta.name.clone(),
+                    end: end as usize,
+                    file_len: self.data_len as usize,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -254,9 +272,13 @@ pub fn detect_flat_load_mode(path: &Path) -> FlatLoadMode {
 
 #[cfg(target_os = "linux")]
 pub fn flat_image_is_mostly_cached(path: &Path) -> bool {
+    File::open(path).is_ok_and(|file| file_is_mostly_cached(&file))
+}
+
+#[cfg(target_os = "linux")]
+fn file_is_mostly_cached(file: &File) -> bool {
     const SAMPLES: usize = 64;
-    let Ok(file) = File::open(path) else { return false };
-    let Ok(map) = memmap2::MmapOptions::new().map_raw_read_only(&file) else { return false };
+    let Ok(map) = memmap2::MmapOptions::new().map_raw_read_only(file) else { return false };
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page_size <= 0 || map.len() < SAMPLES * page_size as usize {
         return false;
@@ -713,7 +735,8 @@ impl FlatImageLayout {
             checksum_fnv1a64: checksum,
             tensors: self.tensors,
         };
-        FlatWeightImage::from_parts(header, FlatImageBacking::HugeAnon(backing), 0)
+        header.validate_tensor_bounds()?;
+        Ok(FlatWeightImage::from_parts(header, FlatImageBacking::HugeAnon(backing), 0))
     }
 }
 
@@ -721,6 +744,15 @@ impl FlatImageLayout {
 enum FlatImageBacking {
     HugeAnon(MmapHugeAnon),
     MmapFile(Mmap),
+}
+
+impl AsRef<[u8]> for FlatImageBacking {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::HugeAnon(buf) => buf.as_slice(),
+            Self::MmapFile(map) => map,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -736,27 +768,17 @@ impl FlatWeightImage {
         header: FlatImageHeader,
         backing: FlatImageBacking,
         data_offset_in_backing: usize,
-    ) -> Result<Self, WeightsError> {
+    ) -> Self {
         let mut index = HashMap::with_capacity(header.tensors.len());
         for (i, meta) in header.tensors.iter().enumerate() {
-            let end = meta.offset.checked_add(meta.len).ok_or_else(|| {
-                WeightsError::InvalidFlatImage(format!("tensor `{}` offset overflow", meta.name))
-            })?;
-            if end > header.data_len {
-                return Err(WeightsError::TensorOutOfBounds {
-                    name: meta.name.clone(),
-                    end: end as usize,
-                    file_len: header.data_len as usize,
-                });
-            }
             index.insert(meta.name.clone(), i);
         }
-        Ok(Self {
+        Self {
             header,
             index,
             backing,
             data_offset_in_backing,
-        })
+        }
     }
 
     pub fn header(&self) -> &FlatImageHeader {
@@ -768,15 +790,12 @@ impl FlatWeightImage {
     }
 
     pub fn data_ptr(&self) -> *const u8 {
-        let base = match &self.backing {
-            FlatImageBacking::HugeAnon(b) => b.as_ptr(),
-            FlatImageBacking::MmapFile(m) => m.as_ptr(),
-        };
-        unsafe { base.add(self.data_offset_in_backing) }
+        self.data_slice().as_ptr()
     }
 
     pub fn data_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.data_ptr(), self.data_len()) }
+        let start = self.data_offset_in_backing;
+        &self.backing.as_ref()[start..start + self.data_len()]
     }
 
     pub fn tensor_meta(&self, name: &str) -> Option<&FlatTensorMeta> {
@@ -819,15 +838,9 @@ impl FlatWeightImage {
         options: FlatLoadOptions,
     ) -> Result<(Self, FlatLoadStats), WeightsError> {
         let t0 = Instant::now();
-        let (header, file_len) = read_and_validate_header(path)?;
+        let header = read_flat_image_header(path)?;
         let data_offset = header.data_offset as usize;
         let data_len = header.data_len as usize;
-        if data_offset + data_len > file_len {
-            return Err(WeightsError::InvalidFlatImage(format!(
-                "file length {file_len} < header data end {}",
-                data_offset + data_len
-            )));
-        }
 
         let mut backing = MmapHugeAnon::new(data_len)?;
         let (file, used_o_direct) = if options.use_o_direct {
@@ -891,7 +904,7 @@ impl FlatWeightImage {
             }
         }
 
-        let img = Self::from_parts(header, FlatImageBacking::HugeAnon(backing), 0)?;
+        let img = Self::from_parts(header, FlatImageBacking::HugeAnon(backing), 0);
         let elapsed_s = t0.elapsed().as_secs_f64();
         let stats = FlatLoadStats {
             mode: if used_o_direct {
@@ -913,15 +926,9 @@ impl FlatWeightImage {
         populate_threads: usize,
     ) -> Result<(Self, FlatLoadStats), WeightsError> {
         let t0 = Instant::now();
-        let (header, file_len) = read_and_validate_header(path)?;
+        let header = read_flat_image_header(path)?;
         let data_offset = header.data_offset as usize;
         let data_len = header.data_len as usize;
-        if data_offset + data_len > file_len {
-            return Err(WeightsError::InvalidFlatImage(format!(
-                "file length {file_len} < header data end {}",
-                data_offset + data_len
-            )));
-        }
 
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
@@ -972,7 +979,7 @@ impl FlatWeightImage {
             )));
         }
 
-        let img = Self::from_parts(header, FlatImageBacking::MmapFile(mmap), data_offset)?;
+        let img = Self::from_parts(header, FlatImageBacking::MmapFile(mmap), data_offset);
         let elapsed_s = t0.elapsed().as_secs_f64();
         let stats = FlatLoadStats {
             mode: if populate_threads > 0 {
@@ -990,15 +997,305 @@ impl FlatWeightImage {
     }
 }
 
-pub fn read_flat_image_header(path: &Path) -> Result<FlatImageHeader, WeightsError> {
-    let (header, file_len) = read_and_validate_header(path)?;
-    let end = (header.data_offset as usize).saturating_add(header.data_len as usize);
-    if end > file_len {
-        return Err(WeightsError::InvalidFlatImage(format!(
-            "file length {file_len} < header data end {end}"
-        )));
+struct StagedImage<'a> {
+    file: File,
+    destination: &'a Path,
+    temporary: Option<std::path::PathBuf>,
+}
+
+impl<'a> StagedImage<'a> {
+    fn create(destination: &'a Path) -> Result<Self, WeightsError> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let name = destination.file_name().ok_or_else(|| {
+            WeightsError::InvalidFlatImage("missing flat image file name".into())
+        })?;
+        for _ in 0..16 {
+            let mut tmp = name.to_os_string();
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
+            let path = destination.with_file_name(tmp);
+            match OpenOptions::new()
+                .mode(0o600)
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok(Self {
+                    file,
+                    destination,
+                    temporary: Some(path),
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
     }
-    Ok(header)
+
+    fn current_temporary(&self) -> Option<&Path> {
+        use std::os::unix::fs::MetadataExt;
+        let path = self.temporary.as_deref()?;
+        let actual = std::fs::symlink_metadata(path).ok()?;
+        let expected = self.file.metadata().ok()?;
+        (actual.dev() == expected.dev() && actual.ino() == expected.ino()).then_some(path)
+    }
+
+    fn publish(mut self, header: &FlatImageHeader, payload: &[u8]) -> Result<u64, WeightsError> {
+        header.validate_tensor_bounds()?;
+        if header.version != 1 || header.data_offset != FLAT_DATA_ALIGN as u64
+            || header.data_len != payload.len() as u64
+            || header.checksum_fnv1a64 != compute_payload_checksum(payload, &header.tensors)
+        {
+            return Err(WeightsError::InvalidFlatImage("inconsistent packed image header".into()));
+        }
+        let json = serde_json::to_vec(header)?;
+        if json.len() > FLAT_DATA_ALIGN - 16 {
+            return Err(WeightsError::InvalidFlatImage(format!(
+                "serialized header ({} bytes) exceeds 2 MiB FLAT_DATA_ALIGN", json.len() + 16
+            )));
+        }
+        self.file.write_all(&FLAT_IMAGE_MAGIC)?;
+        self.file.write_all(&(json.len() as u64).to_le_bytes())?;
+        self.file.write_all(&json)?;
+        self.file.sync_data()?;
+        self.install()?;
+        Ok(header.data_offset + header.data_len)
+    }
+
+    fn install(mut self) -> Result<(), WeightsError> {
+        let temporary = self.current_temporary().ok_or_else(|| {
+            WeightsError::InvalidFlatImage("temporary weight image was replaced".into())
+        })?;
+        std::fs::rename(temporary, self.destination)?;
+        self.temporary = None;
+        Ok(())
+    }
+}
+
+pub fn write_weight_cache_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<(), WeightsError> {
+    let mut stage = StagedImage::create(path)?;
+    {
+        let mut out = std::io::BufWriter::new(&mut stage.file);
+        write(&mut out)?;
+        out.flush()?;
+    }
+    stage.install()
+}
+
+impl Drop for StagedImage<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.current_temporary() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+enum PackStorage<'a> {
+    Anonymous(MmapHugeAnon, Option<&'a Path>),
+    Mapped(memmap2::MmapMut, StagedImage<'a>),
+}
+
+pub struct FlatPackBuffer<'a>(PackStorage<'a>);
+
+#[cfg(any(target_os = "linux", test))]
+const PREFAULT_WORKERS: usize = 4;
+
+#[cfg(any(target_os = "linux", test))]
+fn prefault_cpus(
+    cpu: usize,
+    allowed: &qwen4_core::thread_affinity::CpuSet,
+    shared: &str,
+) -> Option<qwen4_core::thread_affinity::CpuSet> {
+    use qwen4_core::thread_affinity::{CpuSet, MAX_CPUS};
+    let mut group = CpuSet::empty();
+    for range in shared.trim().split(',') {
+        let (low, high) = range.split_once('-').unwrap_or((range, range));
+        let low = low.parse::<usize>().ok()?;
+        let high = high.parse::<usize>().ok()?;
+        if low > high || high >= MAX_CPUS {
+            return None;
+        }
+        for member in low..=high {
+            group.insert(member);
+        }
+    }
+    let group = allowed.intersection(&group);
+    (group.contains(cpu) && group.len() >= PREFAULT_WORKERS).then_some(group)
+}
+
+#[cfg(target_os = "linux")]
+fn local_prefault_cpus() -> Option<qwen4_core::thread_affinity::CpuSet> {
+    let cpu = usize::try_from(unsafe { libc::sched_getcpu() }).ok()?;
+    let allowed = qwen4_core::thread_affinity::CpuSet::of_current_thread()?;
+    let cache = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3");
+    if std::fs::read_to_string(format!("{cache}/level")).ok()?.trim() != "3" {
+        return None;
+    }
+    let list = std::fs::read_to_string(format!("{cache}/shared_cpu_list")).ok()?;
+    prefault_cpus(cpu, &allowed, &list)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn populate_pack_regions(
+    len: usize,
+    available: Option<usize>,
+    populate: impl Fn(usize, usize) -> std::io::Result<()> + Sync,
+) -> std::io::Result<bool> {
+    if len < PREFAULT_WORKERS * FLAT_DATA_ALIGN
+        || available.unwrap_or(0).saturating_sub(1 << 30) < len
+    {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    let cpus = local_prefault_cpus();
+    #[cfg(target_os = "linux")]
+    let local_workers = AtomicUsize::new(0);
+    let stride = len.div_ceil(PREFAULT_WORKERS * FLAT_DATA_ALIGN) * FLAT_DATA_ALIGN;
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(PREFAULT_WORKERS);
+        let populate = &populate;
+        for off in (0..len).step_by(stride) {
+            let size = stride.min(len - off);
+            #[cfg(target_os = "linux")]
+            let (cpus, local_workers) = (&cpus, &local_workers);
+            jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                #[cfg(target_os = "linux")]
+                if cpus.as_ref().is_some_and(|set| set.apply_to_current_thread()) {
+                    local_workers.fetch_add(1, Ordering::Relaxed);
+                }
+                populate(off, size)
+            })?);
+        }
+        for job in jobs {
+            job.join().map_err(|_| std::io::Error::other("image reservation worker panicked"))??;
+        }
+        #[cfg(target_os = "linux")]
+        tracing::info!(
+            local_workers = local_workers.load(Ordering::Relaxed),
+            "reserved shared memory for packed weights"
+        );
+        Ok(true)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_pack_file(
+    file: &File,
+    map: &memmap2::MmapMut,
+    available: Option<usize>,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    let tmpfs = unsafe { libc::fstatfs(fd, &mut fs) } == 0 && fs.f_type == libc::TMPFS_MAGIC;
+    let populated = tmpfs && populate_pack_regions(map.len(), available, |off, len| {
+        map.advise_range(memmap2::Advice::PopulateWrite, off, len)
+    }).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "retrying packed image reservation with posix_fallocate");
+        false
+    });
+    let bytes = if populated { FLAT_DATA_ALIGN } else { FLAT_DATA_ALIGN + map.len() };
+    let err = unsafe { libc::posix_fallocate(fd, 0, bytes as libc::off_t) };
+    if err != 0 {
+        return Err(std::io::Error::from_raw_os_error(err));
+    }
+    Ok(())
+}
+
+pub struct PublishedPack {
+    backing: FlatImageBacking,
+    reader: Option<File>,
+}
+
+impl AsRef<[u8]> for PublishedPack {
+    fn as_ref(&self) -> &[u8] {
+        self.backing.as_ref()
+    }
+}
+
+impl PublishedPack {
+    pub fn stream(
+        self,
+        staging: &mut [u8],
+        workers: usize,
+        copy: impl Fn(usize, usize, &[u8]) -> anyhow::Result<()> + Sync,
+    ) -> anyhow::Result<()> {
+        let Self { backing, reader } = self;
+        let Some(file) = reader else {
+            return stream_packed_payload(backing.as_ref(), staging, workers, copy);
+        };
+        let len = backing.as_ref().len();
+        std::thread::scope(|scope| {
+            let _release = std::thread::Builder::new().spawn_scoped(scope, move || drop(backing));
+            stream_payload_with(len, staging, workers, |offset, slot| {
+                file.read_exact_at(slot, (FLAT_DATA_ALIGN + offset) as u64)
+            }, copy)
+        })
+    }
+}
+
+impl<'a> FlatPackBuffer<'a> {
+    pub fn anonymous(data_len: usize, path: Option<&'a Path>) -> Result<Self, WeightsError> {
+        Ok(Self(PackStorage::Anonymous(MmapHugeAnon::new(data_len)?, path)))
+    }
+
+    pub fn mapped(
+        data_len: usize,
+        path: &'a Path,
+        available: Option<usize>,
+    ) -> Result<Self, WeightsError> {
+        let total = data_len.checked_add(FLAT_DATA_ALIGN)
+            .filter(|&size| data_len != 0 && size <= isize::MAX as usize)
+            .ok_or_else(|| WeightsError::InvalidFlatImage("invalid packed image size".into()))?;
+        let stage = StagedImage::create(path)?;
+        stage.file.set_len(total as u64)?;
+        let map = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(FLAT_DATA_ALIGN as u64)
+                .len(data_len)
+                .map_mut(&stage.file)?
+        };
+        #[cfg(target_os = "linux")]
+        reserve_pack_file(&stage.file, &map, available)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = available;
+        Ok(Self(PackStorage::Mapped(map, stage)))
+    }
+
+    pub fn payload_mut(&mut self) -> &mut [u8] {
+        match &mut self.0 {
+            PackStorage::Anonymous(buf, _) => buf.as_mut_slice(),
+            PackStorage::Mapped(map, _) => map,
+        }
+    }
+
+    pub fn publish(self, header: &FlatImageHeader) -> Result<PublishedPack, WeightsError> {
+        match self.0 {
+            PackStorage::Anonymous(buf, path) => {
+                if let Some(path) = path {
+                    save_flat_payload_atomic(header, buf.as_slice(), path)?;
+                }
+                Ok(PublishedPack { backing: FlatImageBacking::HugeAnon(buf), reader: None })
+            }
+            PackStorage::Mapped(map, stage) => {
+                let read_only = map.make_read_only()?;
+                let reader = stage.file.try_clone().ok();
+                stage.publish(header, &read_only)?;
+                Ok(PublishedPack { backing: FlatImageBacking::MmapFile(read_only), reader })
+            }
+        }
+    }
 }
 
 pub fn save_flat_payload_atomic(
@@ -1006,52 +1303,8 @@ pub fn save_flat_payload_atomic(
     payload: &[u8],
     path: &Path,
 ) -> Result<u64, WeightsError> {
-    let header_json = serde_json::to_vec(header)?;
-    let header_region_len = 16 + header_json.len();
-    if header_region_len > FLAT_DATA_ALIGN {
-        return Err(WeightsError::InvalidFlatImage(format!(
-            "serialized header ({header_region_len} bytes) exceeds 2 MiB FLAT_DATA_ALIGN"
-        )));
-    }
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut tmp_name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("weights.q4bin"));
-    static FLAT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = FLAT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => std::path::PathBuf::from(tmp_name),
-    };
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp_path)?;
-
-    f.write_all(&FLAT_IMAGE_MAGIC)?;
-    f.write_all(&(header_json.len() as u64).to_le_bytes())?;
-    f.write_all(&header_json)?;
-
-    let pad_len = FLAT_DATA_ALIGN - header_region_len;
-    let zeros = vec![0u8; pad_len.min(64 * 1024)];
-    let mut rem = pad_len;
-    while rem > 0 {
-        let chunk = rem.min(zeros.len());
-        f.write_all(&zeros[..chunk])?;
-        rem -= chunk;
-    }
-
-    let total_file_len = FLAT_DATA_ALIGN as u64 + payload.len() as u64;
-    f.set_len(total_file_len)?;
+    let stage = StagedImage::create(path)?;
+    stage.file.set_len(FLAT_DATA_ALIGN as u64 + payload.len() as u64)?;
     let num_threads = 8usize.min(payload.len().div_ceil(DIRECT_CHUNK_BYTES)).max(1);
     let chunk_per_thread = (payload.len().div_ceil(num_threads))
         .div_ceil(FLAT_DATA_ALIGN)
@@ -1066,7 +1319,7 @@ pub fn save_flat_payload_atomic(
             }
             let end = (start + chunk_per_thread).min(payload.len());
             let slice = &payload[start..end];
-            let file_ref = &f;
+            let file_ref = &stage.file;
             let err_ref = &write_err;
             scope.spawn(move || {
                 let mut pos = 0usize;
@@ -1088,14 +1341,9 @@ pub fn save_flat_payload_atomic(
         }
     });
     if let Some(e) = write_err.into_inner().unwrap() {
-        let _ = std::fs::remove_file(&tmp_path);
         return Err(WeightsError::Io(e));
     }
-
-    f.sync_data()?;
-    drop(f);
-    std::fs::rename(&tmp_path, path)?;
-    Ok(total_file_len)
+    stage.publish(header, payload)
 }
 
 pub fn load_flat_payload_into_slice(
@@ -1531,6 +1779,16 @@ struct FreeStagingPool<B> {
     cv: Condvar,
 }
 
+struct AbortOnPanic<'a, B>(&'a FreeStagingPool<B>);
+
+impl<B> Drop for AbortOnPanic<'_, B> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.abort();
+        }
+    }
+}
+
 impl<B> FreeStagingPool<B> {
     fn new(bufs: Vec<B>) -> Self {
         Self {
@@ -1700,6 +1958,7 @@ where
     let mut first_err: Option<WeightsError> = None;
 
     std::thread::scope(|scope| {
+        let _guard = AbortOnPanic(&pool);
         let (ready_tx, ready_rx) =
             mpsc::channel::<Result<(usize, usize, usize, B), WeightsError>>();
 
@@ -1708,6 +1967,7 @@ where
             let pool_ref = &pool;
             let tx = ready_tx.clone();
             scope.spawn(move || {
+                let _guard = AbortOnPanic(pool_ref);
                 while let Some((chunk_idx, mut buf)) = pool_ref.claim_next(num_chunks) {
                     let offset = chunk_idx * DIRECT_CHUNK_BYTES;
                     let step = (data_len - offset).min(DIRECT_CHUNK_BYTES);
@@ -1798,6 +2058,22 @@ where
     })
 }
 
+pub trait FlatReadBuffer: Send {
+    fn try_flat_buffer(&mut self) -> Result<&mut [u8], WeightsError>;
+}
+
+impl<B: AsMut<[u8]> + Send> FlatReadBuffer for B {
+    fn try_flat_buffer(&mut self) -> Result<&mut [u8], WeightsError> {
+        Ok(self.as_mut())
+    }
+}
+
+fn staging_window(buffer: &mut impl FlatReadBuffer, len: usize) -> Result<&mut [u8], WeightsError> {
+    buffer.try_flat_buffer()?.get_mut(..len).ok_or_else(|| {
+        WeightsError::InvalidFlatImage("staging buffer shrank while reading payload".into())
+    })
+}
+
 pub fn stream_flat_payload_sequential_pipelined<B, A, C>(
     path: &Path,
     header: &FlatImageHeader,
@@ -1806,7 +2082,7 @@ pub fn stream_flat_payload_sequential_pipelined<B, A, C>(
     mut on_chunk_async: C,
 ) -> Result<FlatLoadStats, WeightsError>
 where
-    B: AsMut<[u8]> + Send,
+    B: FlatReadBuffer,
     A: FnMut(usize) -> Result<B, WeightsError>,
     C: FnMut(usize, &[u8]) -> Result<(), WeightsError>,
 {
@@ -1836,7 +2112,7 @@ where
     let mut staging_bufs = Vec::with_capacity(plan.ring_slots);
     for _ in 0..plan.ring_slots {
         let mut buf = alloc_buf(buf_bytes)?;
-        let slice = buf.as_mut();
+        let slice = buf.try_flat_buffer()?;
         if slice.len() < buf_bytes {
             return Err(WeightsError::InvalidFlatImage(format!(
                 "staging buffer length {} is smaller than required {buf_bytes}",
@@ -1999,41 +2275,6 @@ where
     })
 }
 
-struct SlotRing<'a, B> {
-    free: Mutex<VecDeque<B>>,
-    cv: Condvar,
-    cancel: &'a AtomicBool,
-}
-
-impl<B> SlotRing<'_, B> {
-    fn acquire(&self) -> Option<B> {
-        let mut free = self.free.lock().unwrap();
-        loop {
-            if self.cancel.load(Ordering::Acquire) {
-                return None;
-            }
-            if let Some(buf) = free.pop_front() {
-                return Some(buf);
-            }
-            free = self.cv.wait(free).unwrap();
-        }
-    }
-
-    fn release(&self, buf: B) {
-        let mut free = self.free.lock().unwrap();
-        if !self.cancel.load(Ordering::Acquire) {
-            free.push_back(buf);
-            self.cv.notify_one();
-        }
-    }
-
-    fn cancel(&self) {
-        let _free = self.free.lock().unwrap();
-        self.cancel.store(true, Ordering::Release);
-        self.cv.notify_all();
-    }
-}
-
 fn stream_ring_out_of_order<B, R, C>(
     slots: Vec<B>,
     data_len: usize,
@@ -2043,72 +2284,50 @@ fn stream_ring_out_of_order<B, R, C>(
     mut on_chunk: C,
 ) -> Result<(), WeightsError>
 where
-    B: AsMut<[u8]> + Send,
+    B: FlatReadBuffer,
     R: Fn(usize, &mut [u8], usize) -> std::io::Result<()> + Sync,
     C: FnMut(usize, &[u8]) -> Result<(), WeightsError>,
 {
     let num_chunks = data_len.div_ceil(chunk_bytes);
     let workers = readers.clamp(1, num_chunks.max(1));
-    let cancel = AtomicBool::new(false);
-    let ring = SlotRing {
-        free: Mutex::new(VecDeque::from(slots)),
-        cv: Condvar::new(),
-        cancel: &cancel,
-    };
-    let next_chunk = AtomicUsize::new(0);
+    let pool = FreeStagingPool::new(slots);
 
     std::thread::scope(|scope| {
-        let (ready_tx, ready_rx) = mpsc::channel::<std::io::Result<(usize, usize, B)>>();
+        let _guard = AbortOnPanic(&pool);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(usize, usize, B), WeightsError>>();
         for worker in 0..workers {
             let tx = ready_tx.clone();
-            let (ring, next_chunk, read_chunk) = (&ring, &next_chunk, &read_chunk);
-            scope.spawn(move || {
-                while let Some(mut buf) = ring.acquire() {
-                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
-                    if idx >= num_chunks {
-                        ring.release(buf);
-                        return;
-                    }
+            let (pool, read_chunk) = (&pool, &read_chunk);
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = AbortOnPanic(pool);
+                while let Some((idx, mut buf)) = pool.claim_next(num_chunks) {
                     let off = idx * chunk_bytes;
                     let len = (data_len - off).min(chunk_bytes);
-                    match read_chunk(worker, &mut buf.as_mut()[..len], off) {
-                        Ok(()) => {
-                            if tx.send(Ok((off, len, buf))).is_err() {
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            ring.cancel();
-                            let _ = tx.send(Err(e));
-                            return;
-                        }
+                    let read = staging_window(&mut buf, len).and_then(|bytes| {
+                        read_chunk(worker, bytes, off).map_err(WeightsError::Io)
+                    });
+                    if let Err(e) = read {
+                        pool.abort();
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                    if tx.send(Ok((off, len, buf))).is_err() {
+                        return;
                     }
                 }
-            });
+            }).inspect_err(|_| pool.abort())?;
         }
         drop(ready_tx);
-
-        let mut delivered = 0usize;
-        while delivered < num_chunks {
-            match ready_rx.recv() {
-                Ok(Ok((off, len, mut buf))) => {
-                    delivered += 1;
-                    if let Err(e) = on_chunk(off, &buf.as_mut()[..len]) {
-                        ring.cancel();
-                        return Err(e);
-                    }
-                    ring.release(buf);
-                }
-                Ok(Err(e)) => {
-                    ring.cancel();
-                    return Err(WeightsError::Io(e));
-                }
-                Err(_) => {
-                    return Err(WeightsError::InvalidFlatImage(format!(
-                        "reader pool exited after {delivered} of {num_chunks} chunks"
-                    )));
-                }
-            }
+        for delivered in 0..num_chunks {
+            let (off, len, mut buf) = ready_rx.recv().map_err(|_| {
+                WeightsError::InvalidFlatImage(format!(
+                    "reader pool exited after {delivered} of {num_chunks} chunks"
+                ))
+            })??;
+            staging_window(&mut buf, len)
+                .and_then(|bytes| on_chunk(off, bytes))
+                .inspect_err(|_| pool.abort())?;
+            pool.recycle(buf);
         }
         Ok(())
     })
@@ -2122,7 +2341,7 @@ pub fn stream_flat_payload_pipelined<B, A, C>(
     mut on_chunk_async: C,
 ) -> Result<FlatLoadStats, WeightsError>
 where
-    B: AsMut<[u8]> + Send,
+    B: FlatReadBuffer,
     A: FnMut(usize) -> Result<B, WeightsError>,
     C: FnMut(usize, &[u8]) -> Result<(), WeightsError>,
 {
@@ -2169,7 +2388,7 @@ where
     let mut all_direct_aligned = true;
     for _ in 0..ring_slots {
         let mut buf = alloc_buf(buf_bytes)?;
-        let slice = buf.as_mut();
+        let slice = buf.try_flat_buffer()?;
         if slice.len() < buf_bytes {
             return Err(WeightsError::InvalidFlatImage(format!(
                 "staging buffer length {} is smaller than required {buf_bytes}",
@@ -2188,69 +2407,29 @@ where
         (File::open(path)?, false)
     };
 
-    let pool = FreeStagingPool::new(staging_bufs);
     let mut checksum = options
         .verify_checksum
         .then(|| StreamingChecksumCollector::new(data_len));
-    let mut first_err: Option<WeightsError> = None;
-
-    std::thread::scope(|scope| {
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(usize, usize, B), WeightsError>>();
-
-        for _ in 0..ring_slots {
-            let f_ref = &file;
-            let pool_ref = &pool;
-            let tx = ready_tx.clone();
-            scope.spawn(move || {
-                while let Some((chunk_idx, mut buf)) = pool_ref.claim_next(num_chunks) {
-                    let offset = chunk_idx * chunk_bytes;
-                    let step = (data_len - offset).min(chunk_bytes);
-                    let read_len = if used_direct {
-                        step.div_ceil(DIRECT_IO_BLOCK_SIZE) * DIRECT_IO_BLOCK_SIZE
-                    } else {
-                        step
-                    };
-                    let slice = &mut buf.as_mut()[..read_len];
-                    if let Err(e) = f_ref.read_exact_at(slice, (data_offset + offset) as u64) {
-                        pool_ref.abort();
-                        let _ = tx.send(Err(WeightsError::Io(e)));
-                        return;
-                    }
-                    if tx.send(Ok((offset, step, buf))).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-        drop(ready_tx);
-
-        for _ in 0..num_chunks {
-            let msg = match ready_rx.recv() {
-                Ok(m) => m,
-                Err(_) => break,
-            };
-            match msg {
-                Ok((off, len, mut ready_buf)) => {
-                    let bytes = &ready_buf.as_mut()[..len];
-                    if let Some(ref mut collector) = checksum {
-                        collector.observe_chunk(off, bytes);
-                    }
-                    if let Err(e) = on_chunk_async(off, bytes) {
-                        pool.abort();
-                        first_err = Some(e);
-                        break;
-                    }
-                    pool.recycle(ready_buf);
-                }
-                Err(e) => {
-                    pool.abort();
-                    first_err = Some(e);
-                    break;
-                }
+    let read_len = if used_direct {
+        data_len.checked_next_multiple_of(DIRECT_IO_BLOCK_SIZE)
+            .ok_or_else(|| WeightsError::InvalidFlatImage("direct read length overflow".into()))?
+    } else {
+        data_len
+    };
+    let result = stream_ring_out_of_order(
+        staging_bufs,
+        read_len,
+        chunk_bytes,
+        ring_slots,
+        |_, bytes, off| file.read_exact_at(bytes, (data_offset + off) as u64),
+        |off, bytes| {
+            let valid = &bytes[..bytes.len().min(data_len - off)];
+            if let Some(ref mut collector) = checksum {
+                collector.observe_chunk(off, valid);
             }
-        }
-        drop(ready_rx);
-    });
+            on_chunk_async(off, valid)
+        },
+    );
 
     drop(file);
     if should_drop_full_file_page_cache(
@@ -2263,9 +2442,7 @@ where
         let _ = drop_file_page_cache(path);
     }
 
-    if let Some(e) = first_err {
-        return Err(e);
-    }
+    result?;
 
     if let Some(collector) = checksum {
         let actual = collector.finish(&header.tensors);
@@ -2366,7 +2543,266 @@ fn open_direct_or_fallback(path: &Path) -> Result<(File, bool), WeightsError> {
     Ok((f, false))
 }
 
-fn read_and_validate_header(path: &Path) -> Result<(FlatImageHeader, usize), WeightsError> {
+struct ShardSource {
+    buffered: File,
+    direct: Option<File>,
+    len: u64,
+}
+
+impl ShardSource {
+    fn open(path: &Path, mode: FlatLoadMode, buffered: File) -> Result<Self, WeightsError> {
+        #[cfg(target_os = "linux")]
+        let direct = if mode.resolve(path) == FlatLoadMode::Direct
+            && (mode != FlatLoadMode::Auto || !file_is_mostly_cached(&buffered))
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(format!("/proc/self/fd/{}", buffered.as_raw_fd()))
+                .ok()
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let direct = {
+            let _ = (path, mode);
+            None
+        };
+        let len = buffered.metadata()?.len();
+        Ok(Self { buffered, direct, len })
+    }
+
+    fn read<'a>(&self, offset: u64, len: usize, slot: &'a mut [u8]) -> std::io::Result<&'a [u8]> {
+        if let Some(direct) = &self.direct {
+            let head = offset as usize % DIRECT_IO_BLOCK_SIZE;
+            let start = slot.as_ptr().align_offset(DIRECT_IO_BLOCK_SIZE);
+            let needed = head + len;
+            let aligned = needed.next_multiple_of(DIRECT_IO_BLOCK_SIZE);
+            let result = direct.read_at(&mut slot[start..start + aligned], offset - head as u64);
+            match result {
+                Ok(got) if got >= needed => return Ok(&slot[start + head..start + needed]),
+                Ok(_) => {}
+                Err(err) if matches!(err.kind(), std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::Interrupted | std::io::ErrorKind::Unsupported) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.buffered.read_exact_at(&mut slot[..len], offset)?;
+        Ok(&slot[..len])
+    }
+}
+
+struct ShardChunk {
+    src: usize,
+    offset: u64,
+    len: usize,
+    dst: usize,
+}
+
+pub struct ShardUploadPlan {
+    sources: Vec<ShardSource>,
+    chunks: Vec<ShardChunk>,
+    shard_offsets: Vec<usize>,
+    data_bytes: usize,
+    stride: usize,
+    workers: usize,
+}
+
+impl ShardUploadPlan {
+    pub fn open(
+        spans: &[(std::path::PathBuf, u64, usize)],
+        mode: FlatLoadMode,
+    ) -> Result<Self, WeightsError> {
+        Self::open_reusing(spans, mode, 0, 0)
+    }
+
+    pub fn open_reusing(
+        spans: &[(std::path::PathBuf, u64, usize)],
+        mode: FlatLoadMode,
+        reusable_bytes: usize,
+        preferred_readers: usize,
+    ) -> Result<Self, WeightsError> {
+        Self::from_files(spans, mode, reusable_bytes, preferred_readers, |path| File::open(path))
+    }
+
+    pub(crate) fn from_files(
+        spans: &[(std::path::PathBuf, u64, usize)],
+        mode: FlatLoadMode,
+        reusable_bytes: usize,
+        preferred_readers: usize,
+        open: impl Fn(&Path) -> std::io::Result<File>,
+    ) -> Result<Self, WeightsError> {
+        if spans.is_empty() {
+            return Err(WeightsError::InvalidEngramTable("no shard spans".into()));
+        }
+        let mut indices = HashMap::new();
+        let mut sources = Vec::new();
+        let mut shard_offsets = Vec::with_capacity(spans.len());
+        let mut data_bytes = 0usize;
+        let mut max_len = 0;
+        for (path, offset, len) in spans {
+            if let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(path) {
+                entry.insert(sources.len());
+                sources.push(ShardSource::open(path, mode, open(path)?)?);
+            }
+            let limit = sources[indices[path]].len;
+            if *len == 0 || offset.checked_add(*len as u64).is_none_or(|end| end > limit) {
+                return Err(WeightsError::InvalidEngramTable(format!(
+                    "invalid span at {offset} with length {len} in {}", path.display()
+                )));
+            }
+            shard_offsets.push(data_bytes);
+            data_bytes = data_bytes.checked_add(*len).ok_or_else(|| {
+                WeightsError::InvalidEngramTable("shard upload length overflow".into())
+            })?;
+            max_len = max_len.max(*len);
+        }
+        let direct = sources.iter().any(|s| s.direct.is_some());
+        let padding = if direct { 3 * DIRECT_IO_BLOCK_SIZE } else { 0 };
+        let (chunk_bytes, readers) = if let Some(width) = reusable_bytes.checked_div(preferred_readers)
+            && preferred_readers <= NVME_PARALLEL_READERS
+            && width * preferred_readers == reusable_bytes
+            && (HUGE_PAGE_SIZE..=2 * DIRECT_CHUNK_BYTES).contains(&width)
+            && width.is_multiple_of(DIRECT_IO_BLOCK_SIZE)
+            && data_bytes >= reusable_bytes && max_len >= width
+        {
+            (width - padding, preferred_readers)
+        } else if direct {
+            (8 * 1024 * 1024, NVME_PARALLEL_READERS)
+        } else {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            (2 * 1024 * 1024, cpus.clamp(2, 12))
+        };
+        let mut chunks = Vec::new();
+        for ((path, offset, len), &base) in spans.iter().zip(&shard_offsets) {
+            let src = indices[path];
+            for pos in (0..*len).step_by(chunk_bytes) {
+                chunks.push(ShardChunk {
+                    src,
+                    offset: offset + pos as u64,
+                    len: (len - pos).min(chunk_bytes),
+                    dst: base + pos,
+                });
+            }
+        }
+        let workers = readers.min(chunks.len());
+        let stride = max_len.min(chunk_bytes) + padding;
+        Ok(Self { sources, chunks, shard_offsets, data_bytes, stride, workers })
+    }
+
+    pub fn shard_offsets(&self) -> &[usize] {
+        &self.shard_offsets
+    }
+
+    pub fn data_bytes(&self) -> usize {
+        self.data_bytes
+    }
+
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    pub fn staging_bytes(&self) -> usize {
+        self.stride * self.workers
+    }
+
+    pub fn stream(
+        &self,
+        staging: &mut [u8],
+        copy: impl Fn(usize, usize, &[u8]) -> anyhow::Result<()> + Sync,
+    ) -> anyhow::Result<()> {
+        let slots = staging.get_mut(..self.staging_bytes()).ok_or_else(|| {
+            WeightsError::InvalidEngramTable("shard upload staging buffer too small".into())
+        })?;
+        stream_staged(slots, self.stride, self.chunks.len(), |worker, index, slot| {
+            let chunk = &self.chunks[index];
+            let bytes = self.sources[chunk.src].read(chunk.offset, chunk.len, slot)?;
+            copy(worker, chunk.dst, bytes)
+        })
+    }
+}
+
+pub fn stream_packed_payload(
+    payload: &[u8],
+    staging: &mut [u8],
+    workers: usize,
+    copy: impl Fn(usize, usize, &[u8]) -> anyhow::Result<()> + Sync,
+) -> anyhow::Result<()> {
+    stream_payload_with(payload.len(), staging, workers, |offset, slot| {
+        slot.copy_from_slice(&payload[offset..offset + slot.len()]);
+        Ok(())
+    }, copy)
+}
+
+fn stream_payload_with(
+    bytes: usize,
+    staging: &mut [u8],
+    workers: usize,
+    read: impl Fn(usize, &mut [u8]) -> std::io::Result<()> + Sync,
+    copy: impl Fn(usize, usize, &[u8]) -> anyhow::Result<()> + Sync,
+) -> anyhow::Result<()> {
+    if bytes == 0 || staging.is_empty() || !(1..=NVME_PARALLEL_READERS).contains(&workers)
+        || !staging.len().is_multiple_of(workers)
+    {
+        anyhow::bail!("invalid packed payload or staging buffer dimensions");
+    }
+    let stride = staging.len() / workers;
+    stream_staged(staging, stride, bytes.div_ceil(stride), |worker, index, slot| {
+        let offset = index * stride;
+        let chunk = &mut slot[..stride.min(bytes - offset)];
+        read(offset, chunk)?;
+        copy(worker, offset, chunk)
+    })
+}
+
+fn stream_staged(
+    slots: &mut [u8],
+    stride: usize,
+    chunks: usize,
+    transfer: impl Fn(usize, usize, &mut [u8]) -> anyhow::Result<()> + Sync,
+) -> anyhow::Result<()> {
+    let next = AtomicUsize::new(0);
+    let result = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(slots.len() / stride);
+        for (worker, slot) in slots.chunks_exact_mut(stride).enumerate() {
+            let (next, transfer) = (&next, &transfer);
+            let job = std::thread::Builder::new().spawn_scoped(scope, move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= chunks {
+                        return Ok(());
+                    }
+                    if let Err(e) = transfer(worker, index, slot) {
+                        next.store(chunks, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
+            });
+            match job {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    next.store(chunks, Ordering::Relaxed);
+                    return Err(err.into());
+                }
+            }
+        }
+        let mut result = Ok(());
+        for handle in handles {
+            result = result.and(handle.join().unwrap_or_else(|_| {
+                Err(anyhow::anyhow!("staging worker panicked"))
+            }));
+        }
+        result
+    });
+    if result.is_err() {
+        slots.fill(0);
+    }
+    result
+}
+
+pub fn read_flat_image_header(path: &Path) -> Result<FlatImageHeader, WeightsError> {
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len() as usize;
     if file_len < 16 {
@@ -2382,13 +2818,12 @@ fn read_and_validate_header(path: &Path) -> Result<(FlatImageHeader, usize), Wei
         ));
     }
     let header_len = u64::from_le_bytes(prefix[8..16].try_into().expect("8 bytes")) as usize;
-    if header_len == 0 || 16 + header_len > FLAT_DATA_ALIGN || 16 + header_len > file_len {
+    if header_len == 0 || header_len > FLAT_DATA_ALIGN.min(file_len) - 16 {
         return Err(WeightsError::InvalidFlatImage(format!(
             "invalid Q4BIN header length {header_len}"
         )));
     }
     let mut hdr_bytes = vec![0u8; header_len];
-    f.seek(SeekFrom::Start(16))?;
     f.read_exact(&mut hdr_bytes)?;
     let header: FlatImageHeader = serde_json::from_slice(&hdr_bytes)?;
     if header.version != 1 {
@@ -2403,7 +2838,15 @@ fn read_and_validate_header(path: &Path) -> Result<(FlatImageHeader, usize), Wei
             header.data_offset
         )));
     }
-    Ok((header, file_len))
+    let end = header.data_offset.checked_add(header.data_len)
+        .ok_or_else(|| WeightsError::InvalidFlatImage("payload length overflow".into()))?;
+    if end > file_len as u64 {
+        return Err(WeightsError::InvalidFlatImage(format!(
+            "file length {file_len} < header data end {end}"
+        )));
+    }
+    header.validate_tensor_bounds()?;
+    Ok(header)
 }
 
 const CHECKSUM_SAMPLES: usize = 64;
@@ -2443,6 +2886,95 @@ fn compute_payload_checksum(payload: &[u8], tensors: &[FlatTensorMeta]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Seek, SeekFrom};
+
+
+    #[test]
+    fn staged_prefaults_cover_the_whole_payload_once_and_obey_memory_headroom() {
+        use std::ops::Range;
+        let size = (21usize << 30) + 4096;
+        let ranges = Mutex::new(Vec::<Range<usize>>::new());
+        let record = |off: usize, len| {
+            ranges.lock().unwrap().push(off..off + len);
+            Ok(())
+        };
+        for available in [None, Some(0), Some(size), Some(size + (1 << 30) - 1)] {
+            assert!(!populate_pack_regions(size, available, record).unwrap());
+        }
+        assert!(!populate_pack_regions(4096, Some(usize::MAX), record).unwrap());
+        assert!(ranges.lock().unwrap().is_empty());
+        assert!(populate_pack_regions(size, Some(size + (1 << 30)), record).unwrap());
+        let mut regions = ranges.into_inner().unwrap();
+        regions.sort_by_key(|r| r.start);
+        assert_eq!(regions.len(), 4);
+        let mut next = 0;
+        for region in regions {
+            assert_eq!(region.start, next);
+            assert!(region.start.is_multiple_of(FLAT_DATA_ALIGN));
+            assert!(!region.is_empty());
+            next = region.end;
+        }
+        assert_eq!(next, size);
+    }
+
+    #[test]
+    fn failed_prefault_joins_all_workers_and_propagates_the_errno_before_fallback() {
+        for code in [libc::EINVAL, libc::ENOMEM, libc::ENOSPC, libc::EIO] {
+            let finished = AtomicUsize::new(0);
+            let result = populate_pack_regions(1 << 30, Some(usize::MAX), |off, _| {
+                if off == 0 {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                finished.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(finished.load(Ordering::Relaxed), 3);
+        }
+    }
+
+
+    #[test]
+    fn prefault_workers_never_leave_the_allowed_cpus_or_rely_on_missing_cache_topology() {
+        use qwen4_core::thread_affinity::CpuSet;
+        let allowed = CpuSet::from_cpus([5, 56, 59, 62, 184, 185, 200]);
+        assert_eq!(
+            prefault_cpus(184, &allowed, "56-63,184-191\n"),
+            Some(CpuSet::from_cpus([56, 59, 62, 184, 185])),
+        );
+        assert_eq!(
+            prefault_cpus(56, &allowed, "56,59,62,184"),
+            Some(CpuSet::from_cpus([56, 59, 62, 184])),
+        );
+        for invalid in [
+            "", "56-63", "0-99999999", "56,,59,62,184", "62-56,184-191",
+            "56-63,184-191a", "56-63,184-191,1024", "56,56,56,56",
+        ] {
+            assert!(prefault_cpus(56, &allowed, invalid).is_none(), "{invalid}");
+        }
+        assert!(prefault_cpus(5, &allowed, "56-63,184-191").is_none());
+        assert!(prefault_cpus(57, &allowed, "56-63,184-191").is_none());
+        assert!(prefault_cpus(56, &CpuSet::empty(), "56-63,184-191").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefault_workers_leave_the_loading_thread_affinity_unchanged() {
+        use qwen4_core::thread_affinity::CpuSet;
+        let before = CpuSet::of_current_thread();
+        let parent = std::thread::current().id();
+        let count = AtomicUsize::new(0);
+        assert!(populate_pack_regions(1 << 30, Some(usize::MAX), |_, _| {
+            assert_ne!(std::thread::current().id(), parent);
+            if let (Some(parent_mask), Some(worker)) = (&before, CpuSet::of_current_thread()) {
+                assert_eq!(worker.intersection(parent_mask), worker);
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }).unwrap());
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+        assert_eq!(before, CpuSet::of_current_thread());
+    }
 
     #[test]
     fn roundtrip_flat_image_direct_parallel_and_mmap_zero_copy() {

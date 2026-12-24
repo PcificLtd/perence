@@ -1,7 +1,8 @@
 use std::path::Path;
 
-pub const SM120_DOMAIN_HEADERS: [&str; 10] = [
+pub const SM120_DOMAIN_HEADERS: [&str; 12] = [
     "sm120/common.cuh",
+    "sm120/scrub.cuh",
     "sm120/gemv_gemm.cuh",
     "sm120/hc_and_norms.cuh",
     "sm120/gdn.cuh",
@@ -10,6 +11,7 @@ pub const SM120_DOMAIN_HEADERS: [&str; 10] = [
     "sm120/moe.cuh",
     "sm120/lmhead.cuh",
     "sm120/dflash2.cuh",
+    "sm120/dflash2_ingest.cuh",
     "sm120/vision_and_ple.cuh",
 ];
 

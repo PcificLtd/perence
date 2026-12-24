@@ -7,10 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Run language models on the hardware you already have.</strong><br>
-  <a href="#hardware-optimised">NVIDIA Ampere, Hopper and Blackwell &middot; Google TPU v6e</a><br>
-  <a href="#5-qwen4-on-one-h100-sxm"><strong>Qwen4 on one H100 SXM</strong></a> &middot; <strong>591.4 tokens/s</strong> generating one reply &middot; <strong>5,271.7 tokens/s</strong> total across 64 requests, including reasoning<br>
-  <strong>0.89 s</strong> engine boot (port ready, Muse Glimmer) &middot; <strong>203.5 tok/s</strong> realistic C=1 w/ DFlash-2 &middot; <strong>3.66 s</strong> 2x Spark TP=2 boot w/ vision &middot; <strong>99.11%</strong> coding cache hit &middot; <strong>1M</strong> token needles &middot; <strong>0 MiB</strong> telemetry overhead
+  <a href="#hardware-optimised"><strong>NVIDIA Ampere, Hopper and Blackwell &middot; Google TPU v6e</strong></a><br>
+  <a href="#5-qwen4-on-one-h100-sxm">Qwen4 on one H100 SXM</a> &middot; <strong>591.4 tokens/s</strong> writing one reply &middot; <strong>5,271.7 tokens/s</strong> across 64 requests, including reasoning
 </p>
 
 <p align="center">
@@ -45,7 +43,7 @@ Perence is an open-source, MIT-licensed inference engine. It started as **Pcific
 - **NVIDIA Ampere** runs Qwen4 on [one A100 SXM4](crates/perence-a100/README.md).
 - **NVIDIA Hopper** runs Qwen4 on [one H100 SXM](crates/perence-h100/README.md) or Mistral 5 Flash on [two H200 SXM cards](#hopper--two-h200-sxm-cards).
 - **NVIDIA Blackwell** supports [RTX 5090](#rtx-5090-sm_120a-32-gib), [RTX PRO 6000](#rtx-pro-6000-blackwell-sm_120a-96-gib) and [DGX Spark](#1x--2x-dgx-spark-gb10-sm_121a-128-gib-uma).
-- **Google TPU** (Tensor Processing Unit) runs Gemma 4 31B on [one sixth-generation Trillium chip](#6-gemma-4-on-google-tpu-v6e). Hardware testing is complete. The code will follow in a separate change.
+- **Google TPU** (Tensor Processing Unit) runs [Gemma 4 31B](#6-gemma-4-on-google-tpu-v6e) on [one sixth-generation Trillium chip](https://github.com/PcificLtd/perence/blob/3306efc51efcab042b1ad2ddc8a7151eff5bb356/crates/perence-trillium/README.md).
 
 ### Model & Hardware Matrix
 
@@ -173,9 +171,9 @@ Full **PCIFIC-Bench** `default-neutral` (HTTP/SSE) and `realtime` (WebSocket `/v
 
 ### 5. Qwen4 on one H100 SXM
 
-One 80 GB H100 SXM finished **all 596 requests** across four full-answer runs without errors or cutoffs. Once generation began, a single reply ran at **591.4 tokens per second**, compared with 564.3 on the RTX PRO 6000 SE. With 64 requests at once, the H100 produced **44.2% more text per second** in total, but people waited about **1.17 seconds longer** to see the first words.
+One H100 SXM finished **all 596 requests** across four runs. When writing a single reply, Qwen4 generated **591.4 tokens per second** on the H100 and **564.3** on the RTX PRO 6000 SE. Across 64 requests the H100 produced **44.2% more text per second**.
 
-The rate counts all generated tokens (pieces of text), including reasoning. The clock starts when the questions arrive, so reading time counts too. Wait is the time to the first visible words, and power is the estimated average for the card alone while each group ran. Figures are medians (middle results) across the four runs.
+The table includes input time and counts generated tokens (pieces of text), including reasoning. Wait measures time to the first visible words. Power is the estimated average for the card alone. Each column shows the median (middle result) across runs.
 
 | Requests at once | H100 tokens/s | RTX tokens/s | H100 wait (s) | RTX wait (s) | H100 watts | RTX watts |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -189,7 +187,7 @@ The rate counts all generated tokens (pieces of text), including reasoning. The 
 
 #### PCIFIC Bench and Scenario Bench
 
-PCIFIC Bench counts all output during timed groups, including replies that reached a length limit. Scenario Bench measures how long a typical request took to finish. Neither card had a technical error or timeout in these runs.
+PCIFIC Bench counts output in timed groups, including replies that hit a length limit. Scenario Bench measures typical time to completion. Both cards finished without technical errors or timeouts.
 
 | Workload | H100 SXM | RTX PRO 6000 SE | Difference on H100 |
 | --- | ---: | ---: | ---: |
@@ -198,15 +196,15 @@ PCIFIC Bench counts all output during timed groups, including replies that reach
 | Scenario large-gpu | 0.757 s | 1.039 s | 27.2% less time |
 | Scenario burst-stress | 0.546 s | 0.658 s | 17.0% less time |
 
-The H100 passed 2,575 of 2,608 PCIFIC turns, compared with 2,523 on the RTX. It missed 18 turns the RTX passed and used more energy per answer on all four workloads. Both cards found the hidden text in a fresh 1,000,053-token document, but the first token took 33.76 seconds on the H100 and 28.04 seconds on the RTX.
+The H100 passed **2,575 of 2,608** PCIFIC turns versus **2,523** on the RTX, but missed 18 turns the RTX passed. The RTX used less energy per answer in all four workloads. Both found the hidden text in a fresh 1,000,053-token document. The first token took 33.76 seconds on the H100 and 28.04 seconds on the RTX.
 
-With the prepared model already in host memory, the H100 server was ready in **1.364 seconds** versus 1.792 seconds on the RTX. That excludes download, packing and a fresh disk read. The H100 used less card memory but kept a roughly 41 GB word lookup file on the host.
+With the prepared model in host memory, startup took **1.364 seconds** on the H100 and **1.792 seconds** on the RTX. This excludes downloading, packing and the first disk read. The H100 used less card memory and kept a 41 GB lookup file on the host.
 
 We tested the [H100 engine](https://github.com/PcificLtd/perence/pull/25) on top of the [RTX changes](https://github.com/PcificLtd/perence/pull/24). Both ran Qwen4-35B-A3B and DFlash2 on separate hosts with different number formats and power limits (700 W H100, 600 W RTX). PCIFIC could not verify every environment check, so these are unranked development results.
 
 ### 6. Gemma 4 on Google TPU v6e
 
-One [Trillium chip](https://docs.cloud.google.com/tpu/docs/v6e) ran the full Gemma 4 31B model. Across five independent questions, the median generation rate was **109.25 tokens per second** and the median wait for the first text was **55 milliseconds**. All 154 requests in the full-answer test finished within the output limit. With 64 long replies at once the total reached **367.52 tokens per second**, but the median wait to start rose to **42.4 seconds**.
+One [Trillium chip](https://docs.cloud.google.com/tpu/docs/v6e) ran the full [Gemma 4 31B model](https://github.com/PcificLtd/perence/pull/26). Across five independent questions, median generation was **109.25 tokens per second** and the first words appeared after **55 milliseconds**. All 154 requests finished within the output limit. Across 64 simultaneous long replies, the chip generated **367.52 tokens per second** with a median wait of 42.4 seconds to start.
 
 ---
 

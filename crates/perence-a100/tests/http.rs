@@ -127,6 +127,16 @@ async fn actual_limits_and_sampling_are_forwarded() {
     assert_eq!(data["usage"]["prompt_tokens"], job.tokens.len());
     assert_eq!(data["usage"]["prompt_tokens_details"]["cached_tokens"], 12);
     assert_eq!(data["usage"]["completion_tokens"], 11);
+    assert!(
+        data["usage"]["ttft_ms"]
+            .as_f64()
+            .is_some_and(|ms| ms >= 0.0)
+    );
+    assert!(
+        data["usage"]["decode_tps"]
+            .as_f64()
+            .is_some_and(|rate| rate.is_finite() && rate > 0.0)
+    );
 }
 
 #[tokio::test]
@@ -538,6 +548,7 @@ async fn pcific_stream_usage_reflects_reasoning_reuse_and_speculation() {
     job.response
         .send(Event::Stats {
             drafted: 7,
+            checked: 5,
             accepted: 4,
         })
         .unwrap();
@@ -552,9 +563,11 @@ async fn pcific_stream_usage_reflects_reasoning_reuse_and_speculation() {
     assert_eq!(usage["prompt_tokens"], job.tokens.len());
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 20);
     assert_eq!(usage["completion_tokens"], 8);
+    assert!(usage["ttft_ms"].as_f64().is_some_and(|ms| ms >= 0.0));
     let detail = &usage["completion_tokens_details"];
     assert_eq!(detail["reasoning_tokens"], 3);
     assert_eq!(detail["accepted_prediction_tokens"], 4);
+    assert_eq!(detail["checked_prediction_tokens"], 5);
     assert_eq!(detail["rejected_prediction_tokens"], 3);
 }
 
@@ -1012,4 +1025,89 @@ fn queued_preparation_reserves_one_admission_and_disconnect_releases_it() {
         occupied.await.unwrap().unwrap();
         assert_eq!(rx.len(), 0);
     });
+}
+
+#[tokio::test]
+async fn hopper_service_advertises_the_loaded_format_in_every_response() {
+    use perence_a100::{http::router_for, weights::Format};
+    let (tx, mut rx) = mpsc::channel(8);
+    let app = router_for(
+        tokenizer(),
+        tx,
+        65536,
+        16,
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        Format::Fp8,
+    );
+    for endpoint in ["/health", "/v1/models"] {
+        let request = Request::get(endpoint).body(Body::empty()).unwrap();
+        let reply = body(app.clone().oneshot(request).await.unwrap()).await;
+        assert!(reply.contains("Qwen4-35B-A3B-FP8"), "{reply}");
+    }
+    for stream in [true, false] {
+        let (job, client) = submit(&app, &mut rx, chat(json!({"stream":stream}), &[])).await;
+        tokens(&job, "Friday");
+        done(&job, 0);
+        let reply = body(client.await.unwrap()).await;
+        assert!(
+            reply.contains("Qwen4-35B-A3B-FP8") && !reply.contains("INT8"),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_waits_for_generation_before_emitting_a_role() {
+    use futures_util::StreamExt;
+    let (app, mut rx) = server();
+    let req = chat(json!({"stream":true,"reasoning_effort":"none"}), &[]);
+    let (job, response) = submit(&app, &mut rx, req).await;
+    job.response.send(Event::Cached(4)).unwrap();
+    let mut stream = response.await.unwrap().into_body().into_data_stream();
+    assert!(futures_util::poll!(stream.next()).is_pending());
+    tokens(&job, "Thursday");
+    done(&job, 4);
+    let first = stream.next().await.unwrap().unwrap();
+    let text = std::str::from_utf8(&first).unwrap();
+    assert!(text.contains("\"role\":\"assistant\""));
+    assert!(text.contains("\"content\":\"T\""));
+}
+
+#[tokio::test]
+async fn visual_identity_distinguishes_order_and_honors_bypass() {
+    use base64::Engine;
+    use std::io::Cursor;
+    let (app, mut rx) = server();
+    let image = |c| {
+        let mut buf = Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(64, 64, image::Rgb(c))
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}})
+    };
+    let a = image([255, 0, 0]);
+    let b = image([0, 0, 255]);
+    let mut keys = Vec::new();
+    for (first, second, bypass) in [
+        (&a, &b, false),
+        (&b, &a, false),
+        (&a, &b, true),
+        (&a, &b, false),
+    ] {
+        let req = chat(
+            json!({"messages":[{"role":"user","content":[first,second,{"type":"text","text":"Compare the colours."}]}]}),
+            &[
+                ("x-perence-tenant-id", "iris"),
+                ("x-perence-zdr", if bypass { "true" } else { "false" }),
+            ],
+        );
+        let (job, reply) = submit(&app, &mut rx, req).await;
+        assert_eq!(job.cache_write, !bypass);
+        assert_eq!(job.visual.is_none(), bypass);
+        keys.push(job.visual);
+        reply.abort();
+    }
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[0], keys[3]);
 }

@@ -1,8 +1,6 @@
 import base64
 import concurrent.futures
 import json
-import os
-from pathlib import Path
 import struct
 import subprocess
 import time
@@ -10,9 +8,11 @@ import unittest
 import urllib.request
 import zlib
 
+from runtime_target import target
+
 
 def send(question, headers=None, **kwargs):
-    data = dict(model="Qwen4-35B-A3B-INT8", temperature=0, max_tokens=44, reasoning_effort="none",
+    data = dict(model=target.model, temperature=0, max_tokens=44, reasoning_effort="none",
                 messages=[{"role": "user", "content": question}])
     data.update(kwargs)
     req = urllib.request.Request("http://127.0.0.1:18721/v1/chat/completions", json.dumps(data).encode(),
@@ -35,9 +35,7 @@ def picture(pixel=b"\x08\x1b\xf9"):
 class FullEngine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        root = Path(os.environ["A100_CHECKPOINT"])
-        cls.proc = subprocess.Popen(["target/release/perence-a100", str(root/"qwen.a8"), str(root/"qwen"),
-                                     "--port", "18721", "--slots", "8", "--capacity", "32768", "--prefixes", "4"])
+        cls.proc = subprocess.Popen([*target.server(), "--port", "18721", "--slots", "8", "--capacity", "32768", "--prefixes", "4"])
         cls.addClassCleanup(cls.stop)
         end = time.monotonic()+30
         while time.monotonic()<end and cls.proc.poll() is None:

@@ -2,6 +2,7 @@
 #include "primitives.cuh"
 #include <cuda_pipeline.h>
 #include <algorithm>
+#include <type_traits>
 
 __device__ __forceinline__ int physical(const int *pages,int slot,int pos) {
     return pages[slot*4096+(pos>>8)]*256+(pos&255);
@@ -28,8 +29,9 @@ __device__ __forceinline__ float rotation(float a,float other,Row r,int col) {
     return fmaf(a,c,col>=32?other*s:-other*s);
 }
 
-__global__ void qkv_store(const Row *rows,const int *pages,const float *qkv,
-                          const BF *qn,const BF *kn,float *query,BF *cache) {
+template<class Cache>
+__device__ __forceinline__ void write_qkv(const Row *rows,const int *pages,const float *qkv,
+                          const BF *qn,const BF *kn,float *query,Cache cache) {
     int head=blockIdx.x,i=blockIdx.y,c=threadIdx.x;
     Row r=rows[i];
     int offset=head<16?head*512:8192+(head-16)*256;
@@ -44,13 +46,21 @@ __global__ void qkv_store(const Row *rows,const int *pages,const float *qkv,
         float *dst=query+i*4096+head*256;
         dst[c]=y;
         dst[c+128]=z;
-    } else {
+    } else if constexpr(std::is_pointer_v<Cache>) {
         BF *dst=cache+size_t(physical(pages,r.slot,r.pos))*1024+(head-16)*256;
         dst[c]=y;
         dst[c+128]=z;
         dst[c+512]=p[512+c];
         dst[c+640]=p[640+c];
+    } else {
+        cache.store(physical(pages,r.slot,r.pos),head-16,c,y,z,p[512+c],p[640+c]);
     }
+}
+
+template<class Cache>
+__global__ void qkv_store(const Row *rows,const int *pages,const float *qkv,
+                          const BF *qn,const BF *kn,float *query,Cache cache) {
+    write_qkv(rows,pages,qkv,qn,kn,query,cache);
 }
 
 namespace sparse80 {
@@ -126,6 +136,22 @@ __global__ void compress_keys(const Row *rows,const int *pages,const BF *raw,con
     compress_at(rows,pages,raw,w,keys,ix,len,width,blockIdx.x);
 }
 
+__device__ __forceinline__ void store_raw(Row r,const int *pages,const float *x,BF *raw) {
+    int c=threadIdx.x;
+    BF *target=raw+raw_at(physical(pages,r.slot,r.pos));
+    if((r.pos&3)!=3) target[c]=x[c];
+    if((r.pos&3)==0 && !c) *reinterpret_cast<int2*>(target+384)={r.rope,r.reserved};
+}
+
+template<class Cache>
+__global__ void save_heads(const Row *rows,const int *pages,const float *qkv,const BF *qn,const BF *kn,
+                           float *query,Cache cache,const float *ix,const BF *key_norm,BF *raw,BF *keys,int len) {
+    if(blockIdx.x<18) return write_qkv(rows,pages,qkv,qn,kn,query,cache);
+    int i=blockIdx.y;
+    compress_at(rows,pages,raw,key_norm,keys,ix,len,128,i);
+    store_raw(rows[i],pages,ix+i*128,raw);
+}
+
 __global__ void index_store(const Row *rows,const int *pages,float *ix,const BF *w,const BF *kn,
                             BF *raw,BF *keys,int len,int width) {
     int h=blockIdx.x,i=blockIdx.y,c=threadIdx.x;
@@ -134,9 +160,7 @@ __global__ void index_store(const Row *rows,const int *pages,float *ix,const BF 
         const float *x=ix+(i+1)*width-128;
         if(len && len<=8) compress_at(rows,pages,raw,kn,keys,ix,len,width,i);
         if(len?(i%len)+12<len:i+12<int(gridDim.y) && rows[i+12].slot==r.slot) return;
-        BF *target=raw+raw_at(physical(pages,r.slot,r.pos));
-        if((r.pos&3)!=3) target[c]=x[c];
-        if((r.pos&3)==0 && !c) *reinterpret_cast<int2*>(target+384)={r.rope,r.reserved};
+        store_raw(r,pages,x,raw);
         return;
     }
     float *x=ix+i*width+h*128;
@@ -180,9 +204,11 @@ __device__ __forceinline__ void mma(float4 &acc,uint4 a,unsigned b0,unsigned b1)
         :"r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(b0),"r"(b1));
 }
 
-template<int N,bool Counted=false,bool Complete=false>
+template<int N,bool Counted=false,bool Complete=false,bool Summary=false>
 __device__ __forceinline__ void write_scores(const float4 (&acc)[N],int warp,int first,
-                                              int last,int end,int stride,float *scores,unsigned (*bins)[129]=nullptr) {
+                                              int last,int end,int stride,float *scores,unsigned (*bins)[129]=nullptr,
+                                              unsigned *marks=nullptr) {
+    unsigned best=255,bits=0;
     int lane=threadIdx.x&31;
     int key=warp+(lane>>2)+(lane&1)*8;
     int odd=(lane>>1)&1;
@@ -198,10 +224,20 @@ __device__ __forceinline__ void write_scores(const float4 (&acc)[N],int warp,int
             if constexpr(Counted) {
                 int bin=score_bin(sum);
                 atomicAdd(bins[row]+(bin>>1),1u<<((bin&1)*16));
+                if constexpr(Summary) {
+                    static_assert(N==8 && Complete);
+                    best=min(best,unsigned(bin));
+                    if(j&1) {
+                        bits|=__reduce_min_sync(0xffffffff,best)<<(4*(j-1));
+                        best=255;
+                    }
+                }
             }
             scores[dst+(Counted?2*j:row)*stride]=sum;
         }
     }
+    if constexpr(Summary)
+        if(!lane) marks[(size_t(first/16)*gridDim.y+blockIdx.y)*256+warp%4096/16]=bits;
 }
 
 template<int Tile>
@@ -232,6 +268,24 @@ __global__ void tensor_scores(const Row *__restrict__ rows,const int *__restrict
         }
     }
     write_scores(acc,warp,first,last,r.pos,stride,scores);
+}
+
+__device__ __forceinline__ void save_bins(unsigned (*bins)[129],int first,int last,int w,int *hist) {
+    int lane=threadIdx.x&31;
+    __syncthreads();
+    #pragma unroll 1
+    for(int j=w;first+j<=last;j+=8) {
+        int carry=0;
+        int *dst=hist+((first+j)*gridDim.y+blockIdx.y)*256;
+        #pragma unroll
+        for(int k=0;k<8;k++) {
+            unsigned bits=bins[j][16*k+lane/2];
+            int cnt=lane%2?bits>>16:bits&65535u;
+            int value=carry+inclusive_count(cnt);
+            dst[k*32+lane]=value;
+            carry=__shfl_sync(0xffffffff,value,31);
+        }
+    }
 }
 
 template<int Repeat,int Parallel,int Unroll,bool Counted=false>
@@ -318,34 +372,31 @@ __global__ void matrix_scores(const Row *__restrict__ rows,const int *__restrict
         }
     }
     if constexpr(Counted) {
-        __syncthreads();
-        #pragma unroll 1
-        for(int j=w;first+j<=last;j+=8) {
-            int carry=0;
-            int *dst=hist+((first+j)*gridDim.y+blockIdx.y)*256;
-            #pragma unroll
-            for(int k=0;k<8;k++) {
-                unsigned bits=bins[j][16*k+lane/2];
-                int cnt=lane%2?bits>>16:bits&65535u;
-                int value=carry+inclusive_count(cnt);
-                dst[k*32+lane]=value;
-                carry=__shfl_sync(0xffffffff,value,31);
-            }
-        }
+        save_bins(bins,first,last,w,hist);
     }
 }
 
 }
 
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/index.cuh"
+#endif
+
 inline bool launch_scores(cudaStream_t stream,const Row *rows,const int *pages,const BF *keys,
-                          const float *ix,int m,int len,int stride,float *scores,bool classify=false) {
+                          const float *ix,int m,int len,int stride,float *scores,bool classify=false,
+                          unsigned *marks=nullptr) {
     if(len>=16) {
         dim3 grid((len+15)/16,1,m/len);
         size_t threshold=stride<16384?3u<<23:1u<<24;
         if(classify && stride>4096 && size_t(m)*stride>=threshold) {
             int *hist=reinterpret_cast<int*>(scores+size_t(stride)*m);
             grid.y=(stride+4095)/4096;
+#ifdef PERENCE_HOPPER
+            if(marks) sparse80::group_scores<true><<<grid,256,0,stream>>>(rows,pages,keys,ix,len,stride,scores,hist,marks);
+            else sparse80::group_scores<false><<<grid,256,0,stream>>>(rows,pages,keys,ix,len,stride,scores,hist,nullptr);
+#else
             sparse80::matrix_scores<16,2,2,true><<<grid,256,0,stream>>>(rows,pages,keys,ix,len,stride,scores,hist);
+#endif
             return true;
         }
         if(m>=256 && stride>=65536) {
@@ -454,7 +505,8 @@ __device__ __forceinline__ int exclusive(int value,int *sums) {
     return (warp?prior:0)+prefix-value;
 }
 
-__global__ void compact(const Row *rows,const float *scores,int stride,Candidates *sets) {
+__global__ void compact(const Row *rows,const float *scores,int stride,Candidates *sets,
+                        const unsigned *marks=nullptr) {
     constexpr int Slots=16;
     int row=blockIdx.y,n=(rows[row].pos+1)/4;
     int base=blockIdx.x*4096;
@@ -468,7 +520,14 @@ __global__ void compact(const Row *rows,const float *scores,int stride,Candidate
     const float *s=scores+size_t(row)*stride;
     int first=base+t*Slots;
     unsigned selected=0,cut=set.cut;
-    if(first+Slots<=n) {
+    bool read=true;
+#ifdef PERENCE_HOPPER
+    if(marks && n>=base+4100 && row/16*16+16<=gridDim.y) {
+        unsigned packed=marks[(size_t(row/16)*gridDim.x+blockIdx.x)*256+t];
+        read=((packed>>(row%16/4*8))&255)<=(4351-(cut>>18));
+    }
+#endif
+    if(read && first+Slots<=n) {
         #pragma unroll
         for(int j=0;j<Slots;j+=4) {
             float4 v=*reinterpret_cast<const float4*>(s+first+j);
@@ -477,7 +536,7 @@ __global__ void compact(const Row *rows,const float *scores,int stride,Candidate
             selected|=unsigned(magnitude(v.z)>=cut)<<(j+2);
             selected|=unsigned(magnitude(v.w)>=cut)<<(j+3);
         }
-    } else {
+    } else if(read) {
         #pragma unroll 1
         for(int j=0;first+j<n;j++) selected|=unsigned(magnitude(s[first+j])>=cut)<<j;
     }
@@ -737,11 +796,39 @@ __global__ void select_groups(const Row *rows,const float *scores,int stride,int
     }
 }
 
-inline size_t selection_words(int m,int stride) {
-    if(stride<=4096) return 0;
-    return size_t(m)*(((stride+4095)/4096)*256+sizeof(sparse80::Candidates)/4);
+inline constexpr int summary_words(int stride) {
+#ifdef PERENCE_HOPPER
+    return stride>=32768?16:0;
+#else
+    return 0;
+#endif
 }
 
+inline constexpr size_t selection_words(int m,int stride) {
+    if(stride<=4096) return 0;
+    return size_t(m)*(((stride+4095)/4096)*(256+summary_words(stride))+sizeof(sparse80::Candidates)/4);
+}
+
+inline unsigned *score_summary(float *scores,int m,int len,int stride) {
+    int width=summary_words(stride);
+    if(!width || m!=len || m<16 || size_t(m)*stride<(1u<<24)) return nullptr;
+    auto end=scores+size_t(m)*stride+selection_words(m,stride);
+    return reinterpret_cast<unsigned*>(end)-size_t(m)*((stride+4095)/4096)*width;
+}
+
+#ifdef PERENCE_HOPPER
+inline constexpr size_t score_budget=612ull<<18;
+
+inline constexpr int score_panel(int stride) {
+    int align=stride<=16384?512:128;
+    return std::min(8192,int(score_budget/(stride+selection_words(1,stride)))/align*align);
+}
+
+inline size_t attention_words(int capacity,int chunk) {
+    int stride=capacity/4;
+    return std::max(size_t(2<<20),std::min(score_budget,size_t(chunk)*(stride+selection_words(1,stride))));
+}
+#else
 inline constexpr int score_panel(int stride) {
     if(stride<=8192) return 8192;
     if(stride<=16384) return 4096;
@@ -760,8 +847,10 @@ inline size_t attention_words(int capacity,int chunk) {
     }
     return peak;
 }
+#endif
 
-inline void launch_select(cudaStream_t stream,const Row *rows,float *scores,int m,int stride,int *top,bool counted=false) {
+inline void launch_select(cudaStream_t stream,const Row *rows,float *scores,int m,int stride,int *top,
+                          bool counted=false,const unsigned *marks=nullptr) {
     using namespace sparse80;
     Candidates *sets=nullptr;
     if(stride>4096) {
@@ -770,7 +859,7 @@ inline void launch_select(cudaStream_t stream,const Row *rows,float *scores,int 
         sets=reinterpret_cast<Candidates*>(histogram+size_t(m)*tiles*256);
         if(!counted) histograms<<<dim3(tiles,m),256,0,stream>>>(rows,scores,stride,histogram);
         cutoffs<<<m,256,0,stream>>>(rows,histogram,tiles,sets);
-        compact<<<dim3(tiles,m),256,0,stream>>>(rows,scores,stride,sets);
+        compact<<<dim3(tiles,m),256,0,stream>>>(rows,scores,stride,sets,counted?marks:nullptr);
     }
     select_groups<<<m,256,0,stream>>>(rows,scores,stride,top,sets);
 }
@@ -788,8 +877,10 @@ inline void launch_index(cudaStream_t stream,const Row *rows,const int *pages,fl
     int panel=score_panel(stride);
     for(int i=0;i<m;) {
         int count=len>panel?std::min(panel,len-i%len):std::min((panel/len)*len,m-i);
-        bool counted=launch_scores(stream,rows+i,pages,blocks,ix+i*640,count,std::min(count,len),stride,scores,true);
-        launch_select(stream,rows+i,scores,count,stride,top+i*512,counted);
+        int extent=std::min(count,len);
+        auto marks=score_summary(scores,count,extent,stride);
+        bool counted=launch_scores(stream,rows+i,pages,blocks,ix+i*640,count,extent,stride,scores,true,marks);
+        launch_select(stream,rows+i,scores,count,stride,top+i*512,counted,marks);
         i+=count;
     }
 }
@@ -826,38 +917,48 @@ __device__ __forceinline__ int group_start(const int *pages,const int *selected,
     return physical(pages,slot,logical);
 }
 
-template<bool Contiguous>
-__device__ __forceinline__ void stage16(BF *to,const BF *cache,int group,int count) {
+template<class Cache>
+__device__ __forceinline__ void read_kv(BF *to,Cache cache,int pos,int lane) {
+    if constexpr(std::is_pointer_v<Cache>)
+        __pipeline_memcpy_async(to,cache+size_t(pos)*1024+lane*8,16);
+    else cache.copy(to,pos,lane);
+}
+
+template<bool Contiguous,class Cache>
+__device__ __forceinline__ void stage16(BF *to,Cache cache,int group,int count) {
     int lane=threadIdx.x%32;
+    #if __CUDA_ARCH__ >= 900
+    #pragma unroll 2
+    #else
     #pragma unroll
+    #endif
     for(int g=0;g<4;g++) {
         int start=Contiguous?group:__shfl_sync(0xffffffff,group,g);
         #pragma unroll
         for(int j=0;j<4;j++){
             int row=4*g+j;
             int pos=start+(row<count?(Contiguous?row:j):0);
-            const BF *src=cache+size_t(pos)*1024+lane*8;
-            __pipeline_memcpy_async(to+row*256+(lane^(row%8))*8,src,16);
+            read_kv(to+row*256+(lane^(row%8))*8,cache,pos,lane);
         }
     }
     __pipeline_commit();
 }
 
-template<int Warps>
-__device__ __forceinline__ void fetch_dense(BF *tile,const BF *cache,int token,int valid) {
+template<int Warps,class Cache>
+__device__ __forceinline__ void fetch_dense(BF *tile,Cache cache,int token,int valid) {
     int lane=threadIdx.x&31,warp=threadIdx.x>>5;
-    const BF *base=cache+size_t(token)*1024+lane*8;
     #pragma unroll
     for(int j=0;j<16;j+=Warps) {
         int row=j+warp;
         BF *dst=tile+row*256+(lane^(row&7))*8;
-        const BF *src=base+(row<valid?row*1024:0);
-        __pipeline_memcpy_async(dst,src,16);
-        __pipeline_memcpy_async(dst+4096,src+512,16);
+        int pos=token+(row<valid?row:0);
+        read_kv(dst,cache,pos,lane);
+        read_kv(dst+4096,cache+512,pos,lane);
     }
     __pipeline_commit();
 }
 
+template<bool Staged>
 __device__ __forceinline__ void finish_short(float *tile,const float4 (&out)[16],float2 a,float2 b,
                                              const float *gate,float *dst,int n) {
     __shared__ float2 summary[8][4];
@@ -867,14 +968,15 @@ __device__ __forceinline__ void finish_short(float *tile,const float4 (&out)[16]
         summary[head][part]=a;
         summary[head+1][part]=b;
     }
-    float *partial=tile+part*4096+head*260+g;
+    constexpr int step=Staged?1:8;
+    float *partial=tile+part*4096+head*260+(Staged?2*g:g);
     #pragma unroll
     for(int j=0;j<16;j++) {
         auto v=out[j];
         partial[j*16]=v.x;
         partial[j*16+260]=v.y;
-        partial[j*16+8]=v.z;
-        partial[j*16+268]=v.w;
+        partial[j*16+step]=v.z;
+        partial[j*16+260+step]=v.w;
     }
     __syncthreads();
     if(t<32) {
@@ -912,18 +1014,19 @@ __device__ __forceinline__ int split_count(int count,int parts) {
     return count/4<=512?min(4,parts):parts;
 }
 
-template<bool Split,int Warps=1>
+template<bool Split,int Warps=1,class Cache=const BF*>
 __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pages,
                         const float *__restrict__ qkv,const float *__restrict__ query,
-                        const BF *__restrict__ cache,const int *__restrict__ top,
+                        Cache cache,const int *__restrict__ top,
                         float *__restrict__ output,float2 *__restrict__ stats,int len=1) {
     constexpr bool fused=Split && Warps>1,dense=!Split && Warps>1;
+    constexpr bool staged=!dense && !std::is_pointer_v<Cache>;
     constexpr int width=dense?8192:4096;
     BF (*tile)[width];
     extern __shared__ __align__(16) unsigned short short_tiles[];
     if constexpr(fused) tile=reinterpret_cast<BF (*)[width]>(short_tiles)+(threadIdx.x/32)*2;
     else {
-        __shared__ __align__(16) BF local[2][width];
+        __shared__ __align__(128) BF local[2][width];
         tile=local;
     }
     int lane=threadIdx.x&31,g=lane/4,x=lane%4;
@@ -942,32 +1045,57 @@ __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pag
     }
     Row r=rows[b];
     int count=r.pos+1,groups=count/4,n=min(groups,512)*4+count%4;
-    const BF *kv=cache+h*256;
+    auto kv=cache+h*256;
     const int *selected=top+b*512;
     int start=fused?threadIdx.x/32*16:Split?blockIdx.y*16:0;
     int slices=split_count(count,gridDim.y);
     if constexpr(Split && !fused) if(int(blockIdx.y)>=slices) return;
     int step=fused?Warps*16:Split?slices*16:16,group=0;
+    float2 scales{};
     if constexpr(dense) fetch_dense<Warps>(tile[0],kv,physical(pages,r.slot,0),limit);
     else {
         if(start<n) {
             limit=n;
             group=fused?physical(pages,r.slot,start):group_start(pages,selected,r.slot,start,groups,n);
-            stage16<fused>(tile[0],kv,group,n-start);
+            if constexpr(staged) scales=kv.template stage<fused>(reinterpret_cast<int8_t*>(tile[0]),group,n-start);
+            else stage16<fused>(tile[0],kv,group,n-start);
         } else if constexpr(!fused) return;
     }
     const float *q=query+b*4096+(h*8+g)*256+2*x;
+    constexpr int Saved=fused && staged?4:0;
     uint4 data[16];
+    auto local=reinterpret_cast<uint4*>(short_tiles);
+    if constexpr(Saved) local+=4096+threadIdx.x;
     float4 out[16]={};
     #pragma unroll
     for(int j=0;j<16;j++){
         uint2 a=parts(q+j*16),v=parts(q+j*16+8);
-        data[j]={a.x,v.x,a.y,v.y};
+        if(j<Saved) {
+            unsigned addr=unsigned(__cvta_generic_to_shared(local+128*j));
+            asm volatile("st.shared.v4.b32 [%0],{%1,%2,%3,%4};"
+                ::"r"(addr),"r"(a.x),"r"(v.x),"r"(a.y),"r"(v.y):"memory");
+        } else data[j]={a.x,v.x,a.y,v.y};
     }
     float z0=0,z1=0,p0=-CUDART_INF_F,p1=-CUDART_INF_F;
     for(int i=start;i<limit;i+=step) {
         BF *kt=tile[0],*vt=tile[1];
-        if constexpr(dense) {
+        float k0=0,k1=0,va=0,vb=0,vc=0,vd=0;
+        if constexpr(staged) {
+            int t=((i-start)/step)&1;
+            kt=tile[t];
+            k0=__shfl_sync(0xffffffff,scales.x,g);
+            k1=__shfl_sync(0xffffffff,scales.x,g+8);
+            va=__shfl_sync(0xffffffff,scales.y,2*x);
+            vb=__shfl_sync(0xffffffff,scales.y,2*x+1);
+            vc=__shfl_sync(0xffffffff,scales.y,2*x+8);
+            vd=__shfl_sync(0xffffffff,scales.y,2*x+9);
+            if(i+step<n) {
+                group=fused?physical(pages,r.slot,i+step):group_start(pages,selected,r.slot,i+step,groups,n);
+                scales=kv.template stage<fused>(reinterpret_cast<int8_t*>(tile[1-t]),group,n-i-step);
+                __pipeline_wait_prior(1);
+            } else __pipeline_wait_prior(0);
+            __syncwarp();
+        } else if constexpr(dense) {
             kt=tile[(i/16)&1];
             vt=kt+4096;
             if(i+16<limit) {
@@ -984,11 +1112,19 @@ __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pag
         float4 score={};
         #pragma unroll
         for(int j=0;j<16;j++){
-            uint4 keys=load16<false>(kt,j);
-            mma(score,keys,data[j].x,data[j].y);
-            mma(score,keys,data[j].z,data[j].w);
+            uint4 keys;
+            if constexpr(staged) keys=Cache::get_key(reinterpret_cast<int8_t*>(kt),j,k0,k1);
+            else keys=load16<false>(kt,j);
+            uint4 packed;
+            if(j<Saved) {
+                unsigned addr=unsigned(__cvta_generic_to_shared(local+128*j));
+                asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3},[%4];"
+                    :"=r"(packed.x),"=r"(packed.y),"=r"(packed.z),"=r"(packed.w):"r"(addr):"memory");
+            } else packed=data[j];
+            mma(score,keys,packed.x,packed.y);
+            mma(score,keys,packed.z,packed.w);
         }
-        if constexpr(!dense) {
+        if constexpr(!dense && !staged) {
             __syncwarp();
             if(i+step<n) {
                 group=fused?physical(pages,r.slot,i+step):group_start(pages,selected,r.slot,i+step,groups,n);
@@ -1014,14 +1150,16 @@ __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pag
         p1=m1;
         uint2 a0=packed(a,b0),a1=packed(c,d);
         uint4 weights={transpose8(a0.x),transpose8(a1.x),transpose8(a0.y),transpose8(a1.y)};
-        if constexpr(!dense) {
+        if constexpr(!dense && !staged) {
             if(i+step<n) __pipeline_wait_prior(1);
             else __pipeline_wait_prior(0);
             __syncwarp();
         }
         #pragma unroll
         for(int j=0;j<16;j++) {
-            uint4 values=load16<true>(vt,j);
+            uint4 values;
+            if constexpr(staged) values=Cache::get_value(reinterpret_cast<int8_t*>(kt),j,va,vb,vc,vd);
+            else values=load16<true>(vt,j);
             float4 &o=out[j];
             o.x*=f0;
             o.y*=f1;
@@ -1041,7 +1179,7 @@ __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pag
     }
     int head=h*8+x*2;
     if constexpr(fused) {
-        finish_short(reinterpret_cast<float*>(short_tiles),out,{p0,z0},{p1,z1},
+        finish_short<staged>(reinterpret_cast<float*>(short_tiles),out,{p0,z0},{p1,z1},
                      qkv+b*9216+h*4096+256,output+b*4096+h*2048,n);
         return;
     } else if constexpr(Split) {
@@ -1053,24 +1191,27 @@ __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pag
         #pragma unroll
         for(int j=0;j<16;j++) {
             float4 o=out[j];
-            int k=16*j+g;
+            constexpr int shift=staged?1:8;
+            int k=16*j+(staged?2*g:g);
             output[first*256+k]=o.x;
             output[second*256+k]=o.y;
-            output[first*256+k+8]=o.z;
-            output[second*256+k+8]=o.w;
+            output[first*256+k+shift]=o.z;
+            output[second*256+k+shift]=o.w;
         }
         return;
     }
-    const float *gate=qkv+b*9216+head*512+256+g;
-    float *dst=output+b*4096+head*256+g;
+    constexpr int gap=staged?1:8;
+    int offset=staged?2*g:g;
+    const float *gate=qkv+b*9216+head*512+256+offset;
+    float *dst=output+b*4096+head*256+offset;
     #pragma unroll
     for(int j=0;j<16;j++) {
         float4 o=out[j];
         int k=16*j;
         dst[k]=o.x/z0*logistic(gate[k]);
         dst[k+256]=o.y/z1*logistic(gate[k+512]);
-        dst[k+8]=o.z/z0*logistic(gate[k+8]);
-        dst[k+264]=o.w/z1*logistic(gate[k+520]);
+        dst[k+gap]=o.z/z0*logistic(gate[k+gap]);
+        dst[k+256+gap]=o.w/z1*logistic(gate[k+512+gap]);
     }
 }
 
@@ -1095,18 +1236,20 @@ __global__ void merge(const Row *rows,const float *qkv,const float *partial,
     out[r*256+t]=x*logistic(qkv[(r/16)*9216+(r%16)*512+256+t]);
 }
 
+template<class Cache>
 inline void split_grouped(cudaStream_t stream,const Row *rows,const int *pages,const float *qkv,
-                          const float *query,const BF *cache,const int *top,float *out,int m,float *scratch,int parts=0) {
+                          const float *query,Cache cache,const int *top,float *out,int m,float *scratch,int parts=0) {
     if(!parts) parts=std::min(32,480/m);
     float2 *stats=reinterpret_cast<float2*>(scratch+m*16*parts*256);
     grouped<true><<<dim3(m*2,parts),32,0,stream>>>(rows,pages,qkv,query,cache,top,scratch,stats);
     merge<<<m*16,256,0,stream>>>(rows,qkv,scratch,stats,out,parts);
 }
 
+template<class Cache>
 inline void short_attention(cudaStream_t stream,const Row *rows,const int *pages,const float *qkv,
-                            const float *query,const BF *cache,const int *top,float *out,int m,float *scratch) {
-    constexpr int bytes=4*16384;
-    static const auto setup=cudaFuncSetAttribute(grouped<true,4>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
+                            const float *query,Cache cache,const int *top,float *out,int m,float *scratch) {
+    constexpr int bytes=4*16384+(std::is_pointer_v<Cache> ? 0 : 4*2048);
+    static const auto setup=cudaFuncSetAttribute(grouped<true,4,Cache>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
     int full=setup==cudaSuccess && m>96?m:0;
     if(full) grouped<true,4><<<full*2,128,bytes,stream>>>(rows,pages,qkv,query,cache,top,out,nullptr);
     for(int i=full;i<m;i+=120) split_grouped(stream,rows+i,pages,qkv+i*9216,query+i*4096,cache,
@@ -1115,8 +1258,9 @@ inline void short_attention(cudaStream_t stream,const Row *rows,const int *pages
 
 }
 
+template<class Cache>
 inline void launch_attention(cudaStream_t stream,const Row *rows,const int *pages,const float *qkv,
-                             const float *query,const BF *cache,const int *top,float *out,
+                             const float *query,Cache cache,const int *top,float *out,
                              int m,int len,int stride,float *scratch) {
     if(m<=240) {
         for(int i=0;i<m;i+=120) sparse80::split_grouped(stream,rows+i,pages,qkv+i*9216,query+i*4096,cache,

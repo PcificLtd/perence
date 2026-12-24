@@ -12,6 +12,8 @@ TESTS = Path(__file__).resolve().parents[1] / "tests"
 CASES = ("attention attention_bench attention_memory attention_projection block block_ple delta draft experts "
          "graphs hyper hyper_prompt hyper_sigmoid linear loading pages primitives router sampling verify "
          "vision vision_fused vision_model vision_rgb").split()
+HOPPER_CASES = ("contract dense draft experts graphs heads history index links loading pages prompt route "
+                "verify vision windows").split()
 DATA_START = 2 << 20
 ARGS = {
     "attention_bench": ("1x1x4096 16x1x32768 1x8x4096 1x8x8192 1x8x16384 1x8x131072 1x8x1000053 "
@@ -22,28 +24,30 @@ ARGS = {
 }
 
 
-def image_index(image, metadata):
+def image_index(image, metadata, hopper):
+    magic = b"PRCH8F01" if hopper else b"PRCA8I01"
     with image.open("rb") as f:
         prefix = f.read(48)
         size = int.from_bytes(prefix[8:16], "little")
-        if prefix[:8] != b"PRCA8I01" or not 0 < size <= DATA_START - 48:
-            raise ValueError("invalid packed A100 image")
+        if prefix[:8] != magic or not 0 < size <= DATA_START - 48:
+            raise ValueError("invalid image for the selected device")
         header = f.read(size)
         if len(header) != size or hashlib.sha256(header).digest() != prefix[16:]:
-            raise ValueError("A100 image header checksum mismatch")
+            raise ValueError("packed image header checksum mismatch")
     tensors = json.loads(header)["tensors"]
     metadata.write_text("".join(f"{name} {t['offset']} {t['bytes']}\n"
                                 for name, t in tensors.items() if name.startswith("model.visual.")))
     return tensors["model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"]["offset"]
 
 
-def build(source, binary, output):
+def build(source, binary, output, hopper):
+    arch = "sm_90a" if hopper else "sm_80"
     name = source.stem
-    command = ["nvcc", "-arch=sm_80", "-O3", "-std=c++17", "-lineinfo", "-Xptxas=-v",
+    command = ["nvcc", f"-arch={arch}", "-O3", "-std=c++17", "-lineinfo", "-Xptxas=-v",
                "-Xcompiler=-march=native", str(source), "-o", str(binary)]
-    if name in {"attention_projection", "draft", "hyper_prompt", "loading"} or name.startswith("vision"):
+    if hopper or name in {"attention_projection", "draft", "hyper_prompt", "loading"} or name.startswith("vision"):
         command.append("-lcublas")
-    if name in {"pages", "verify"}:
+    if hopper or name in {"pages", "verify"}:
         command.append("-lcuda")
     with (output / "builds" / f"{name}.log").open("w") as log:
         print(*command, file=log, flush=True)
@@ -55,9 +59,12 @@ def build(source, binary, output):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=Path, help="New directory for build logs, disassembly and test results")
-    parser.add_argument("--image", type=Path, help="Packed .a8 file for vision and upload checks")
+    parser.add_argument("--hopper", action="store_true", help="Run the H100 tests instead of the A100 tests")
+    parser.add_argument("--image", type=Path, help="Packed .a8 or .h8 file for vision and upload checks")
     parser.add_argument("--rgb", type=Path, help="A100_RGB_REFERENCE file from the Rust resize test")
     args = parser.parse_args(argv)
+    if args.hopper and args.rgb:
+        parser.error("--rgb is only used by the A100 fixture")
     if args.rgb and (not args.rgb.is_file() or not args.rgb.stat().st_size):
         parser.error("expected a nonempty RGB reference file")
     args.out.mkdir(parents=True)
@@ -72,19 +79,23 @@ def main(argv=None):
     with tempfile.TemporaryDirectory() as folder:
         metadata = Path(folder) / "vision.txt"
         if args.image:
-            hot = image_index(args.image, metadata)
-        for name in CASES:
-            if name == "vision_model" and not args.image:
-                print("Skipping vision_model and loading_image without --image")
+            hot = image_index(args.image, metadata, args.hopper)
+        sources = TESTS.parents[1] / "perence-h100" / "tests" if args.hopper else TESTS
+        vision = "vision" if args.hopper else "vision_model"
+        for name in HOPPER_CASES if args.hopper else CASES:
+            if name == vision and not args.image:
+                print(f"Skipping {vision} and loading_image without --image")
                 continue
             binary = Path(folder) / name
-            build(TESTS / f"{name}.cu", binary, args.out)
-            command = [str(binary), *ARGS.get(name, "").split()]
+            build(sources / f"{name}.cu", binary, args.out, args.hopper)
+            command = [str(binary)]
+            if not args.hopper:
+                command.extend(ARGS.get(name, "").split())
             if name == "experts":
                 command = ["env", "-u", "EXPERTS_COUNTS", "-u", "EXPERTS_POOL", "-u", "EXPERTS_AB", *command]
-            if name in {"vision_model", "vision_rgb"}:
+            if name in {vision, "vision_rgb"}:
                 feed = args.rgb or "/dev/null"
-                if name == "vision_model":
+                if name == vision:
                     feed = metadata
                     command.append(str(args.image))
                 command = ["sh", "-c", 'exec "$@" < "$0"', str(feed), *command]

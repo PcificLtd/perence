@@ -118,13 +118,15 @@ inline void launch_delta(cudaStream_t stream,const Row* rows,int batch,int len,c
     else delta<4,false,Layers><<<dim3(8,32,batch),128,0,stream>>>(rows,len,qkv,ab,a_log,bias,state,y);
 }
 
-__global__ void delta_norm(const float *raw,const float *x,const BF *norm,float *y) {
-    const int h=blockIdx.x*4+threadIdx.x/32;
-    const int i=blockIdx.y,lane=threadIdx.x%32, offset=h*128+lane*4;
-    float4 f=load4(raw+i*4096+offset), z=load4(x+i*12288+8192+offset), w=unpack4(norm+lane*4);
+__device__ __forceinline__ float4 delta_values(const float *raw,const float *x,const BF *norm,int row,int offset) {
+    auto f=load4(raw+row*4096+offset),z=load4(x+row*12288+8192+offset),w=unpack4(norm+offset%128);
     f=scaled(f,rsqrtf(warp_sum(dot4(f,f))/128.f+1e-6f));
-    *reinterpret_cast<float4*>(y+i*4096+offset)={f.x*w.x*logistic(z.x),f.y*w.y*logistic(z.y),
-                                                f.z*w.z*logistic(z.z),f.w*w.w*logistic(z.w)};
+    return {f.x*w.x*logistic(z.x),f.y*w.y*logistic(z.y),f.z*w.z*logistic(z.z),f.w*w.w*logistic(z.w)};
+}
+
+__global__ void delta_norm(const float *raw,const float *x,const BF *norm,float *y) {
+    int row=blockIdx.y,t=blockIdx.x*128+threadIdx.x;
+    reinterpret_cast<float4*>(y)[row*1024+t]=delta_values(raw,x,norm,row,4*t);
 }
 
 __device__ __forceinline__ void winner(float &value,int &id) {

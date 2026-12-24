@@ -1,3 +1,4 @@
+use crate::weights::Format;
 use std::time::Duration;
 
 use qwen4_server::{
@@ -25,6 +26,7 @@ pub struct Job {
     pub thinking: Option<ThinkingBudget>,
     pub thinking_open: bool,
     pub images: Vec<crate::resize::Frame>,
+    pub visual: Option<[u8; 32]>,
     pub response: Replies,
 }
 
@@ -39,6 +41,7 @@ impl Drop for Job {
         self.tokens.zeroize();
         self.clear_images();
         self.scope.zeroize();
+        self.visual.zeroize();
         self.sampling.logit_bias.zeroize();
         self.sampling.seed.zeroize();
     }
@@ -50,6 +53,7 @@ pub enum Event {
     Token(i32),
     Stats {
         drafted: usize,
+        checked: usize,
         accepted: usize,
     },
     Done {
@@ -143,7 +147,14 @@ use tokio::net::TcpListener;
 
 use request::Server;
 
-pub const MODEL: &str = "Qwen4-35B-A3B-INT8";
+impl Format {
+    pub fn model_id(self) -> &'static str {
+        match self {
+            Self::Int8 => "Qwen4-35B-A3B-INT8",
+            Self::Fp8 => "Qwen4-35B-A3B-FP8",
+        }
+    }
+}
 
 pub async fn serve_with_limits(
     listener: TcpListener,
@@ -151,6 +162,7 @@ pub async fn serve_with_limits(
     tx: mpsc::Sender<Job>,
     max_seq_len: usize,
     max_concurrent_slots: usize,
+    format: Format,
 ) -> anyhow::Result<()> {
     let bind = listener.local_addr()?.ip();
     let listener = listener.tap_io(|stream| {
@@ -158,7 +170,7 @@ pub async fn serve_with_limits(
     });
     axum::serve(
         listener,
-        router(tok, tx, max_seq_len, max_concurrent_slots, bind),
+        router_for(tok, tx, max_seq_len, max_concurrent_slots, bind, format),
     )
     .await?;
     Ok(())
@@ -171,7 +183,26 @@ pub fn router(
     max_concurrent_slots: usize,
     bind: std::net::IpAddr,
 ) -> Router {
+    router_for(
+        tok,
+        tx,
+        max_seq_len,
+        max_concurrent_slots,
+        bind,
+        Format::Int8,
+    )
+}
+
+pub fn router_for(
+    tok: Arc<Qwen4Tokenizer>,
+    tx: mpsc::Sender<Job>,
+    max_seq_len: usize,
+    max_concurrent_slots: usize,
+    bind: std::net::IpAddr,
+    format: Format,
+) -> Router {
     let server = Arc::new(Server {
+        model: format.model_id(),
         tok,
         tx,
         max_seq_len,
@@ -183,7 +214,7 @@ pub fn router(
     Router::new()
         .route("/health",get(health))
         .route("/ping",get(health))
-        .route("/v1/models",get(async||Json(json!({"object":"list","data":[{"id":MODEL,"object":"model","owned_by":"perence"}]}))))
+        .route("/v1/models",get(async|State(s):State<Arc<Server>>|Json(json!({"object":"list","data":[{"id":s.model,"object":"model","owned_by":"perence"}]}))))
         .route("/v1/chat/completions",post(chat))
         .route("/v1/realtime",get(realtime::upgrade))
         .route("/v1/ws",get(realtime::upgrade))
@@ -201,7 +232,7 @@ async fn health(State(s): State<Arc<Server>>) -> Response {
     if s.tx.is_closed() {
         return unavailable();
     }
-    Json(json!({"status":"ok","model":MODEL,"max_seq_len":s.max_seq_len,"max_concurrent_slots":s.max_concurrent_slots})).into_response()
+    Json(json!({"status":"ok","model":s.model,"max_seq_len":s.max_seq_len,"max_concurrent_slots":s.max_concurrent_slots})).into_response()
 }
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {

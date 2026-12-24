@@ -131,14 +131,19 @@ static void encode_patches(Device &d,A100Vision &v,const float *patches,int h,in
     v.forward(d,1,h,w);
 }
 
+static void encode(Device &d,A100Vision &v,const uint8_t *rgb,int sh,int sw,int h,int w) {
+    a100_vision::Frame frame{rgb,sh,sw};
+    v.encode_rgb(d,&frame,1,h,w);
+}
+
 static void scrub_bounds(Device &d,A100Vision &v,const std::vector<uint8_t> &rgb) {
     constexpr size_t bytes=416ull*(4304*4+1152*4+4304*2+36*8);
     std::vector<unsigned char> data(bytes+256);
     check(cudaMemsetAsync(v.output,0x51,data.size(),d.stream));
-    v.encode_rgb(d,rgb.data(),260,400,16,26);
-    v.encode_rgb(d,rgb.data(),96,96,2,2);
+    encode(d,v,rgb.data(),260,400,16,26);
+    encode(d,v,rgb.data(),96,96,2,2);
     bool rejected=false;
-    try {v.encode_rgb(d,rgb.data(),97,96,2,2);} catch(const std::invalid_argument&){rejected=true;}
+    try {encode(d,v,rgb.data(),97,96,2,2);} catch(const std::invalid_argument&){rejected=true;}
     assert(rejected);
     v.scrub(d);
     check(cudaMemcpyAsync(data.data(),v.output,data.size(),cudaMemcpyDeviceToHost,d.stream));
@@ -164,7 +169,7 @@ static void rgb_model(Device &d,A100Vision &v,const std::vector<uint8_t> &rgb,in
     encode_patches(d,v,x.data(),h,w);
     check(cudaMemcpyAsync(expected.data(),v.output,expected.size()*4,cudaMemcpyDeviceToHost,d.stream));
     auto run=[&]{
-        v.encode_rgb(d,rgb.data(),h*16,w*16,h,w);
+        encode(d,v,rgb.data(),h*16,w*16,h,w);
         check(cudaStreamSynchronize(d.stream));
     };
     run();
@@ -197,6 +202,9 @@ int main(int argc,char **argv){
     std::vector<uint8_t> rgb(1024*1024*3);
     for(size_t i=0;i<rgb.size();i++) rgb[i]=uint8_t(i*29+i/17);
     scrub_bounds(dev,encoder,rgb);
+#ifdef PERENCE_HOPPER
+    verify_frames(dev,encoder);
+#endif
     Vec x(4*1536),y(2048);
     for(size_t i=0;i<x.size();i++) x[i]=float(int((i*29+i/17)%255)-127)/127.f;
     encode_patches(dev,encoder,x.data(),2,2);

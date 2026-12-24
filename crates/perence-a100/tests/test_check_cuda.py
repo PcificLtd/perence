@@ -12,6 +12,19 @@ import check_cuda as checks
 
 
 class CudaSuite(unittest.TestCase):
+    def test_live_target_follows_the_supplied_checkpoint(self):
+        from runtime_target import Target
+
+        for board, model, image in [("a100", "INT8", "qwen.a8"), ("h100", "FP8", "qwen.h8")]:
+            target = Target({board.upper() + "_CHECKPOINT": "/data"})
+            self.assertEqual(target.model, "Qwen4-35B-A3B-" + model)
+            args = ["/data/" + image, "/data/qwen"]
+            self.assertEqual(target.server(), ["target/release/perence-" + board, *args])
+            sub = "examples/" if board == "h100" else ""
+            self.assertEqual(target.evaluator(), ["target/release/" + sub + board + "-eval", *args])
+        with self.assertRaises(KeyError):
+            Target({}).server()
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -20,6 +33,7 @@ class CudaSuite(unittest.TestCase):
         self.built = {}
         self.runs = {}
         self.failure = None
+        self.arch = "sm_80"
 
     def tool(self, args, *, check, stdout, stderr):
         self.assertTrue(check)
@@ -27,7 +41,7 @@ class CudaSuite(unittest.TestCase):
             binary = Path(args[args.index("-o") + 1])
             self.assertNotIn(self.out, binary.parents)
             self.assertNotIn(binary.stem, self.built)
-            self.assertIn("-arch=sm_80", args)
+            self.assertIn(f"-arch={self.arch}", args)
             self.assertIn("-Xptxas=-v", args)
             if binary.stem in {"pages", "verify"}:
                 self.assertIn("-lcuda", args)
@@ -36,13 +50,13 @@ class CudaSuite(unittest.TestCase):
         else:
             self.assertEqual(args[:2], ["cuobjdump", "-sass"])
             self.assertTrue(Path(args[2]).is_file())
-            stdout.write("sm_80\n")
+            stdout.write(f"{self.arch}\n")
 
     def measure(self, path, command):
         self.assertEqual(path.parent, self.out / "runs")
         self.assertNotIn(path.name, self.runs)
         self.runs[path.name] = command
-        if path.name == "vision_model":
+        if path.name == "vision_model" or (path.name == "vision" and self.arch == "sm_90a"):
             self.assertIn("model.visual.test 256 2", Path(command[3]).read_text())
         return 17 if path.name == self.failure else 0
 
@@ -81,14 +95,50 @@ class CudaSuite(unittest.TestCase):
             self.execute()
         self.assertFalse(any(p.exists() for p in self.built.values()))
 
-    def test_image_and_rust_fixture_are_used_without_copying_weights(self):
+    def image(self, signature):
         image = self.root / "packed image"
-        rgb = self.root / "input file"
-        rgb.write_bytes(b"rgb")
         tensors = {"model.visual.test": {"offset": 256, "bytes": 2},
                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight": {"offset": 4096}}
         header = json.dumps({"tensors": tensors}).encode()
-        image.write_bytes(b"PRCA8I01" + len(header).to_bytes(8, "little") + hashlib.sha256(header).digest() + header)
+        image.write_bytes(signature + len(header).to_bytes(8, "little") + hashlib.sha256(header).digest() + header)
+        return image
+
+    def test_hopper_runs_every_device_test_for_the_fp8_image(self):
+        self.arch = "sm_90a"
+        image = self.image(b"PRCH8F01")
+        self.execute("--hopper", "--image", image)
+        sources = checks.TESTS.parents[1] / "perence-h100" / "tests"
+        self.assertEqual(set(self.built), {p.stem for p in sources.glob("*.cu")})
+        self.assertEqual(set(self.runs), {*self.built, "loading_image"})
+        for name in self.built:
+            command = (self.out / "builds" / f"{name}.log").read_text()
+            self.assertIn(str(sources / f"{name}.cu"), command)
+            self.assertIn("-lcuda", command)
+            self.assertIn("-lcublas", command)
+            self.assertEqual((self.out / "profiles" / f"{name}.sass").read_text(), "sm_90a\n")
+        self.assertIn(str(image), self.runs["vision"])
+        self.assertEqual(self.runs["loading_image"][1:], [str(image), "4096", "2097152"])
+        self.assertFalse(any(p.exists() for p in self.built.values()))
+        self.out = self.root / "wrong-arch"
+        with self.assertRaises(ValueError):
+            self.execute("--image", image)
+        image.write_bytes(image.read_bytes()[:-1] + b".")
+        self.out = self.root / "bad-header"
+        with self.assertRaises(ValueError):
+            self.execute("--hopper", "--image", image)
+
+    def test_hopper_without_image_skips_only_the_model_checks(self):
+        self.arch = "sm_90a"
+        self.execute("--hopper")
+        self.assertIn("loading", self.runs)
+        self.assertNotIn("vision", self.runs)
+        self.assertNotIn("loading_image", self.runs)
+        self.assertEqual(len(self.runs), 15)
+
+    def test_image_and_rust_fixture_are_used_without_copying_weights(self):
+        image = self.image(b"PRCA8I01")
+        rgb = self.root / "input file"
+        rgb.write_bytes(b"rgb")
         self.execute("--image", image, "--rgb", rgb)
         redirect = self.runs["vision_rgb"][:-1]
         self.assertEqual(subprocess.check_output([*redirect, "cat"]), b"rgb")

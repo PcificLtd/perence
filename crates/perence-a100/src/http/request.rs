@@ -72,6 +72,7 @@ pub(super) fn retention(raw: &Value) -> Option<u64> {
 }
 
 pub(super) struct Server {
+    pub model: &'static str,
     pub tok: Arc<Qwen4Tokenizer>,
     pub tx: mpsc::Sender<Job>,
     pub max_seq_len: usize,
@@ -291,7 +292,6 @@ impl Server {
         let consumer = TokenStreamConsumer::new(self.tok.clone(), stops, thinking_open, &tools);
         let (response, rx) = responses();
         let usage = req.stream_options.is_some_and(|v| v.include_usage);
-        let scope = scope.filter(|_| encoded.images.is_empty());
         let cache_write = scope.is_some() && admission.cache_write;
         let ttl = admission
             .cache_ttl()
@@ -313,6 +313,7 @@ impl Server {
             thinking,
             thinking_open,
             images: Vec::new(),
+            visual: None,
             response,
         };
         if !encoded.images.is_empty() {
@@ -323,11 +324,16 @@ impl Server {
                     .0
                     .push(resolve_image_input(&image.url, &policy).map_err(|e| e.to_string())?);
             }
+            let mut digest = job.scope.as_ref().map(|_| Sha256::new());
             let mut patches = 0;
             for input in &inputs.0 {
                 let VisionImageInput::Bytes { bytes, .. } = input else {
                     return Err("image reference requires image bytes".into());
                 };
+                if let Some(h) = &mut digest {
+                    h.update(bytes.len().to_le_bytes());
+                    h.update(bytes);
+                }
                 let image = crate::resize::prepare(bytes).map_err(|e| e.to_string())?;
                 patches += image.grid_thw.1 * image.grid_thw.2 / 4;
                 job.images.push(image);
@@ -335,6 +341,7 @@ impl Server {
                     return Err("image buffer exhausted".into());
                 }
             }
+            job.visual = digest.map(|h| h.finalize().into());
             let grids = job.images.iter().map(|i| i.grid_thw).collect::<Vec<_>>();
             let expanded =
                 expand_image_pad_tokens(&job.tokens, &grids, IMAGE_PAD_ID, VIT_SPATIAL_MERGE_SIZE)?;
@@ -348,7 +355,15 @@ impl Server {
                 self.max_seq_len
             ));
         }
-        let generation = Generation::new(&job, rx, consumer, req.stream, usage, self.tok.as_ref());
+        let generation = Generation::new(
+            &job,
+            rx,
+            consumer,
+            req.stream,
+            usage,
+            self.tok.as_ref(),
+            self.model,
+        );
         Ok((
             Prepared {
                 job,
@@ -430,6 +445,7 @@ impl Server {
                     return;
                 }
                 job.scope = None;
+                job.visual.zeroize();
                 job.cache_write = false;
                 job.ttl = None;
             }
@@ -486,6 +502,7 @@ impl Server {
                 thinking: None,
                 thinking_open: false,
                 images: vec![],
+                visual: None,
                 response,
             },
         })

@@ -1,11 +1,17 @@
 #pragma once
 #include "machine.cuh"
+#include "tiles.cuh"
 #include <cmath>
 #include <cuda_pipeline.h>
 
 namespace a100_vision {
 
 constexpr int max_patches=4096;
+
+struct Frame {
+    const uint8_t *rgb;
+    int height,width;
+};
 
 __global__ void position(const float *patches,const BF *table,const BF *bias,BF *res,float2 *angles,int h,int w) {
     int i=blockIdx.x,t=threadIdx.x,p=i%(h*w);
@@ -236,6 +242,7 @@ inline void activate(cudaStream_t stream,const float *x,const BF *bias,BF *out,i
     else activation<Width,4><<<(n+1023)/1024,256,0,stream>>>(x,bias,out,n);
 }
 
+#ifndef PERENCE_HOPPER
 template<int M,int N>
 __global__ __launch_bounds__(128,3)
 void project_up(const BF *__restrict__ x,const BF *__restrict__ w,const BF *__restrict__ bias,
@@ -247,8 +254,8 @@ void project_up(const BF *__restrict__ x,const BF *__restrict__ w,const BF *__re
     int t=threadIdx.x,lane=t%32,rb=blockIdx.x*M,cb=blockIdx.y*N;
     int mr=(t>>6)*Rows*16,nr=(t/32%2)*Cols*16;
     auto issue=[&](int step,int pos){
-        a100_dense::stage<M,Depth,false>(sm+pos,reinterpret_cast<const int8_t*>(x),rb,n,2*K,step);
-        a100_dense::stage<N,Depth,false>(sm+pos+M*Depth,reinterpret_cast<const int8_t*>(w),cb,F,2*K,step);
+        q4_tiles::stage<M,Depth,false>(sm+pos,reinterpret_cast<const int8_t*>(x),rb,n,2*K,step);
+        q4_tiles::stage<N,Depth,false>(sm+pos+M*Depth,reinterpret_cast<const int8_t*>(w),cb,F,2*K,step);
     };
     #pragma unroll
     for(int j=0;j<S-1;j++){
@@ -267,15 +274,15 @@ void project_up(const BF *__restrict__ x,const BF *__restrict__ w,const BF *__re
         for(int k=0;k<Depth/16;k+=2) {
             uint4 a[Rows];
             int4 b[Cols];
-            unsigned xa=sm+read+a100_dense::address<Depth>(mr+lane%16,k+lane/16);
-            unsigned wa=sm+read+M*Depth+a100_dense::address<Depth>(nr+lane%8+(lane/16)*8,k+(lane/8)%2);
+            unsigned xa=sm+read+q4_tiles::address<Depth>(mr+lane%16,k+lane/16);
+            unsigned wa=sm+read+M*Depth+q4_tiles::address<Depth>(nr+lane%8+(lane/16)*8,k+(lane/8)%2);
             #pragma unroll
             for(int i=0;i<Rows;i++){
-                int4 q=a100_dense::matrix(xa+i*16*Depth);
+                int4 q=q4_tiles::matrix(xa+i*16*Depth);
                 a[i]={unsigned(q.x),unsigned(q.y),unsigned(q.z),unsigned(q.w)};
             }
             #pragma unroll
-            for(int j=0;j<Cols;j++) b[j]=a100_dense::matrix(wa+j*16*Depth);
+            for(int j=0;j<Cols;j++) b[j]=q4_tiles::matrix(wa+j*16*Depth);
             #pragma unroll
             for(int i=0;i<Rows;i++){
                 #pragma unroll
@@ -305,6 +312,8 @@ void project_up(const BF *__restrict__ x,const BF *__restrict__ w,const BF *__re
         }
     }
 }
+
+#endif
 
 __global__ void add_bias(float *x,const BF *bias) {
     int i=blockIdx.x*256+threadIdx.x;
@@ -374,14 +383,18 @@ struct Pair {
 };
 
 inline void expand(Device &d,const BF *x,Pair up,float *tmp,BF *out,int n) {
-    if(n<=192 || (n>288 && n<=384) || (n>576 && n<=768)){
-        d.gemm_bf(x,up.weight,tmp,n,4304,1152);
-        activate<4304>(d.stream,tmp,up.bias,out,n*4304);
-    } else if(n>384 && n<=448) {
+#ifndef PERENCE_HOPPER
+    if(n>384 && n<=448) {
         project_up<64,96><<<dim3((n+63)/64,45),128,0,d.stream>>>(x,up.weight,up.bias,out,n);
-    } else {
-        project_up<96,64><<<dim3((n+95)/96,68),128,0,d.stream>>>(x,up.weight,up.bias,out,n);
+        return;
     }
+    if(n>768 || (n>448 && n<=576) || (n>192 && n<=288)) {
+        project_up<96,64><<<dim3((n+95)/96,68),128,0,d.stream>>>(x,up.weight,up.bias,out,n);
+        return;
+    }
+#endif
+    d.gemm_bf(x,up.weight,tmp,n,4304,1152);
+    activate<4304>(d.stream,tmp,up.bias,out,n*4304);
 }
 
 struct Block {Pair first,qkv,project,second,up,down;};
@@ -427,29 +440,34 @@ struct A100Vision {
         angles=reinterpret_cast<float2*>(work+n*4304);
     }
 
-    void prepare_rgb(Device &d,const uint8_t *rgb,int sh,int sw,int h,int w) {
+    void prepare_rgb(Device &d,const uint8_t *rgb,int sh,int sw,int h,int w,int count=1,int frame=0) {
         using namespace a100_vision;
-        if(!rgb || h<2 || w<2 || h%2 || w%2 || h>max_patches/w ||
+        if(!rgb || count<1 || frame<0 || frame>=count || h<2 || w<2 || h%2 || w%2 || h>max_patches/w/count ||
            sh<1 || sw<1 || sh>48*h || sw>48*w)
             throw std::invalid_argument("invalid image dimensions");
         int n=h*w,rows=h*16,cols=w*16;
         static_assert(48*48*3<=4304*sizeof(BF));
         static_assert(16*48*3<=4304);
         static_assert(16*sizeof(Axis)<=1152*sizeof(BF));
-        layout(n);
+        layout(n*count);
         auto stream=d.stream;
-        auto *src=reinterpret_cast<uint8_t*>(work);
+        auto *patches=work+frame*n*1536;
+        auto *src=reinterpret_cast<uint8_t*>(patches);
         auto *axes=reinterpret_cast<Axis*>(res);
         check(cudaMemcpyAsync(src,rgb,sh*sw*3,cudaMemcpyHostToDevice,stream));
         filter_axes<<<(rows+cols+127)/128,128,0,stream>>>(axes,sh,sw,rows,cols);
         vertical_resize<<<dim3((sw*3+255)/256,rows),256,0,stream>>>(src,axes,output,sw*3);
-        horizontal_patches<<<dim3(n,3),256,0,stream>>>(output,axes+rows,work,sw,w);
+        horizontal_patches<<<dim3(n,3),256,0,stream>>>(output,axes+rows,patches,sw,w);
         check(cudaGetLastError());
     }
 
-    void encode_rgb(Device &d,const uint8_t *rgb,int sh,int sw,int h,int w) {
-        prepare_rgb(d,rgb,sh,sw,h,w);
-        forward(d,1,h,w);
+    void encode_rgb(Device &d,const a100_vision::Frame *frames,int count,int h,int w) {
+        if(!frames || count<1 || count>4) throw std::invalid_argument("invalid image count");
+        for(int i=0;i<count;i++) {
+            const auto &f=frames[i];
+            prepare_rgb(d,f.rgb,f.height,f.width,h,w,count,i);
+        }
+        forward(d,count,h,w);
     }
 
     void forward(Device &d,int t,int h,int w) {
@@ -473,7 +491,9 @@ struct A100Vision {
         }
         d.gemm_bf(hidden,up.weight,output,n/4,4608,4608);
         activate<4608>(stream,output,up.bias,work,n*1152);
-        d.gemm_bf(work,down.weight,output,n/4,2048,4608);
+        int frame=h*w;
+        for(int i=0;i<t;i++)
+            d.gemm_bf(work+i*frame*1152,down.weight,output+i*frame*512,frame/4,2048,4608);
         add_bias<<<n*2,256,0,stream>>>(output,down.bias);
         check(cudaGetLastError());
     }

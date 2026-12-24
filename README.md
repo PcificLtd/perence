@@ -1,5 +1,4 @@
 <p align="center">
-  <!-- Logo concept swap: replace "cart" with "monolith", "prism" or "lanes" below (see assets/README.md) -->
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/perence-cart-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/perence-cart-light.svg">
@@ -8,9 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Run language models on NVIDIA Blackwell, Hopper and Ampere with Rust and CUDA.</strong><br>
-  <strong>Hopper</strong> &middot; Mistral 5 Flash on two H200 SXM cards &nbsp; | &nbsp; <strong>Ampere</strong> &middot; Qwen4 on one A100 SXM4<br>
-  <strong>0.89 s</strong> engine boot (port ready, Muse Glimmer) &middot; <strong>203.5 tok/s</strong> realistic C=1 w/ DFlash-2 &middot; <strong>3.66 s</strong> 2x Spark TP=2 boot w/ vision &middot; <strong>99.11%</strong> coding cache hit &middot; <strong>1M</strong> token needles &middot; <strong>0 MiB</strong> telemetry overhead
+  <a href="#hardware-optimised"><strong>NVIDIA Ampere, Hopper and Blackwell &middot; Google TPU v6e</strong></a><br>
+  <a href="#5-qwen4-on-one-h100-sxm">Qwen4 on one H100 SXM</a> &middot; <strong>591.4 tokens/s</strong> writing one reply &middot; <strong>5,271.7 tokens/s</strong> across 64 requests, including reasoning
 </p>
 
 <p align="center">
@@ -32,7 +30,7 @@
 
 Most inference stacks wrap GPU math inside a Python runtime, trading milliseconds of CPU scheduling overhead, memory fragmentation, and coarse kernel launches for convenience. When short interactive chats share a GPU with long document prefills, that overhead turns into stalled streams, tail-latency spikes, and wasted VRAM.
 
-Perence is an open-source, MIT-licensed inference engine built in Rust and CUDA (NVIDIA’s toolkit for running code on graphics cards). It started as **Pcific Inference** at Pcific Marketplaces Ltd. Each runtime targets a specific model and hardware configuration. The Hopper runtime uses a Python bridge to Mistral’s official tokenizer (the software that converts text into tokens).
+Perence is an open-source, MIT-licensed inference engine. It started as **Pcific Inference** at Pcific Marketplaces Ltd. Each runtime targets a specific model and hardware configuration. The NVIDIA engines use Rust and CUDA (NVIDIA’s toolkit for running code on graphics cards). The Mistral 5 Flash engine uses a Python bridge to Mistral’s official tokenizer (the software that converts text into tokens).
 
 > **Project maturity:** Perence is fast-moving bare-metal software under active development. Expect rough edges as kernels, hardware profiles, and model coverage evolve. Reproducible bug reports and benchmark regressions are welcome in GitHub Issues (credited in the fix PR), and feature/model requests live in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions).
 
@@ -40,11 +38,19 @@ Perence is an open-source, MIT-licensed inference engine built in Rust and CUDA 
 
 ---
 
-## Model & Hardware Matrix
+## Hardware optimised
+
+- **NVIDIA Ampere** runs Qwen4 on [one A100 SXM4](crates/perence-a100/README.md).
+- **NVIDIA Hopper** runs Qwen4 on [one H100 SXM](crates/perence-h100/README.md) or Mistral 5 Flash on [two H200 SXM cards](#hopper--two-h200-sxm-cards).
+- **NVIDIA Blackwell** supports [RTX 5090](#rtx-5090-sm_120a-32-gib), [RTX PRO 6000](#rtx-pro-6000-blackwell-sm_120a-96-gib) and [DGX Spark](#1x--2x-dgx-spark-gb10-sm_121a-128-gib-uma).
+- **Google TPU** (Tensor Processing Unit) runs [Gemma 4 31B](#6-gemma-4-on-google-tpu-v6e) on [one sixth-generation Trillium chip](https://github.com/PcificLtd/perence/blob/3306efc51efcab042b1ad2ddc8a7151eff5bb356/crates/perence-trillium/README.md).
+
+### Model & Hardware Matrix
 
 | Model | GPU Target | Crate | Cold Boot (labeled) | Realistic `C=1` Decode | Batched / Real-Suite Speed | Context & Features |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Mistral 5 Flash** | Hopper, 2x H200 SXM (`sm_90a`) | [`mistral-5-flash-2x-h200`](crates/mistral-5-flash-2x-h200) | Unpublished | Unpublished | Unpublished | Two-card serving, vision, selectable cache precision, [hardware checks](https://github.com/PcificLtd/perence/pull/21) |
+| **Qwen4-35B-A3B** (`FP8` + `DFlash2`) | Hopper, 1x H100 SXM 80 GB (`sm_90a`) | [`perence-h100`](crates/perence-h100) | **1.364 s** ready with the prepared model in host memory | **591.4 tok/s** generation, **530.5 tok/s** including input time in the load test | [**5,271.7 tok/s** total at 64 requests](#5-qwen4-on-one-h100-sxm) | 1,048,576 shared token positions, FP8 or BF16 attention history, vision |
 | **Qwen4-35B-A3B** (`INT8` + `DFlash2`) | Ampere, 1x A100 SXM4 80 GB (`sm_80`) | [`perence-a100`](crates/perence-a100) | **9.54 s** ready after clearing the host file cache, **1.90 s** on repeat | **370.1 tok/s** generation, **367.3 tok/s** end to end (one request) | **1,204.4 validated tok/s** pooled across PCIFIC Quick groups | 1,048,576 tokens shared across up to 64 requests, vision, [results and limitations](https://github.com/PcificLtd/perence/pull/22) |
 | **Muse Glimmer 1.5 30B** (`NVFP4`, ~16 GB dense) | 1x RTX 5090 (`sm_120a`, `1,792 GB/s`) | [`crates/muse-glimmer-5090`](crates/muse-glimmer-5090) | **`0.89 s`** engine boot (PR #15; `2.18 s` H2 first token on v6) | **`203.5 tok/s` wall / `211.1` dec** (`DFlash-2`, Meta `T=1.0`, `1.65` acc/round; plain ceiling ~`110 tok/s`) | **`1,092.6 tok/s`** `C=8`, **`1,652.2`** `C=16` wall (`v6` Meta defaults); `424.9` agg valid HTTP | `512K x 32`, `DFlash-2`, ViT-G/14 vision, `97.33%` coding cache, `6.29 s` `N128K` prefill, WebSockets |
 | **NemoChonk 5 Nano 95B-A7B** (`NVFP4`, ~4.6 GB active) | 2x DGX Spark GB10 (`sm_121a`, `TP=2`) | [`crates/nemochonk`](crates/nemochonk) | **`3.63 s`** (`3.66 s` w/ parallel vision, vs `8.44 s` 1x) | **`102.96 tok/s`** plain (`C=1`); **`110.7 to 126.3`** B-tree prose MTP `d=3..1` (`162.0` Rust code) | **`2,108.3 tok/s`** `C=64` engine FP32 (`2,593.0` opt-in BF16); **`1,044.5`** live HTTP SSE (`T=1.0`) | `2x 321.5K` active (`1M` prefix cap), RoCE v2 RDMA, Pixtral 30L vision, WS prefill v2 |
@@ -163,7 +169,54 @@ Full **PCIFIC-Bench** `default-neutral` (HTTP/SSE) and `realtime` (WebSocket `/v
 
 ---
 
+### 5. Qwen4 on one H100 SXM
+
+One H100 SXM finished **all 596 requests** across four runs. When writing a single reply, Qwen4 generated **591.4 tokens per second** on the H100 and **564.3** on the RTX PRO 6000 SE. Across 64 requests the H100 produced **44.2% more text per second**.
+
+The table includes input time and counts generated tokens (pieces of text), including reasoning. Wait measures time to the first visible words. Power is the estimated average for the card alone. Each column shows the median (middle result) across runs.
+
+| Requests at once | H100 tokens/s | RTX tokens/s | H100 wait (s) | RTX wait (s) | H100 watts | RTX watts |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 530.5 | 519.6 | 1.53 | 1.46 | 404.9 | 323.5 |
+| 2 | 668.7 | 436.3 | 0.80 | 0.71 | 412.1 | 289.7 |
+| 4 | 1,016.7 | 611.1 | 0.45 | 0.83 | 436.1 | 292.0 |
+| 8 | 1,567.5 | 994.5 | 1.71 | 1.84 | 466.3 | 321.5 |
+| 16 | 2,724.7 | 1,620.5 | 3.66 | 4.40 | 514.6 | 292.1 |
+| 32 | 3,393.0 | 2,404.9 | 3.55 | 3.23 | 542.6 | 309.3 |
+| 64 | 5,271.7 | 3,655.3 | 5.82 | 4.66 | 573.5 | 333.7 |
+
+#### PCIFIC Bench and Scenario Bench
+
+PCIFIC Bench counts output in timed groups, including replies that hit a length limit. Scenario Bench measures typical time to completion. Both cards finished without technical errors or timeouts.
+
+| Workload | H100 SXM | RTX PRO 6000 SE | Difference on H100 |
+| --- | ---: | ---: | ---: |
+| PCIFIC Quick | 1,985.2 tokens/s | 1,146.3 tokens/s | 73.2% more output per second |
+| PCIFIC Standard | 2,153.2 tokens/s | 1,261.9 tokens/s | 70.6% more output per second |
+| Scenario large-gpu | 0.757 s | 1.039 s | 27.2% less time |
+| Scenario burst-stress | 0.546 s | 0.658 s | 17.0% less time |
+
+The H100 passed **2,575 of 2,608** PCIFIC turns versus **2,523** on the RTX, but missed 18 turns the RTX passed. The RTX used less energy per answer in all four workloads. Both found the hidden text in a fresh 1,000,053-token document. The first token took 33.76 seconds on the H100 and 28.04 seconds on the RTX.
+
+With the prepared model in host memory, startup took **1.364 seconds** on the H100 and **1.792 seconds** on the RTX. This excludes downloading, packing and the first disk read. The H100 used less card memory and kept a 41 GB lookup file on the host.
+
+We tested the [H100 engine](https://github.com/PcificLtd/perence/pull/25) on top of the [RTX changes](https://github.com/PcificLtd/perence/pull/24). Both ran Qwen4-35B-A3B and DFlash2 on separate hosts with different number formats and power limits (700 W H100, 600 W RTX). PCIFIC could not verify every environment check, so these are unranked development results.
+
+### 6. Gemma 4 on Google TPU v6e
+
+One [Trillium chip](https://docs.cloud.google.com/tpu/docs/v6e) ran the full [Gemma 4 31B model](https://github.com/PcificLtd/perence/pull/26). Across five independent questions, median generation was **109.25 tokens per second** and median time to first token was **55 milliseconds**. All 154 requests finished within the output limit. Across 64 simultaneous long replies, the chip generated **367.52 tokens per second** with a median wait of 42.4 seconds to start.
+
+---
+
 ## Quick Start by GPU
+
+### Hopper | One H100 SXM 80 GB
+
+Follow the [H100 setup guide](crates/perence-h100/README.md) to pack the original high-precision Qwen4 weights as FP8 (eight-bit floating point) and verify them before serving. DFlash2 drafts several tokens for Qwen4 to check together. Attention history defaults to FP8 E4M3, with BF16 (16-bit floating point) available through `--kv-dtype bf16`.
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo build --release --locked -p perence-h100 --features hopper --bins
+```
 
 ### Hopper | Two H200 SXM cards
 

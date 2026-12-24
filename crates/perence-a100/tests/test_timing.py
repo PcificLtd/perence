@@ -12,6 +12,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
+from runtime_target import target
 from test_live import picture, send
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -19,17 +20,16 @@ from natural import parse
 
 
 class Timing(unittest.TestCase):
-    def startup(self, root):
+    def startup(self):
         port = 18721
-        model = "Qwen4-35B-A3B-INT8"
+        model = target.model
         body = json.dumps(dict(model=model, messages=[
             dict(role="system", content="Respond briefly."),
             dict(role="user", content="Cold boot readiness probe.")],
             reasoning_effort="low", max_completion_tokens=16, temperature=0.0,
             stream=True, stream_options=dict(include_usage=True)))
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-        command = ["target/release/perence-a100", str(root / "qwen.a8"), str(root / "qwen"),
-                   "--port", str(port)]
+        command = [*target.server(), "--port", str(port)]
         start = time.perf_counter()
         child = subprocess.Popen(command, text=True, stderr=subprocess.PIPE)
         try:
@@ -51,7 +51,7 @@ class Timing(unittest.TestCase):
             self.assertEqual(child.returncode, 0)
 
     def test_process_to_first_token(self):
-        sample = self.startup(Path(os.environ["A100_CHECKPOINT"]))
+        sample = self.startup()
         print(json.dumps(sample))
         self.assertGreater(sample["ready_s"], 0)
         self.assertGreaterEqual(sample["observed_ready_s"], sample["ready_s"])
@@ -61,23 +61,24 @@ class Timing(unittest.TestCase):
         self.assertGreater(sample["completion_tokens"], 0)
 
     def test_memory_sharing_at_full_capacity(self):
-        root = Path(os.environ["A100_CHECKPOINT"])
-        child = subprocess.Popen(["target/release/perence-a100", str(root / "qwen.a8"),
-                                  str(root / "qwen"), "--port", "18721"], text=True,
+        child = subprocess.Popen([*target.server(), "--port", "18721"], text=True,
                                  stderr=subprocess.PIPE)
         try:
             status = child.stderr.readline()
-            self.assertIn("kv_reserved_bytes=21474836480", status)
+            reserved = 11089739776 if target.hopper else 21474836480
+            self.assertIn(f"kv_reserved_bytes={reserved}", status)
             self.assertIn("shortlist=65812", status)
             self.assertIn("chunk=8192", status)
-            self.assertIn("index_reserved_bytes=671088640", status)
+            index = 681574400 if target.hopper else 671088640
+            self.assertIn(f"index_reserved_bytes={index}", status)
             self.assertLess(int(re.search(r"device_bytes=(\d+)", status)[1]), 39100000000)
             send("Which city is the capital of Wales?", {"X-Perence-ZDR":"true"}, max_tokens=8)
         finally:
             child.terminate()
             lines = child.communicate(timeout=15)[1]
         self.assertIn("peak_index_bytes=10485760", lines)
-        self.assertIn("peak_kv_bytes=335544320", lines)
+        peak = 184549376 if target.hopper else 335544320
+        self.assertIn(f"peak_kv_bytes={peak}", lines)
         self.assertRegex(lines, r"peak_state_bytes=62914560\b")
         self.assertEqual(int(re.search(r"peak_device_bytes=(\d+)", lines)[1]),
                          int(re.search(r"device_bytes=(\d+)", status)[1]))
@@ -85,10 +86,8 @@ class Timing(unittest.TestCase):
 
     @contextmanager
     def timed(self):
-        root = Path(os.environ["A100_CHECKPOINT"])
         with tempfile.TemporaryFile(mode="w+") as log:
-            child = subprocess.Popen(["target/release/perence-a100", str(root / "qwen.a8"), str(root / "qwen"),
-                                      "--timings", "--port", "18721", "--slots", "4", "--capacity", "8192"],
+            child = subprocess.Popen([*target.server(), "--timings", "--port", "18721", "--slots", "4", "--capacity", "8192"],
                                      stderr=log)
             try:
                 end = time.monotonic() + 30
@@ -112,7 +111,7 @@ class Timing(unittest.TestCase):
     def test_disconnect_during_prefill(self):
         source = Path(__file__).resolve().parents[1] / "src" / "weights.rs"
         prompt = "Identify the language used in this extract.\n" + source.read_text()[:17000]
-        request = dict(model="Qwen4-35B-A3B-INT8", stream=True, temperature=0, max_tokens=32,
+        request = dict(model=target.model, stream=True, temperature=0, max_tokens=32,
                        messages=[{"role": "user", "content": prompt}])
         with self.timed() as log:
             conn = http.client.HTTPConnection("127.0.0.1", 18721, timeout=30)
@@ -217,10 +216,11 @@ class Timing(unittest.TestCase):
             q = "Summarize basic bicycle maintenance for a new rider."
             answer, usage = send(q, {"X-Perence-ZDR": "true"}, max_tokens=22)
         lines = self.lines
-        self.assertIn("kv_reserved_bytes=167772160", lines)
+        reserved = 100663296 if target.hopper else 167772160
+        self.assertIn(f"kv_reserved_bytes={reserved}", lines)
         self.assertGreater(int(re.search(r"target_replays=(\d+)", lines)[1]), 0)
         self.assertGreater(int(re.search(r"draft_replays=(\d+)", lines)[1]), 0)
-        self.assertRegex(lines, r"peak_kv_bytes=167772160\b")
+        self.assertRegex(lines, rf"peak_kv_bytes={reserved}\b")
         self.assertLess(int(re.search(r"device_bytes=(\d+)", lines)[1]), 44 << 30)
         self.assertNotIn(q, lines)
         self.assertNotIn(answer, lines)

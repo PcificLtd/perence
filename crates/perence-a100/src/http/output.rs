@@ -2,10 +2,10 @@ use std::{
     collections::HashSet,
     convert::Infallible,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -24,7 +24,7 @@ use qwen4_server::{
 };
 use serde_json::{Value, json};
 
-use super::{Event, Inbox, Job, MODEL};
+use super::{Event, Inbox, Job};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -34,18 +34,21 @@ pub(super) fn next_id() -> u64 {
 
 pub(super) struct Generation {
     pub rx: Inbox,
+    model: &'static str,
     pub id: String,
     pub stream: bool,
     pub cached: usize,
     consumer: TokenStreamConsumer<Arc<Qwen4Tokenizer>>,
     created: u64,
+    submitted: Instant,
+    first: Option<Instant>,
     prompt: usize,
     tokens: usize,
     reasoning: usize,
     thinking: bool,
     open: Option<i32>,
     close: Option<i32>,
-    stats: Option<(usize, usize)>,
+    stats: Option<(usize, usize, usize)>,
     include_usage: bool,
     seen_tools: HashSet<String>,
     next_tool: usize,
@@ -96,8 +99,10 @@ impl Generation {
         stream: bool,
         include_usage: bool,
         tok: &Qwen4Tokenizer,
+        model: &'static str,
     ) -> Self {
         Self {
+            model,
             rx,
             stream,
             include_usage,
@@ -111,6 +116,8 @@ impl Generation {
             close: tok.think_close_id(),
             stats: None,
             id: format!("chatcmpl-{}", next_id()),
+            submitted: Instant::now(),
+            first: None,
             created: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -123,11 +130,18 @@ impl Generation {
 
     pub fn usage(&self) -> Value {
         let mut details = json!({"reasoning_tokens":self.reasoning});
-        if let Some((drafted, accepted)) = self.stats {
+        if let Some((drafted, checked, accepted)) = self.stats {
+            details["checked_prediction_tokens"] = json!(checked);
             details["accepted_prediction_tokens"] = json!(accepted);
             details["rejected_prediction_tokens"] = json!(drafted.saturating_sub(accepted));
         }
-        json!({"prompt_tokens":self.prompt,"completion_tokens":self.tokens,"total_tokens":self.prompt+self.tokens,
+        let ttft = self
+            .first
+            .map(|t| t.duration_since(self.submitted).as_secs_f64() * 1000.);
+        let decode_tps = self
+            .first
+            .map(|t| self.tokens.saturating_sub(1) as f64 / t.elapsed().as_secs_f64().max(1e-9));
+        json!({"ttft_ms":ttft,"decode_tps":decode_tps,"prompt_tokens":self.prompt,"completion_tokens":self.tokens,"total_tokens":self.prompt+self.tokens,
             "prompt_tokens_details":{"cached_tokens":self.cached},"completion_tokens_details":details})
     }
 
@@ -140,11 +154,16 @@ impl Generation {
                 self.cached = n;
                 None
             }
-            Some(Event::Stats { drafted, accepted }) => {
-                self.stats = Some((drafted, accepted));
+            Some(Event::Stats {
+                drafted,
+                checked,
+                accepted,
+            }) => {
+                self.stats = Some((drafted, checked, accepted));
                 None
             }
             Some(Event::Token(id)) => {
+                self.first.get_or_insert_with(Instant::now);
                 self.tokens += 1;
                 if self.close == Some(id) {
                     self.thinking = false;
@@ -185,6 +204,19 @@ impl Generation {
         if let Some(error) = parsed.tool_call_errors.first() {
             return Err(format!("invalid model tool call: {error}"));
         }
+        if let Some(reason) = finish {
+            static RECORD: OnceLock<bool> = OnceLock::new();
+            if *RECORD.get_or_init(|| std::env::var_os("PERENCE_LOG_USAGE").is_some()) {
+                let ns = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                eprintln!(
+                    "{}",
+                    json!({"unix_ns":ns,"finish_reason":reason,"usage":self.usage()})
+                );
+            }
+        }
         Ok(Step { parsed, finish })
     }
 
@@ -202,7 +234,7 @@ impl Generation {
                 break reason;
             }
         };
-        let body = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":MODEL,
+        let body = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,
             "choices":[{"index":0,"message":msg.into_json(),"finish_reason":reason}],"usage":self.usage()});
         let mut response = Json(body).into_response();
         response
@@ -212,7 +244,7 @@ impl Generation {
     }
 
     fn push_chunk(&self, out: &mut String, delta: StreamDeltaPayload, finish: Option<&str>) {
-        let chunk = json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":MODEL,
+        let chunk = json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":self.model,
             "choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
         frame(out, chunk);
     }
@@ -277,7 +309,7 @@ impl Generation {
             if self.include_usage {
                 frame(
                     out,
-                    json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":MODEL,
+                    json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":self.model,
                     "choices":[],"usage":self.usage()}),
                 );
             }
@@ -299,7 +331,7 @@ impl Generation {
         );
         self.serialize(&mut intro, first);
         let stream = stream::unfold((self, intro), |(mut gen_state, mut buf)| async move {
-            while buf.is_empty() {
+            while buf.is_empty() || (gen_state.first.is_none() && !gen_state.finished) {
                 if gen_state.finished {
                     return None;
                 }

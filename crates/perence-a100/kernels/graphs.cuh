@@ -12,6 +12,11 @@
 template<int Limit,bool Background=false>
 class Graphs {
     static_assert(Limit>0);
+#ifdef PERENCE_HOPPER
+    static constexpr bool retire_async=Background;
+#else
+    static constexpr bool retire_async=false;
+#endif
     struct Release {
         void operator()(cudaGraphExec_t exec) const {cudaGraphExecDestroy(exec);}
         void operator()(cudaGraph_t graph) const {cudaGraphDestroy(graph);}
@@ -99,11 +104,22 @@ public:
                 }
             }
             auto capture=record(stream,f);
-            if(active.size()==Limit) active.erase(oldest(active));
-            else if constexpr(Background) {
-                building=id;
-                pending=std::async(std::launch::async,compile,std::move(capture));
-                return;
+            bool full=active.size()==Limit;
+            Exec retired;
+            if(full) {
+                auto victim=oldest(active);
+                if constexpr(retire_async) retired=std::move(victim->second.exec);
+                active.erase(victim);
+            }
+            if constexpr(Background) {
+                if(!full || retire_async) {
+                    building=id;
+                    pending=std::async(std::launch::async,[](Exec old,Capture graph){
+                        old.reset();
+                        return compile(std::move(graph));
+                    },std::move(retired),std::move(capture));
+                    return;
+                }
             }
             it=install(id,compile(std::move(capture)));
             if constexpr(Background) return;

@@ -966,17 +966,20 @@ dependencies = [
 name = "perence-a100"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "axum",
  "base64",
  "bytemuck",
  "futures-util",
+ "getrandom 0.2.17",
  "half",
  "image",
  "libc",
  "memmap2",
  "qwen4-cache",
  "qwen4-core",
+ "qwen4-kernels",
  "qwen4-server",
  "qwen4-weights",
  "serde",
@@ -986,6 +989,17 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tower",
  "zeroize",
+]
+
+[[package]]
+name = "perence-h100"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "perence-a100",
+ "qwen4-core",
+ "qwen4-server",
+ "serde_json",
 ]
 
 [[package]]

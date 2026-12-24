@@ -8,7 +8,8 @@
 
 <p align="center">
   <a href="#hardware-optimised"><strong>NVIDIA Ampere, Hopper and Blackwell &middot; Google TPU v6e</strong></a><br>
-  <a href="#5-qwen4-on-one-h100-sxm">Qwen4 on one H100 SXM</a> &middot; <strong>591.4 tokens/s</strong> writing one reply &middot; <strong>5,271.7 tokens/s</strong> across 64 requests, including reasoning
+  <a href="#5-qwen4-on-one-h100-sxm">Qwen4 on one H100 SXM</a> &middot; <strong>591.4 tokens/s</strong> writing one reply &middot; <strong>5,271.7 tokens/s</strong> across 64 requests, including reasoning<br>
+  <a href="#6-gemma-4-on-google-tpu-v6e">Gemma 4 31B on one Google TPU v6e</a> &middot; <strong>109.25 tokens/s</strong> writing one reply &middot; <strong>55 ms</strong> to the first token
 </p>
 
 <p align="center">
@@ -28,9 +29,9 @@
 
 ## Why Perence
 
-Most inference stacks wrap GPU math inside a Python runtime, trading milliseconds of CPU scheduling overhead, memory fragmentation, and coarse kernel launches for convenience. When short interactive chats share a GPU with long document prefills, that overhead turns into stalled streams, tail-latency spikes, and wasted VRAM.
+Perence runs language models on NVIDIA graphics cards and Google TPUs (Tensor Processing Units, Google’s chips for machine learning). Each engine targets a specific model and chip. For example, the Trillium engine keeps recent conversation history on the chip and moves older history to the host computer so a single chip can handle longer documents.
 
-Perence is an open-source, MIT-licensed inference engine. It started as **Pcific Inference** at Pcific Marketplaces Ltd. Each runtime targets a specific model and hardware configuration. The NVIDIA engines use Rust and CUDA (NVIDIA’s toolkit for running code on graphics cards). The Mistral 5 Flash engine uses a Python bridge to Mistral’s official tokenizer (the software that converts text into tokens).
+Perence started as **Pcific Inference** at Pcific Marketplaces Ltd. It is open source under the MIT licence. The NVIDIA engines use Rust and CUDA (NVIDIA’s toolkit for graphics cards). The Mistral 5 Flash engine also uses Python to convert text into tokens (pieces of text). The Google engine uses Python and C with JAX (a library that compiles numerical calculations for the chip).
 
 > **Project maturity:** Perence is fast-moving bare-metal software under active development. Expect rough edges as kernels, hardware profiles, and model coverage evolve. Reproducible bug reports and benchmark regressions are welcome in GitHub Issues (credited in the fix PR), and feature/model requests live in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions).
 
@@ -43,15 +44,16 @@ Perence is an open-source, MIT-licensed inference engine. It started as **Pcific
 - **NVIDIA Ampere** runs Qwen4 on [one A100 SXM4](crates/perence-a100/README.md).
 - **NVIDIA Hopper** runs Qwen4 on [one H100 SXM](crates/perence-h100/README.md) or Mistral 5 Flash on [two H200 SXM cards](#hopper--two-h200-sxm-cards).
 - **NVIDIA Blackwell** supports [RTX 5090](#rtx-5090-sm_120a-32-gib), [RTX PRO 6000](#rtx-pro-6000-blackwell-sm_120a-96-gib) and [DGX Spark](#1x--2x-dgx-spark-gb10-sm_121a-128-gib-uma).
-- **Google TPU** (Tensor Processing Unit) runs [Gemma 4 31B](#6-gemma-4-on-google-tpu-v6e) on [one sixth-generation Trillium chip](https://github.com/PcificLtd/perence/blob/3306efc51efcab042b1ad2ddc8a7151eff5bb356/crates/perence-trillium/README.md).
+- **Google TPU** (Tensor Processing Unit) runs [Gemma 4 31B](#6-gemma-4-on-google-tpu-v6e) on [one sixth-generation Trillium chip](crates/perence-trillium/README.md).
 
 ### Model & Hardware Matrix
 
-| Model | GPU Target | Crate | Cold Boot (labeled) | Realistic `C=1` Decode | Batched / Real-Suite Speed | Context & Features |
+| Model | Hardware | Engine | Startup | Single reply | Combined performance | Context & features |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Mistral 5 Flash** | Hopper, 2x H200 SXM (`sm_90a`) | [`mistral-5-flash-2x-h200`](crates/mistral-5-flash-2x-h200) | Unpublished | Unpublished | Unpublished | Two-card serving, vision, selectable cache precision, [hardware checks](https://github.com/PcificLtd/perence/pull/21) |
 | **Qwen4-35B-A3B** (`FP8` + `DFlash2`) | Hopper, 1x H100 SXM 80 GB (`sm_90a`) | [`perence-h100`](crates/perence-h100) | **1.364 s** ready with the prepared model in host memory | **591.4 tok/s** generation, **530.5 tok/s** including input time in the load test | [**5,271.7 tok/s** total at 64 requests](#5-qwen4-on-one-h100-sxm) | 1,048,576 shared token positions, FP8 or BF16 attention history, vision |
 | **Qwen4-35B-A3B** (`INT8` + `DFlash2`) | Ampere, 1x A100 SXM4 80 GB (`sm_80`) | [`perence-a100`](crates/perence-a100) | **9.54 s** ready after clearing the host file cache, **1.90 s** on repeat | **370.1 tok/s** generation, **367.3 tok/s** end to end (one request) | **1,204.4 validated tok/s** pooled across PCIFIC Quick groups | 1,048,576 tokens shared across up to 64 requests, vision, [results and limitations](https://github.com/PcificLtd/perence/pull/22) |
+| **Gemma 4 31B** (FP8) | One Google TPU v6e (Trillium) | [`perence-trillium`](crates/perence-trillium) | **7.51 s** to first text on restart with prepared weights and compiled programs | **109.25 tok/s** during generation | [**367.52 tok/s** across 64 long replies](#6-gemma-4-on-google-tpu-v6e) | 262,144 token limit, vision and structured replies |
 | **Muse Glimmer 1.5 30B** (`NVFP4`, ~16 GB dense) | 1x RTX 5090 (`sm_120a`, `1,792 GB/s`) | [`crates/muse-glimmer-5090`](crates/muse-glimmer-5090) | **`0.89 s`** engine boot (PR #15; `2.18 s` H2 first token on v6) | **`203.5 tok/s` wall / `211.1` dec** (`DFlash-2`, Meta `T=1.0`, `1.65` acc/round; plain ceiling ~`110 tok/s`) | **`1,092.6 tok/s`** `C=8`, **`1,652.2`** `C=16` wall (`v6` Meta defaults); `424.9` agg valid HTTP | `512K x 32`, `DFlash-2`, ViT-G/14 vision, `97.33%` coding cache, `6.29 s` `N128K` prefill, WebSockets |
 | **NemoChonk 5 Nano 95B-A7B** (`NVFP4`, ~4.6 GB active) | 2x DGX Spark GB10 (`sm_121a`, `TP=2`) | [`crates/nemochonk`](crates/nemochonk) | **`3.63 s`** (`3.66 s` w/ parallel vision, vs `8.44 s` 1x) | **`102.96 tok/s`** plain (`C=1`); **`110.7 to 126.3`** B-tree prose MTP `d=3..1` (`162.0` Rust code) | **`2,108.3 tok/s`** `C=64` engine FP32 (`2,593.0` opt-in BF16); **`1,044.5`** live HTTP SSE (`T=1.0`) | `2x 321.5K` active (`1M` prefix cap), RoCE v2 RDMA, Pixtral 30L vision, WS prefill v2 |
 | **NemoChonk 5 Nano 95B-A7B** (`NVFP4`, ~4.6 GB active) | 1x RTX PRO 6000 (`sm_120a`, `1,792 GB/s`) | [`crates/NemoChunk-Nano-PB6000`](crates/NemoChunk-Nano-PB6000) | **`2.30 s`** (`53.85 GiB` + Pixtral 30L vision) | **`258.1 tok/s`** prose (`H4`), **`295.5 to 311.3`** HTML+JS (`T=1.0`), **`297.6 / 304.5`** JSON (`MTP`, `1.41` acc/step) | **`793.0 tok/s`** `B2 C=12` HTTP / **`744.6`** WS valid goodput; **`281.8`** agg valid HTTP | `1M` capable, `3.84 s` `N128K` cold prefill, Pixtral 30L vision, `1.24 J/tok` |
@@ -204,11 +206,13 @@ We tested the [H100 engine](https://github.com/PcificLtd/perence/pull/25) on top
 
 ### 6. Gemma 4 on Google TPU v6e
 
-One [Trillium chip](https://docs.cloud.google.com/tpu/docs/v6e) ran the full [Gemma 4 31B model](https://github.com/PcificLtd/perence/pull/26). Across five independent questions, median generation was **109.25 tokens per second** and median time to first token was **55 milliseconds**. All 154 requests finished within the output limit. Across 64 simultaneous long replies, the chip generated **367.52 tokens per second** with a median wait of 42.4 seconds to start.
+One [Trillium chip](https://docs.cloud.google.com/tpu/docs/v6e) ran the full [Gemma 4 31B model](crates/perence-trillium/README.md). Across five independent questions, median generation was **109.25 tokens per second** and median time to first token was **55 milliseconds**. All 154 requests in the [full-answer test](https://github.com/PcificLtd/perence/pull/26) finished within the output limit.
+
+At 64 simultaneous long replies, the chip generated **367.52 tokens per second** in total. The median wait for a reply to start was 42.4 seconds at that load. These results use a different model from the NVIDIA tests above.
 
 ---
 
-## Quick Start by GPU
+## Quick Start by Hardware
 
 ### Hopper | One H100 SXM 80 GB
 
@@ -235,6 +239,12 @@ Build on Linux with CUDA 12.8. Follow the [A100 setup guide](crates/perence-a100
 ```sh
 cargo build --release --locked -p perence-a100 --features ampere --bins
 ```
+
+### Google Trillium | One v6e TPU
+
+Use a single-chip Google Cloud worker (`ct6e-standard-1t`) with Python 3.12. The [Trillium setup guide](crates/perence-trillium/README.md#run-it) gives the exact Gemma 4 31B model and assistant versions, installation commands and a first request.
+
+Allow about 63 GB of disk space for the original weights and another 34 GB for the packed model. The server checks that it can see exactly one v6e chip before it loads the model.
 
 ### RTX 5090 (`sm_120a`, 32 GiB)
 
@@ -337,6 +347,8 @@ crates/
   qwen4-server/           # Continuous-batching scheduler, OpenAI HTTP/SSE & WS server
   mistral-5-flash-2x-h200/ # Hopper, Mistral 5 Flash on two H200 SXM cards
   perence-a100/           # Ampere, Qwen4 INT8 and DFlash2 on one A100 SXM4
+  perence-h100/           # Hopper, Qwen4 FP8 and DFlash2 on one H100 SXM
+  perence-trillium/       # Google, Gemma 4 31B FP8 on one Trillium v6e TPU
   perence-5090/           # RTX 5090 Green Context runtime for Qwen4 (170 SMs, 60 MiB L2)
   perence-pro6000/        # RTX PRO 6000 Green Context runtime for Qwen4 (188 SMs, 128 MiB L2)
   perence-pro6000-v51/    # Experimental PRO 6000 v51 profile

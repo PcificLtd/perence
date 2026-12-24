@@ -6322,7 +6322,11 @@ fn check_v17_tc_shape(name: &'static str, n: usize, k: usize, batch: usize) -> R
 
 fn nvfp4_tc_row_v17(w_row: &[u8], s_row: &[u8], x_h: &[f32]) -> f32 {
     let mut warp_acc = [0.0f32; V17_TC_WARPS];
-    for (g, (w_grp, &sc_raw)) in w_row.chunks_exact(NVFP4_GROUP_SIZE / 2).zip(s_row).enumerate() {
+    for (g, (w_grp, &sc_raw)) in w_row
+        .as_chunks::<{ NVFP4_GROUP_SIZE / 2 }>().0.iter()
+        .zip(s_row)
+        .enumerate()
+    {
         let x_blk = &x_h[g * NVFP4_GROUP_SIZE..(g + 1) * NVFP4_GROUP_SIZE];
         let mut dot = 0.0f32;
         for (p, &b) in w_grp.iter().enumerate() {
@@ -6435,8 +6439,8 @@ pub fn dflash2_gemv_fp8_tc_b8_v17_ref(
             let x_row = &x[b * k..(b + 1) * k];
             let mut warp_acc = [0.0f32; V17_TC_WARPS];
             for (c, (w_chunk, x_chunk)) in w_row
-                .chunks_exact(V17_TC_K_CHUNK)
-                .zip(x_row.chunks_exact(V17_TC_K_CHUNK))
+                .as_chunks::<V17_TC_K_CHUNK>().0.iter()
+                .zip(x_row.as_chunks::<V17_TC_K_CHUNK>().0.iter())
                 .enumerate()
             {
                 let acc = &mut warp_acc[c % V17_TC_WARPS];
@@ -6465,7 +6469,7 @@ pub fn fused_top8_and_shared_down_v17_ref(
     check_len("gate_w", HIDDEN_SIZE, gate_w.len())?;
     check_len("x_in", batch_size * HIDDEN_SIZE, x_in.len())?;
     let gate_scalar: Vec<f32> = x_in
-        .chunks_exact(HIDDEN_SIZE)
+        .as_chunks::<HIDDEN_SIZE>().0.iter()
         .map(|x_tok| {
             let gate_dot = gate_w.iter().zip(x_tok).fold(0.0f32, |acc, (w, &x)| w.to_f32().mul_add(x, acc));
             1.0f32 / (1.0f32 + (-gate_dot).exp())
@@ -6665,8 +6669,8 @@ pub fn fused_router_and_shared_gate_up_tc_b8_v18_ref(
             let w_row = &weights.router_w_bf16[e * k..(e + 1) * k];
             let mut warp_acc = [0.0f32; V17_TC_WARPS];
             for (c, (w_chunk, x_chunk)) in w_row
-                .chunks_exact(V17_TC_K_CHUNK)
-                .zip(split.chunks_exact(V17_TC_K_CHUNK))
+                .as_chunks::<V17_TC_K_CHUNK>().0.iter()
+                .zip(split.as_chunks::<V17_TC_K_CHUNK>().0.iter())
                 .enumerate()
             {
                 let acc = &mut warp_acc[c % V17_TC_WARPS];
@@ -6713,8 +6717,8 @@ pub fn dflash2_gemv_bf16_tc_b8_v18_ref(w: &[bf16], x: &[bf16], y: &mut [bf16], p
         for b in 0..batch {
             let mut warp_acc = [0.0f32; V17_TC_WARPS];
             for (c, (w_chunk, x_chunk)) in w_row
-                .chunks_exact(V17_TC_K_CHUNK)
-                .zip(x[b * k..(b + 1) * k].chunks_exact(V17_TC_K_CHUNK))
+                .as_chunks::<V17_TC_K_CHUNK>().0.iter()
+                .zip(x[b * k..(b + 1) * k].as_chunks::<V17_TC_K_CHUNK>().0.iter())
                 .enumerate()
             {
                 let acc = &mut warp_acc[c % V17_TC_WARPS];
@@ -6860,8 +6864,8 @@ pub fn moe_nvfp4_down_atomic_v19_ref(
 fn bf16_hilo_tc_row_v19(w_row: &[bf16], x_split: &[(f32, f32)]) -> f32 {
     let mut warp_acc = [0.0f32; V17_TC_WARPS];
     for (c, (w_chunk, x_chunk)) in w_row
-        .chunks_exact(V17_TC_K_CHUNK)
-        .zip(x_split.chunks_exact(V17_TC_K_CHUNK))
+        .as_chunks::<V17_TC_K_CHUNK>().0.iter()
+        .zip(x_split.as_chunks::<V17_TC_K_CHUNK>().0.iter())
         .enumerate()
     {
         let acc = &mut warp_acc[c % V17_TC_WARPS];

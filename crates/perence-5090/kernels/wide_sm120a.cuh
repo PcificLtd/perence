@@ -74,21 +74,36 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
     const float* __restrict__ mid_gs,
     float* __restrict__ block_out
 ) {
-    static_assert(NUM_STRIPS == 1 || NUM_STRIPS == 2, "RTX 5090 wide-L2 uses 1 or 2 strips");
+    static_assert(NUM_STRIPS == 1 || NUM_STRIPS == 2 || NUM_STRIPS == 4);
     constexpr int N_BLOCKS_PER_STRIP = 32 / NUM_STRIPS;
     constexpr int N_GROUP = 4;
     constexpr int N_GROUPS_PER_STRIP = N_BLOCKS_PER_STRIP / N_GROUP;
-    constexpr int G_SHIFT = (NUM_STRIPS == 1) ? 3 : 2;
     constexpr int G_MASK = N_GROUPS_PER_STRIP - 1;
 
-    __shared__ __align__(128) uint8_t s_a_full[64][256];
     __shared__ __align__(16) uint8_t s_asc_full[64][32];
+#if defined(QWEN4_PRO6000_SM120A)
+    __shared__ __align__(128) uint8_t s_a_full[4][64][64];
+    constexpr int M_STEPS = 2;
+    union __align__(128) WideScratch {
+        uint8_t weights[2][64][64];
+        float out[32][64];
+    };
+    __shared__ WideScratch scratch;
+    auto& s_w = scratch.weights;
+    auto& s_out = scratch.out;
+    __shared__ __align__(16) uint8_t s_wsc[4][64][8];
+#else
+    __shared__ __align__(128) uint8_t s_a_full[64][256];
+    constexpr int M_STEPS = 1;
     __shared__ __align__(128) uint8_t s_w[2][64][64];
     __shared__ __align__(16) uint8_t s_wsc[2][64][8];
-    __shared__ __align__(16) int32_t s_tok[64];
-    __shared__ __align__(16) int32_t s_ts[64];
-    __shared__ __align__(16) float s_scale[64];
     __shared__ __align__(16) float s_out[16][64];
+#endif
+    __shared__ __align__(16) int32_t s_tok[64];
+#if !defined(QWEN4_PRO6000_SM120A)
+    __shared__ __align__(16) int32_t s_ts[64];
+#endif
+    __shared__ __align__(16) float s_scale[64];
     const uint64_t evict_pol = createpolicy_l2_evict_first_sm120();
 
     pdl_wait_primary();
@@ -110,7 +125,7 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
     for (int strip = 0; strip < NUM_STRIPS; ++strip) {
         const int nb_base = strip * N_BLOCKS_PER_STRIP;
         for (int work = blockIdx.x; work < strip_work; work += gridDim.x) {
-            const int tile_id = work >> G_SHIFT;
+            const int tile_id = work / N_GROUPS_PER_STRIP;
             const int grp = work & G_MASK;
             const int nb_grp0 = nb_base + (grp << 2);
             const int e = v34_bsearch_expert(tile_offsets, tile_id);
@@ -121,7 +136,40 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
             const int tile_m = min(64, e_cnt - row0);
             if (tile_m <= 0) continue;
 
+            const bool cache_w = (e_cnt > 64);
+            auto stage_w = [&](int nb, int kt) {
+                const int n_base = nb << 6;
+                const size_t w_row_off = ((size_t)e * 2048 + n_base + ar) * 256 + ac;
+                const size_t sc_row_off = ((size_t)e * 2048 + n_base + ar) * 32;
+                const int st = kt & 1;
+                const size_t nk = (size_t)kt * 64;
+                if (cache_w) {
+                    cp_async_cg_16b_l2_256b_zero_sm120a(&s_w[st][ar][sw_ac], down_u8 + w_row_off + nk, true);
+                } else {
+                    cp_async_cg_16b_evict_first_5090(&s_w[st][ar][sw_ac], down_u8 + w_row_off + nk, evict_pol);
+                }
+#if defined(QWEN4_PRO6000_SM120A)
+                if (kt == 0) {
+                    cp_async_ca_8b_5090(&s_wsc[t][ar ^ (t << 2)][0], down_sc + sc_row_off + t * 8);
+                }
+#else
+                if (ac == 0) {
+                    cp_async_ca_8b_5090(&s_wsc[st][ar][0], down_sc + sc_row_off + (size_t)kt * 8);
+                }
+#endif
+                v9p_cp_async_commit();
+            };
+
             const float d_ts = down_ts[e];
+#if defined(QWEN4_PRO6000_SM120A)
+            const bool valid = ar < tile_m;
+            const int ts = valid ? sorted_tok_slot[e_off + row0 + ar] : -1;
+            if (t == 0) {
+                s_tok[ar] = valid ? (ts >> 3) : -1;
+                s_scale[ar] = valid ? (mid_gs[ts] * d_ts * topk_weights[ts]) : 0.0f;
+            }
+            const int ts_ar = ts;
+#else
             if (tid < 64) {
                 const bool valid = (tid < tile_m);
                 const int ts = valid ? sorted_tok_slot[e_off + row0 + tid] : -1;
@@ -132,6 +180,7 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
             __syncthreads();
 
             const int ts_ar = s_ts[ar];
+#endif
             const bool live_ar = (ts_ar >= 0);
             const size_t a_base = live_ar ? ((size_t)ts_ar * 256 + ac) : 0u;
             #pragma unroll
@@ -139,16 +188,26 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
                 const uint4 av = live_ar
                     ? *reinterpret_cast<const uint4*>(mid_packed + a_base + (size_t)kt * 64)
                     : make_uint4(0u, 0u, 0u, 0u);
+#if defined(QWEN4_PRO6000_SM120A)
+                *reinterpret_cast<uint4*>(&s_a_full[kt][ar][sw_ac]) = av;
+#else
                 *reinterpret_cast<uint4*>(&s_a_full[ar][(kt << 6) + sw_ac]) = av;
+#endif
             }
+#if defined(QWEN4_PRO6000_SM120A)
+            const int sc = (tid & 3) << 3;
+            const uint2 asv = live_ar
+                ? *reinterpret_cast<const uint2*>(mid_scales + (size_t)ts_ar * 32 + sc)
+                : make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(&s_asc_full[ar][sc ^ (((ar >> 2) & 3) << 3)]) = asv;
+#else
             if (ac < 32) {
                 const uint4 asv = live_ar
                     ? *reinterpret_cast<const uint4*>(mid_scales + (size_t)ts_ar * 32 + ac)
                     : make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(&s_asc_full[ar][ac]) = asv;
             }
-
-            const bool cache_w = (e_cnt > 64);
+#endif
 
             #pragma unroll 1
             for (int ng = 0; ng < N_GROUP; ++ng) {
@@ -165,58 +224,66 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
                     }
                 }
 
-                const size_t w_row_off = ((size_t)e * 2048 + n_base + ar) * 256 + ac;
-                const size_t sc_row_off = ((size_t)e * 2048 + n_base + ar) * 32;
-                auto stage_w = [&](int kt) {
-                    const int st = kt & 1;
-                    const size_t nk = (size_t)kt * 64;
-                    const size_t nks = (size_t)kt * 8;
-                    if (cache_w) {
-                        cp_async_cg_16b_l2_256b_zero_sm120a(&s_w[st][ar][sw_ac], down_u8 + w_row_off + nk, true);
-                    } else {
-                        cp_async_cg_16b_evict_first_5090(&s_w[st][ar][sw_ac], down_u8 + w_row_off + nk, evict_pol);
-                    }
-                    if (ac == 0) {
-                        cp_async_ca_8b_5090(&s_wsc[st][ar][0], down_sc + sc_row_off + nks);
-                    }
-                    v9p_cp_async_commit();
-                };
-
-                stage_w(0);
+                stage_w(nb, 0);
                 #pragma unroll 1
                 for (int kt = 0; kt < 4; ++kt) {
                     const int st = kt & 1;
                     if (kt + 1 < 4) {
-                        stage_w(kt + 1);
+                        stage_w(nb, kt + 1);
                         v9p_cp_async_wait<1>();
                     } else {
                         v9p_cp_async_wait<0>();
                     }
                     __syncthreads();
 
+#if !defined(QWEN4_PRO6000_SM120A)
                     const int kt_off = kt << 6;
+#endif
                     const int kts_off = kt << 3;
                     #pragma unroll
                     for (int ks = 0; ks < 2; ++ks) {
+#if defined(QWEN4_PRO6000_SM120A)
+                        const int wr = (nw << 4) + ((lane & 16) >> 1) + (lane & 7);
+                        const int wc = v26_swz64(wr, (ks << 5) + ((lane & 8) << 1));
+                        uint32_t bf[2][2];
+                        ldmatrix_m8n8_x4_bf16_v36(&s_w[st][wr][wc], bf[0][0], bf[0][1], bf[1][0], bf[1][1]);
+#else
                         const int bo = (ks << 5) + (t << 2);
+#endif
                         const int so = ks << 2;
                         uint32_t af[2][4];
                         uint32_t sfa[2];
                         #pragma unroll
                         for (int mt = 0; mt < 2; ++mt) {
                             const int r = (mg << 5) + (mt << 4) + g;
+#if defined(QWEN4_PRO6000_SM120A)
+                            const int mr = (mg << 5) + (mt << 4) + (lane & 15);
+                            const int mc = (ks << 5) + (lane & 16);
+                            ldmatrix_m8n8_x4_bf16_v36(&s_a_full[kt][mr][v26_swz64(mr, mc)],
+                                af[mt][0], af[mt][1], af[mt][2], af[mt][3]);
+                            const int sr = r + ((t & 1) << 3);
+                            const int scol = (kts_off + so) ^ (((sr >> 2) & 3) << 3);
+                            sfa[mt] = *reinterpret_cast<const uint32_t*>(&s_asc_full[sr][scol]);
+#else
                             af[mt][0] = lds_b32_v26(&s_a_full[r][kt_off + v26_swz64(r, bo)]);
                             af[mt][1] = lds_b32_v26(&s_a_full[r + 8][kt_off + v26_swz64(r + 8, bo)]);
                             af[mt][2] = lds_b32_v26(&s_a_full[r][kt_off + v26_swz64(r, bo + 16)]);
                             af[mt][3] = lds_b32_v26(&s_a_full[r + 8][kt_off + v26_swz64(r + 8, bo + 16)]);
                             sfa[mt] = *reinterpret_cast<const uint32_t*>(&s_asc_full[r + ((t & 1) << 3)][kts_off + so]);
+#endif
                         }
                         #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) {
                             const int n = (nw << 4) + (nt << 3) + g;
+#if defined(QWEN4_PRO6000_SM120A)
+                            const uint32_t b0 = bf[nt][0];
+                            const uint32_t b1 = bf[nt][1];
+                            const uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_wsc[kt][n ^ (kt << 2)][so]);
+#else
                             const uint32_t b0 = lds_b32_v26(&s_w[st][n][v26_swz64(n, bo)]);
                             const uint32_t b1 = lds_b32_v26(&s_w[st][n][v26_swz64(n, bo + 16)]);
                             const uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_wsc[st][n][so]);
+#endif
                             #pragma unroll
                             for (int mt = 0; mt < 2; ++mt) {
                                 mma_nvfp4_m16n8k64_v26(
@@ -229,30 +296,56 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
                     __syncthreads();
                 }
 
+#if defined(QWEN4_PRO6000_SM120A)
+                const int col4 = (lane & 15) << 2;
+#else
                 const int col_v2 = n_base + (lane << 1);
+#endif
                 #pragma unroll
                 for (int half_mg = 0; half_mg < 2; ++half_mg) {
                     #pragma unroll
-                    for (int mt = 0; mt < 2; ++mt) {
-                        const int r_base = (half_mg << 5) + (mt << 4);
+                    for (int first = 0; first < 2; first += M_STEPS) {
+                        const int r_base = (half_mg << 5) + (first << 4);
                         if (r_base >= tile_m) continue;
                         if (mg == half_mg) {
-                            const int r0 = r_base + g;
-                            const int r1 = r0 + 8;
-                            const float sc0 = (r0 < tile_m) ? s_scale[r0] : 0.0f;
-                            const float sc1 = (r1 < tile_m) ? s_scale[r1] : 0.0f;
                             #pragma unroll
-                            for (int nt = 0; nt < 2; ++nt) {
-                                const int lc = (nw << 4) + (nt << 3) + (t << 1);
-                                *reinterpret_cast<float2*>(&s_out[g][lc]) =
-                                    make_float2(acc[mt][nt][0] * sc0, acc[mt][nt][1] * sc0);
-                                *reinterpret_cast<float2*>(&s_out[g + 8][lc]) =
-                                    make_float2(acc[mt][nt][2] * sc1, acc[mt][nt][3] * sc1);
+                            for (int local = 0; local < M_STEPS; ++local) {
+                                const int mt = first + local;
+                                const int out_row = (local << 4) + g;
+                                const int r0 = r_base + out_row;
+                                const int r1 = r0 + 8;
+                                const float sc0 = (r0 < tile_m) ? s_scale[r0] : 0.0f;
+                                const float sc1 = (r1 < tile_m) ? s_scale[r1] : 0.0f;
+                                #pragma unroll
+                                for (int nt = 0; nt < 2; ++nt) {
+#if defined(QWEN4_PRO6000_SM120A)
+                                    const int lc = ((nw << 4) + (nt << 3) + (t << 1)) ^ ((g & 3) << 3);
+#else
+                                    const int lc = (nw << 4) + (nt << 3) + (t << 1);
+#endif
+                                    *reinterpret_cast<float2*>(&s_out[out_row][lc]) =
+                                        make_float2(acc[mt][nt][0] * sc0, acc[mt][nt][1] * sc0);
+                                    *reinterpret_cast<float2*>(&s_out[out_row + 8][lc]) =
+                                        make_float2(acc[mt][nt][2] * sc1, acc[mt][nt][3] * sc1);
+                                }
                             }
                         }
                         __syncthreads();
 
-                        const int lim = min(16, tile_m - r_base);
+                        const int lim = min(M_STEPS * 16, tile_m - r_base);
+#if defined(QWEN4_PRO6000_SM120A)
+                        #pragma unroll 1
+                        for (int lr = tid >> 4; lr < lim; lr += 16) {
+                            const int tok = s_tok[r_base + lr];
+                            if (tok >= 0) {
+                                const int lc = col4 ^ ((lr & 3) << 3);
+                                const float4 v = *reinterpret_cast<const float4*>(&s_out[lr][lc]);
+                                float* dst = block_out + (size_t)tok * 2048ULL + n_base + col4;
+                                asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1, %2, %3, %4};"
+                                    :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+                            }
+                        }
+#else
                         #pragma unroll 1
                         for (int lr = warp; lr < lim; lr += 8) {
                             const int tok = s_tok[r_base + lr];
@@ -261,12 +354,18 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
                                 red_global_add_v2_f32_sm120a(block_out + (size_t)tok * 2048ULL + col_v2, v.x, v.y);
                             }
                         }
-                        if (r_base + 16 < tile_m) {
+#endif
+                        if (r_base + M_STEPS * 16 < tile_m || (M_STEPS == 2 && ng + 1 < N_GROUP)) {
                             __syncthreads();
                         }
                     }
                 }
             }
+#if defined(QWEN4_PRO6000_SM120A)
+            if (work + gridDim.x < strip_work || strip + 1 < NUM_STRIPS) {
+                __syncthreads();
+            }
+#endif
         }
     }
 
@@ -314,6 +413,28 @@ extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_2s
         sorted_tok_slot, topk_weights, mid_packed, mid_scales, mid_gs, block_out
     );
 }
+
+#if defined(QWEN4_PRO6000_SM120A)
+extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_4strip_pro6000_sm120a(
+    const uint8_t* __restrict__ down_u8,
+    const uint8_t* __restrict__ down_sc,
+    const float* __restrict__ down_ts,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ tile_offsets,
+    const int32_t* __restrict__ sorted_tok_slot,
+    const float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ mid_packed,
+    const uint8_t* __restrict__ mid_scales,
+    const float* __restrict__ mid_gs,
+    float* __restrict__ block_out
+) {
+    rtx5090::moe_w4a4_tma_down_reduce_wide_l2_impl<4>(
+        down_u8, down_sc, down_ts, expert_counts, expert_offsets, tile_offsets,
+        sorted_tok_slot, topk_weights, mid_packed, mid_scales, mid_gs, block_out
+    );
+}
+#endif
 
 extern "C" __global__ __cluster_dims__(1, 4, 1) __launch_bounds__(256, 4)
 void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
@@ -574,9 +695,14 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
     pdl_wait_primary();
 
     float acc_down[4];
+#if defined(QWEN4_PRO6000_SM120A)
+    nvfp4_tc_accum_v17_sm120<false, 4>(st_down, X_fp16 + (size_t)k_slice * 1024,
+        8192, 1024, B, warp_id, lane, acc_down);
+#else
     nvfp4_tc_accum_v17_sm120(
         st_down, X_fp16 + (size_t)k_slice * 1024, 8192, 1024, B, warp_id, lane, acc_down
     );
+#endif
     tc_tile_stash_v17_sm120(s_red[0], acc_down, tid);
     __syncthreads();
 
@@ -594,6 +720,15 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
     }
     __syncthreads();
 
+    const int col_base = static_cast<int>(blockIdx.x) * 16;
+    const int out_col = col_base + (l >> 2) + ((j >> 1) << 3);
+#if defined(QWEN4_PRO6000_SM120A)
+    float stream_value[4];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        stream_value[s] = col < B ? normed[(size_t)col * 8192 + s * 2048 + out_col] : 0.0f;
+    }
+#endif
     if (s_arrived == 7u) {
         if (col < B) {
             float sum = 0.0f;
@@ -610,7 +745,6 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
         }
     }
 
-    const int col_base = static_cast<int>(blockIdx.x) * 16;
     Nvfp4TcStreamV17Sm120 st_up[4];
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
@@ -646,13 +780,16 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
     __syncthreads();
 
     const int tok = col;
-    const int out_col = col_base + (l >> 2) + ((j >> 1) << 3);
     if (tok < B) {
         float contrib = 0.0f;
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const float gate = sigmoid_f(tc_tile_sum_v17_sm120(s_red[s], l, j) * up_tensor_scale);
+#if defined(QWEN4_PRO6000_SM120A)
+            contrib = fmaf(gate, stream_value[s], contrib);
+#else
             contrib = fmaf(gate, normed[(size_t)tok * 8192 + s * 2048 + out_col], contrib);
+#endif
         }
         const float val = contrib * 0.25f;
         const size_t idx = (size_t)tok * 2048 + out_col;
@@ -666,6 +803,27 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
     pdl_launch_dependents();
 }
 
+#if defined(QWEN4_PRO6000_SM120A)
+extern "C" __global__ __launch_bounds__(512, 1)
+void fused_router_and_shared_gate_up_pro6000_sm120a(
+    const __nv_bfloat16* __restrict__ W_router_bf16,
+    const uint8_t* __restrict__ W_sh_gate_u8,
+    const uint8_t* __restrict__ W_sh_gate_sc,
+    float sh_gate_ts,
+    const uint8_t* __restrict__ W_sh_up_u8,
+    const uint8_t* __restrict__ W_sh_up_sc,
+    float sh_up_ts,
+    const __nv_bfloat16* __restrict__ sh_gate_w,
+    const float* __restrict__ x_f32,
+    const __half* __restrict__ x_fp16,
+    float* __restrict__ router_logits,
+    float* __restrict__ sh_mid,
+    float* __restrict__ sh_gate_scalar,
+    int N_sh,
+    int K,
+    int B
+)
+#else
 extern "C" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(128, 4)
 void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
     const __nv_bfloat16* __restrict__ W_router_bf16,
@@ -684,20 +842,34 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
     int N_sh,
     int K,
     int B
-) {
+)
+#endif
+{
+#if defined(QWEN4_PRO6000_SM120A)
+    const int cluster_id = blockIdx.x;
+    const int rank = threadIdx.x >> 7;
+    const int tid = threadIdx.x & 127;
+    __shared__ __align__(16) float scratch[4][4][32][4];
+    auto& s_red = scratch[rank];
+#else
     const int cluster_id = static_cast<int>(blockIdx.x) >> 2;
     const int rank = static_cast<int>(blockIdx.x) & 3;
-    const int sh_clusters = (N_sh + 15) >> 4;
-    if (cluster_id > 16 + sh_clusters || B < 1 || B > 8 || (K & 255) != 0) return;
-
+    const int tid = threadIdx.x;
     __shared__ __align__(16) float s_red[4][32][4];
     __shared__ __align__(16) float s_part[8][16];
-    const int tid = threadIdx.x;
+#endif
+    const int sh_clusters = (N_sh + 15) >> 4;
+    if (cluster_id > 16 + sh_clusters || B < 1 || B > 8 || (K & 255) != 0) return;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
     if (cluster_id == 16 + sh_clusters) {
+#if defined(QWEN4_PRO6000_SM120A)
+        __shared__ float gates[4][8][4];
+        auto& s_g = gates[rank];
+#else
         __shared__ float s_g[8][4];
+#endif
         const int slice_v16 = K >> 6;
         const int base_v16 = rank * slice_v16;
         pdl_wait_primary();
@@ -725,6 +897,16 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
             if (lane == 0) s_g[b][warp_id] = wg;
         }
         __syncthreads();
+#if defined(QWEN4_PRO6000_SM120A)
+        if (rank == 0 && tid < B) {
+            auto partial = [&](int r) {
+                const float* values = gates[r][tid];
+                return ((values[0] + values[1]) + values[2]) + values[3];
+            };
+            const float sum = (partial(0) + partial(1)) + (partial(2) + partial(3));
+            sh_gate_scalar[tid] = sigmoid_f(sum);
+        }
+#else
         if (tid < B) {
             s_part[tid][0] = ((s_g[tid][0] + s_g[tid][1]) + s_g[tid][2]) + s_g[tid][3];
         }
@@ -736,6 +918,7 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
             sh_gate_scalar[tid] = sigmoid_f(sum);
         }
         cluster_sync_sm120();
+#endif
         pdl_launch_dependents();
         return;
     }
@@ -755,9 +938,18 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
         Nvfp4TcStreamV17Sm120 st = nvfp4_tc_begin_v17_sm120(w_u8, w_sc, N_sh, K, row_base, warp_id, lane);
         pdl_wait_primary();
         float acc[4];
-        nvfp4_tc_accum_v17_sm120(st, x_fp16 + (size_t)k_half * k_len, K, k_len, B, warp_id, lane, acc);
+        nvfp4_tc_accum_v17_sm120(
+            st, x_fp16 + (size_t)k_half * k_len, K, k_len, B, warp_id, lane, acc);
         tc_tile_stash_v17_sm120(s_red, acc, tid);
         __syncthreads();
+#if defined(QWEN4_PRO6000_SM120A)
+        const int row = row_base + local_row;
+        if (rank == 0 && col < B && row < N_sh) {
+            const float g = (tc_tile_sum_v17_sm120(scratch[0], l, j) + tc_tile_sum_v17_sm120(scratch[1], l, j)) * sh_gate_ts;
+            const float u = (tc_tile_sum_v17_sm120(scratch[2], l, j) + tc_tile_sum_v17_sm120(scratch[3], l, j)) * sh_up_ts;
+            sh_mid[(size_t)col * N_sh + row] = silu_f(g) * u;
+        }
+#else
         if (col < B) {
             s_part[col][local_row] = tc_tile_sum_v17_sm120(s_red, l, j);
         }
@@ -770,6 +962,7 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
             sh_mid[(size_t)col * N_sh + row] = silu_f(g) * u;
         }
         cluster_sync_sm120();
+#endif
         pdl_launch_dependents();
         return;
     }
@@ -817,6 +1010,14 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
     }
     tc_tile_stash_v17_sm120(s_red, acc, tid);
     __syncthreads();
+#if defined(QWEN4_PRO6000_SM120A)
+    if (rank == 0 && col < B) {
+        const float sum =
+            (tc_tile_sum_v17_sm120(scratch[0], l, j) + tc_tile_sum_v17_sm120(scratch[1], l, j)) +
+            (tc_tile_sum_v17_sm120(scratch[2], l, j) + tc_tile_sum_v17_sm120(scratch[3], l, j));
+        router_logits[(size_t)col * 256 + row_base + local_row] = sum;
+    }
+#else
     if (col < B) {
         s_part[col][local_row] = tc_tile_sum_v17_sm120(s_red, l, j);
     }
@@ -828,9 +1029,11 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
         router_logits[(size_t)col * 256 + row_base + local_row] = sum;
     }
     cluster_sync_sm120();
+#endif
     pdl_launch_dependents();
 }
 
+#if !defined(QWEN4_PRO6000_SM120A)
 extern "C" __global__ __cluster_dims__(1, 4, 1) __launch_bounds__(256, 4)
 void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
     const float* __restrict__ qkv_post_conv,
@@ -1084,9 +1287,24 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
     cluster_sync_sm120();
     pdl_launch_dependents();
 }
+#endif
 
+#if defined(QWEN4_PRO6000_SM120A)
+__device__ __forceinline__ float hc_sum16(const float* v) {
+    float q[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        q[i] = (v[4*i] + v[4*i+1]) + (v[4*i+2] + v[4*i+3]);
+    }
+    return (q[0] + q[1]) + (q[2] + q[3]);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2)
+void fused_hc_inject_rmsnorm_pro6000_sm120a(
+#else
 extern "C" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(128, 4)
 void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
+#endif
     const __nv_bfloat16* __restrict__ inject_w_bf16,
     const float* __restrict__ prev_hc_normed,
     const float* __restrict__ block_out,
@@ -1097,6 +1315,20 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
     float eps,
     int B
 ) {
+#if defined(QWEN4_PRO6000_SM120A)
+    const int s = static_cast<int>(blockIdx.x);
+    const int rank = static_cast<int>(threadIdx.x) >> 7;
+    const int b = static_cast<int>(blockIdx.y);
+    if (s >= 4 || b >= B || B <= 0) return;
+
+    const int tid = threadIdx.x & 127;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_red[16];
+    __shared__ float s_sq[16];
+
+#else
     const int s = static_cast<int>(blockIdx.x) >> 2;
     const int rank = static_cast<int>(blockIdx.x) & 3;
     const int b = static_cast<int>(blockIdx.y);
@@ -1109,6 +1341,7 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
     __shared__ float s_red[4];
     __shared__ float s_part_dot;
     __shared__ float s_part_sq;
+#endif
 
     const uint4* w_row = reinterpret_cast<const uint4*>(inject_w_bf16 + (size_t)s * 8192);
     const int vec_base = rank * 256;
@@ -1136,6 +1369,12 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
         dot = fmaf(w2.x, x1.x, fmaf(w2.y, x1.y, fmaf(w3.x, x1.z, fmaf(w3.y, x1.w, dot))));
     }
 
+#if defined(QWEN4_PRO6000_SM120A)
+    const float ws = warp_reduce_sum(dot);
+    if (lane == 0) s_red[warp_id] = ws;
+    __syncthreads();
+    const float tot = hc_sum16(s_red);
+#else
     const float ws = warp_reduce_sum(dot);
     if (lane == 0) s_red[warp_id] = ws;
     __syncthreads();
@@ -1147,6 +1386,7 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
     const float tot =
         (ld_dsmem_f32_sm120(&s_part_dot, 0u) + ld_dsmem_f32_sm120(&s_part_dot, 1u)) +
         (ld_dsmem_f32_sm120(&s_part_dot, 2u) + ld_dsmem_f32_sm120(&s_part_dot, 3u));
+#endif
     const float alpha = 2.0f * sigmoid_f(tot * 0.25f);
 
     const int col = (rank << 9) + (tid << 2);
@@ -1161,6 +1401,12 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
     *reinterpret_cast<float4*>(hc_streams + stream_off) = v;
 
     const float lsq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+#if defined(QWEN4_PRO6000_SM120A)
+    const float wsq = warp_reduce_sum(lsq);
+    if (lane == 0) s_sq[warp_id] = wsq;
+    __syncthreads();
+    const float tot_sq = hc_sum16(s_sq);
+#else
     const float wsq = warp_reduce_sum(lsq);
     if (lane == 0) s_red[warp_id] = wsq;
     __syncthreads();
@@ -1172,6 +1418,7 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
     const float tot_sq =
         (ld_dsmem_f32_sm120(&s_part_sq, 0u) + ld_dsmem_f32_sm120(&s_part_sq, 1u)) +
         (ld_dsmem_f32_sm120(&s_part_sq, 2u) + ld_dsmem_f32_sm120(&s_part_sq, 3u));
+#endif
     const float inv = rsqrtf(tot_sq * (1.0f / 2048.0f) + eps);
 
     const uint2 nwr = *reinterpret_cast<const uint2*>(next_norm_w_bf16 + (size_t)s * 2048 + col);
@@ -1195,12 +1442,19 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
         *reinterpret_cast<uint2*>(next_hc_normed_fp16 + stream_off) =
             *reinterpret_cast<const uint2*>(h);
     }
+#if !defined(QWEN4_PRO6000_SM120A)
     cluster_sync_sm120();
+#endif
     pdl_launch_dependents();
 }
 
+#if defined(QWEN4_PRO6000_SM120A)
+extern "C" __global__ __launch_bounds__(512, 2)
+void gemv_nvfp4_tc_b8_splitk_pro6000_sm120a(
+#else
 extern "C" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(128, 4)
 void gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a(
+#endif
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
@@ -1210,14 +1464,20 @@ void gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a(
     int K,
     int B
 ) {
-    const int cluster_id = static_cast<int>(blockIdx.x) >> 2;
-    const int rank = static_cast<int>(blockIdx.x) & 3;
-    const int row_base = cluster_id * 16;
-    if (row_base >= N || B < 1 || B > 8 || (K & 255) != 0) return;
-
+#if defined(QWEN4_PRO6000_SM120A)
+    const int row_base = blockIdx.x * 16;
+    const int rank = threadIdx.x >> 7;
+    const int tid = threadIdx.x & 127;
+    __shared__ __align__(16) float scratch[4][4][32][4];
+    auto& s_red = scratch[rank];
+#else
+    const int row_base = (blockIdx.x >> 2) * 16;
+    const int rank = blockIdx.x & 3;
+    const int tid = threadIdx.x;
     __shared__ __align__(16) float s_red[4][32][4];
     __shared__ __align__(16) float s_part[8][16];
-    const int tid = threadIdx.x;
+#endif
+    if (row_base >= N || B < 1 || B > 8 || (K & 255) != 0) return;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
@@ -1227,7 +1487,11 @@ void gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a(
     Nvfp4TcStreamV17Sm120 st = nvfp4_tc_begin_v17_sm120(w_u8, w_sc, N, K, row_base, warp_id, lane);
     pdl_wait_primary();
     float acc[4];
+#if defined(QWEN4_PRO6000_SM120A)
+    nvfp4_tc_accum_v17_sm120<false, 2>(
+#else
     nvfp4_tc_accum_v17_sm120(
+#endif
         st, X_fp16 + (size_t)rank * (size_t)k_slice, K, k_slice, B, warp_id, lane, acc
     );
     tc_tile_stash_v17_sm120(s_red, acc, tid);
@@ -1236,11 +1500,19 @@ void gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a(
     const int j = tid & 3;
     const int col = ((l & 3) << 1) | (j & 1);
     const int local_row = (l >> 2) + ((j >> 1) << 3);
+    const int row = row_base + local_row;
+#if defined(QWEN4_PRO6000_SM120A)
+    if (rank == 0 && col < B && row < N) {
+        const float sum =
+            (tc_tile_sum_v17_sm120(scratch[0], l, j) + tc_tile_sum_v17_sm120(scratch[1], l, j)) +
+            (tc_tile_sum_v17_sm120(scratch[2], l, j) + tc_tile_sum_v17_sm120(scratch[3], l, j));
+        Y[(size_t)col * N + row] = sum * tensor_scale;
+    }
+#else
     if (col < B) {
         s_part[col][local_row] = tc_tile_sum_v17_sm120(s_red, l, j);
     }
     cluster_sync_sm120();
-    const int row = row_base + local_row;
     if (rank == 0 && col < B && row < N) {
         const float sum =
             (s_part[col][local_row] + ld_dsmem_f32_sm120(&s_part[col][local_row], 1u)) +
@@ -1249,5 +1521,6 @@ void gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a(
         Y[(size_t)col * N + row] = sum * tensor_scale;
     }
     cluster_sync_sm120();
+#endif
     pdl_launch_dependents();
 }

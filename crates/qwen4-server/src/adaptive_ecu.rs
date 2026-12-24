@@ -1662,8 +1662,13 @@ mod tests {
         assert_eq!(SchedMode::resolve_for_hardware(None, false), SchedMode::Wave9);
         assert_eq!(SchedMode::resolve_for_hardware(Some("ecu-adaptive"), false), SchedMode::EcuAdaptive);
         assert_eq!(SchedMode::resolve_for_hardware(Some("wave9"), true), SchedMode::Wave9);
+    }
 
-        let discrete_sup = EcuSupervisor::start(false, 4 * 1024 * 1024 * 1024);
+    #[test]
+    fn full_power_discrete_supervisor_starts_green_without_a_background_worker() {
+        let discrete_sup =
+            EcuSupervisor::start_with_power_mode(false, 4 * 1024 * 1024 * 1024, PowerMode::Full);
+        assert_eq!(discrete_sup.power_mode(), PowerMode::Full);
         assert!(discrete_sup.handle.is_none());
         assert_eq!(discrete_sup.snapshot().pressure, EcuPressureState::Green);
     }
@@ -1737,6 +1742,8 @@ mod tests {
         tel.record_engram_pressure_trim();
 
         let sup = EcuSupervisor::start(false, 8 * 1024 * 1024 * 1024);
+        assert_eq!(sup.power_mode(), PowerMode::from_env());
+        assert_eq!(sup.handle.is_some(), cfg!(target_os = "linux") && sup.power_mode() != PowerMode::Full);
         let snap = tel.snapshot(&sup);
         assert_eq!(snap.sched_mode, "ecu-adaptive");
         assert_eq!(snap.plain_steps, 3);

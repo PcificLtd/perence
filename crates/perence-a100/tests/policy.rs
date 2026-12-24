@@ -10,23 +10,23 @@ fn private_snapshots_match_whole_prefixes_and_expire() {
     let expiry = now + Duration::from_millis(5);
     let ids: Vec<i32> = (1..=500).collect();
     assert_eq!(cache.slot(), Some(8));
-    cache.insert(8, "a", &ids[..400], Some(expiry));
-    assert_eq!(cache.probe("a", &ids, now).hit, Some((8, 400)));
-    assert_eq!(cache.probe("b", &ids, now).hit, None);
-    cache.insert(9, "a", &ids[..480], None);
+    cache.insert(8, "a", None, &ids[..400], Some(expiry));
+    assert_eq!(cache.probe("a", None, &ids, now).hit, Some((8, 400)));
+    assert_eq!(cache.probe("b", None, &ids, now).hit, None);
+    cache.insert(9, "a", None, &ids[..480], None);
     let mut other = ids.clone();
     other[453] = 9;
-    let found = cache.probe("a", &other, now);
+    let found = cache.probe("a", None, &other, now);
     assert_eq!(found.hit, Some((8, 400)));
     assert_eq!(found.common, 453);
     assert_eq!(cache.slot(), None);
     assert_eq!(cache.evict(), Some(9));
-    assert_eq!(cache.probe("a", &ids, expiry).hit, None);
+    assert_eq!(cache.probe("a", None, &ids, expiry).hit, None);
     assert_eq!(cache.expire(expiry), [8]);
-    cache.insert(8, "b", &ids, Some(expiry));
-    cache.insert(9, "a", &ids, None);
+    cache.insert(8, "b", None, &ids, Some(expiry));
+    cache.insert(9, "a", None, &ids, None);
     assert_eq!(cache.delete("a"), [9]);
-    assert_eq!(cache.probe("b", &ids, now).hit, Some((8, 500)));
+    assert_eq!(cache.probe("b", None, &ids, now).hit, Some((8, 500)));
 }
 
 #[test]
@@ -41,6 +41,18 @@ fn only_pay_for_reusable_intermediate_prefixes() {
     assert_eq!(intermediate(2451, 2458, 2512), Some(2458));
     assert_eq!(intermediate(0, 191, 191), None);
     assert_eq!(intermediate(128, 128, 2811), None);
+}
+
+#[test]
+fn long_documents_keep_a_reusable_tail_boundary_over_a_short_heading() {
+    use perence_a100::policy::intermediate;
+    for heading in [16, 37, 38, 127, 255] {
+        assert_eq!(intermediate(0, heading, 8279), Some(8240));
+    }
+    assert_eq!(intermediate(0, 256, 8279), Some(256));
+    assert_eq!(intermediate(12, 40, 8279), None);
+    assert_eq!(intermediate(12, 40, 512), Some(40));
+    assert_eq!(intermediate(256, 7740, 8279), Some(7740));
 }
 
 #[test]
@@ -243,4 +255,76 @@ fn snapshots_replaced_in_the_same_prompt_batch_skip_the_copy() {
     assert_eq!(snapshot_mask(12, [(true, false); 64]), u64::MAX << 52);
     assert_eq!(snapshot_mask(64, [(true, false); 64]), u64::MAX);
     assert_eq!(snapshot_mask(1, [(false, true); 2]), 0);
+}
+
+#[test]
+fn visual_snapshots_need_the_same_run_and_the_same_complete_image_sequence() {
+    let mut cache = Prefixes::new(8, 3);
+    let now = Instant::now();
+    let ids = [1, IMAGE_PAD_ID, IMAGE_PAD_ID, 2, 3];
+    let blue = Some([31; 32]);
+    let red = Some([37; 32]);
+    cache.insert(8, "a", blue, &ids[..4], None);
+    cache.insert(9, "a", red, &ids, None);
+    cache.insert(10, "b", blue, &ids, None);
+    assert_eq!(cache.probe("a", blue, &ids, now).hit, Some((8, 4)));
+    assert_eq!(cache.probe("a", red, &ids, now).hit, Some((9, 5)));
+    assert_eq!(cache.probe("b", blue, &ids, now).hit, Some((10, 5)));
+    assert_eq!(cache.probe("b", red, &ids, now).common, 0);
+    assert_eq!(cache.probe("b", None, &ids, now).hit, None);
+    assert_eq!(cache.delete("a"), [8, 9]);
+    assert_eq!(cache.probe("a", red, &ids, now).hit, None);
+    assert_eq!(cache.probe("b", blue, &ids, now).hit, Some((10, 5)));
+}
+
+#[test]
+fn hopper_mixed_pass_reserves_verifier_rows() {
+    use perence_a100::policy::hopper_window;
+    for width in [4, 8] {
+        for batch in 1..=64 {
+            let used = batch * width;
+            let space = 8192 - used;
+            assert_eq!(used + hopper_window(space, used), 1024);
+            assert_eq!(hopper_window(32, used), 32);
+            assert_eq!(hopper_window(0, used), 0);
+        }
+    }
+    assert_eq!(hopper_window(8192, 0), 1024);
+    assert_eq!(hopper_window(8192, 1024), 0);
+    assert_eq!(hopper_window(8192, 1025), 0);
+}
+
+#[test]
+fn hopper_finishes_short_prompts_in_few_passes_and_bounds_background_work() {
+    use perence_a100::policy::hopper_budget;
+    assert_eq!(hopper_budget(2048, 0, 300), 1024);
+    assert_eq!(hopper_budget(2048, 0, 1800), 1024);
+    assert_eq!(hopper_budget(2048, 0, 2049), 128);
+    assert_eq!(hopper_budget(2048, 0, 80000), 128);
+    assert_eq!(hopper_budget(2048, 79000, 80000), 128);
+    assert_eq!(hopper_budget(2048, 79000, 79040), 40);
+    assert_eq!(hopper_budget(90, 400, 8000), 90);
+    assert_eq!(hopper_budget(0, 0, 50), 0);
+}
+
+#[test]
+fn long_snapshot_does_not_split_the_last_recurrent_tile_on_reuse() {
+    use perence_a100::policy::hopper_intermediate;
+    for shared in [8192, 262144, 524288] {
+        let cut = shared + 64;
+        assert_eq!(hopper_intermediate(0, 0, shared + 114), Some(cut));
+        for tail in 9..32 {
+            assert_eq!(hopper_intermediate(0, 0, shared + 96 + tail), Some(cut));
+            assert_eq!(
+                hopper_intermediate(cut, shared + 96, shared + 96 + tail),
+                None
+            );
+        }
+    }
+    assert_eq!(hopper_intermediate(0, 8191, 9435), Some(8128));
+    assert_eq!(hopper_intermediate(0, 29, 143), Some(29));
+    assert_eq!(hopper_intermediate(8192, 8192, 9435), None);
+    assert_eq!(hopper_intermediate(0, 9435, 9435), None);
+    assert_eq!(hopper_intermediate(0, 234, 9435), Some(9344));
+    assert_eq!(hopper_intermediate(8000, 8392, 9435), Some(8384));
 }

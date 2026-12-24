@@ -1,7 +1,6 @@
 import http.client
 import json
 import os
-from pathlib import Path
 import select
 import socket
 import subprocess
@@ -10,6 +9,7 @@ import time
 import unittest
 from contextlib import ExitStack, closing
 
+from runtime_target import target
 from test_live import send
 
 
@@ -84,10 +84,8 @@ def drain(before, after):
 
 class Isolation(unittest.TestCase):
     def test_delete_with_queued_followup(self):
-        root = Path(os.environ["A100_CHECKPOINT"])
         with tempfile.TemporaryFile() as log:
-            child = subprocess.Popen(["target/release/perence-a100", str(root / "qwen.a8"),
-                                      str(root / "qwen"), "--port", "18721", "--slots", "2",
+            child = subprocess.Popen([*target.server(), "--port", "18721", "--slots", "2",
                                       "--capacity", "16384", "--timings"], stderr=log)
             try:
                 deadline = time.monotonic() + 30
@@ -133,7 +131,7 @@ class Isolation(unittest.TestCase):
 
             def request(headers, turns, stream):
                 c = connect()
-                body = dict(model="Qwen4-35B-A3B-INT8", messages=turns, stream=stream,
+                body = dict(model=target.model, messages=turns, stream=stream,
                             temperature=0, reasoning_effort="none", max_tokens=2048 if stream else 1)
                 c.request("POST", "/v1/chat/completions", json.dumps(body),
                           {"Content-Type": "application/json", **headers})

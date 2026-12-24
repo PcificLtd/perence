@@ -2548,7 +2548,7 @@ __device__ __forceinline__ Nvfp4TcStreamV17Sm120 nvfp4_tc_begin_v17_sm120(
     return s;
 }
 
-template <bool kEvictLast = false>
+template <bool kEvictLast = false, int kUnroll = 1>
 __device__ __forceinline__ void nvfp4_tc_accum_v17_sm120(
     Nvfp4TcStreamV17Sm120& s, const __half* __restrict__ X, int x_stride, int K, int B,
     int warp_id, int lane, float (&acc)[4]
@@ -2561,7 +2561,7 @@ __device__ __forceinline__ void nvfp4_tc_accum_v17_sm120(
     const int n_chunks = K >> 6;
     acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
 
-    #pragma unroll 1
+    #pragma unroll kUnroll
     for (int c = warp_id; c < n_chunks; c += 4) {
         const uint4 wv = s.wv;
         const uint32_t sv = s.sv;
@@ -2828,10 +2828,10 @@ __device__ __forceinline__ void lmhead_sort_list_v19_sm120(float (&s_v)[32], int
 
 __device__ __forceinline__ void lmhead_warp_merge_v19_sm120(
     float (&s_v)[8][32], int32_t (&s_i)[8][32], int eff_k, int top_k, int lane, int num_warps,
-    float* __restrict__ out_vals, int32_t* __restrict__ out_ids
+    float* __restrict__ out_vals, int32_t* __restrict__ out_ids, bool sorted = false
 ) {
     const float neg_inf = -__int_as_float(0x7f800000);
-    if (eff_k > 1) {
+    if (eff_k > 1 && !sorted) {
         #pragma unroll 1
         for (int w = 0; w < num_warps; ++w) lmhead_sort_list_v19_sm120(s_v[w], s_i[w], lane);
         __syncwarp();
@@ -3766,7 +3766,12 @@ __device__ __forceinline__ void moe_gate_up_group_chunk_smem_v33_sm120(
     const Fp4GroupH2V15 uw = decode_fp4_group_h2_v15_sm120(u_lo, u_hi);
     #pragma unroll
     for (int t = 0; t < CHUNK; ++t) {
-        if (t < n) {
+#if defined(QWEN4_PRO6000_SM120A)
+        if (t == 0 || t < n)
+#else
+        if (t < n)
+#endif
+        {
             const uint4 x0 = s_x[t][sm_base + sm_col];
             const uint4 x1 = s_x[t][sm_base + 64 + sm_col];
             const float gd = dot16_pre_h2_v15_sm120(gw, x0, x1);
@@ -3796,6 +3801,14 @@ __device__ __forceinline__ void mma_m16n8k16_f16_f32_sm120(
 }
 
 __device__ __forceinline__ int v34_bsearch_expert(const int32_t* __restrict__ tile_offsets, int tile_id) {
+#if defined(QWEN4_PRO6000_SM120A)
+    const int lane = threadIdx.x & 31;
+    const int coarse = tile_offsets[(lane & 7) << 5];
+    const unsigned groups = __ballot_sync(0xffffffffu, coarse <= tile_id) & 255u;
+    const int base = (31 - __clz(groups)) << 5;
+    const unsigned experts = __ballot_sync(0xffffffffu, tile_offsets[base + lane] <= tile_id);
+    return base + 31 - __clz(experts);
+#else
     int lo = 0;
     int hi = 255;
     while (lo < hi) {
@@ -3807,6 +3820,7 @@ __device__ __forceinline__ int v34_bsearch_expert(const int32_t* __restrict__ ti
         }
     }
     return lo;
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16_f32_sm120(

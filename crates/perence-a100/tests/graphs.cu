@@ -15,7 +15,7 @@ void check(cudaError_t result){
 static std::thread::id submitting;
 static std::promise<void> building,release_build;
 static std::atomic<bool> parallel{false};
-static std::atomic<int> compilations{},foreground{};
+static std::atomic<int> compilations{},foreground{},retired{};
 static std::atomic<bool> fail_next{};
 
 cudaError_t observe(cudaGraphExec_t *exec,cudaGraph_t graph,unsigned long long flags){
@@ -30,9 +30,16 @@ cudaError_t observe(cudaGraphExec_t *exec,cudaGraph_t graph,unsigned long long f
     return cudaGraphInstantiate(exec,graph,flags);
 }
 
+cudaError_t retire(cudaGraphExec_t exec) {
+    if(std::this_thread::get_id()==submitting) ++retired;
+    return cudaGraphExecDestroy(exec);
+}
+
+#define cudaGraphExecDestroy retire
 #define cudaGraphInstantiate observe
 #include "../kernels/graphs.cuh"
 #undef cudaGraphInstantiate
+#undef cudaGraphExecDestroy
 
 __global__ void add(int *x,int k){
     *x+=k;
@@ -123,11 +130,16 @@ int main(){
         };
         for(int i=0;i<10000 && !plans.replays;i++) submit(1);
         assert(plans.replays==1);
-        int before=foreground.load();
+        int before=foreground.load(),evicted=retired.load();
         submit(2);
         submit(2);
-        assert(foreground.load()==before+1);
+#ifdef PERENCE_HOPPER
+        for(int i=0;i<10000 && plans.replays==1;i++) submit(2);
+        assert(foreground.load()==before && retired.load()==evicted);
+#else
+        assert(foreground.load()==before+1 && retired.load()==evicted+1);
         submit(2);
+#endif
         assert(plans.replays==2);
     }
     {

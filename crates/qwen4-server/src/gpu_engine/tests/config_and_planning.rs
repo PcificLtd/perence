@@ -7,6 +7,18 @@ use qwen4_core::{HardwareProfile, KvCacheDType};
 use qwen4_weights::EngramCachePolicy;
 
 #[test]
+fn wide_injection_launch_uses_exactly_four_512_element_reductions_per_row() {
+    for b in 1..=16 {
+        for single in [false, true] {
+            let (grid, block) = hc_wide_inject_shape(b, single);
+            assert_eq!(grid.0 * block.0, 2048);
+            assert_eq!(grid.1, b as u32);
+            assert_eq!(block.0, if single { 512 } else { 128 });
+        }
+    }
+}
+
+#[test]
 fn decode_ctrl_block_packs_68_bytes_for_b1_through_b8() {
     assert_eq!(DECODE_CTRL_BYTES, 68);
     assert_eq!(DECODE_CTRL_TOKS_BYTE_OFF, 0);
@@ -15,8 +27,8 @@ fn decode_ctrl_block_packs_68_bytes_for_b1_through_b8() {
 
     let unpack = |bytes: [u8; 68]| -> [i32; 17] {
         let mut out = [0i32; 17];
-        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-            out[i] = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            out[i] = i32::from_le_bytes(*chunk);
         }
         out
     };
@@ -1276,7 +1288,12 @@ fn area2_readback_has_only_final_raw_pairs() {
     let kernel = super::SM120_ALL_CUDA_SRC;
     let reduce = &kernel[kernel.find("void gpu_topk_softmax_filter_reduce(").expect("reduce kernel")..];
     let reduce = &reduce[..reduce.find("} else if (num_partials <= 1024)").expect("cursor path")];
-    assert!(reduce.contains("if ((ov > bv) || (ov == bv && oi < bi))"), "lower-id tie break");
+    assert!(reduce.contains("topk_winner<16>(bv, bi, bt)"));
+    assert!(reduce.contains("topk_winner<4>(wv, wi, wt)"));
+    let winner = kernel.split_once("void topk_winner(").unwrap().1.split_once("\n}").unwrap().0;
+    assert!(winner.contains("__reduce_min_sync(0xffffffffu, key == peak ? id : 0x7fffffff)"));
+    assert!(winner.contains("key == peak && id == best"));
+    assert!(winner.contains("ov > score || (ov == score && oi < id)"));
 }
 
 #[test]
@@ -2387,7 +2404,9 @@ fn wave4_6_final_total_victory_tdd() {
     assert!(wide_l2_moe_down_use_1strip(10240, 128 * 1024 * 1024));
     assert!(!wide_l2_moe_down_use_1strip(10240, 96 * 1024 * 1024));
     assert!(
-        pro_main.contains("(\"QWEN4_MAX_PREFILL_CHUNK\", \"10240\".to_string())"),
+        pro_main.contains("(\"QWEN4_MAX_PREFILL_CHUNK\", perence_pro6000::PRO6000_PREFILL_CHUNK.to_string())")
+            && include_str!("../../../../perence-pro6000/src/lib.rs")
+                .contains("PRO6000_PREFILL_CHUNK: usize = 10_240;"),
         "perence-pro6000 must default QWEN4_MAX_PREFILL_CHUNK to 10240 for 1-chunk 9.6K TTFT"
     );
 }
@@ -2596,6 +2615,18 @@ fn wave4_12_fp32_rope_8warp_small_n_skip_plain_ring_and_c8_k8_tdd() {
         prod_src.contains("let short3 = use_shortlist && n <= 3;"),
         "dflash2_draft must use 3-row shortlist graph when n <= 3 (B=4)"
     );
+}
+
+#[test]
+fn split_k_output_uses_the_shape_of_the_loaded_binary() {
+    let source = super::WIDE_SM120A_CUDA_SRC;
+    assert!(source.contains("void gemv_nvfp4_tc_b8_splitk_pro6000_sm120a("));
+    for n in [16, 64, 1024, 1025, 2048] {
+        let (grid, block) = tc_gemv_splitk_launch(n, true);
+        assert_eq!(grid, ((n as u32).div_ceil(16), 1, 1));
+        assert_eq!(block, (512, 1, 1));
+        assert_eq!(tc_gemv_splitk_launch(n, false), v36_tc_gemv_splitk_cluster4_launch(n));
+    }
 }
 
 #[test]

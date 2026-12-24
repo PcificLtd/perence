@@ -29,6 +29,7 @@ pub(super) struct Session {
     pub accepted: usize,
     pub lookahead: crate::policy::Lookahead,
     pub drafted: usize,
+    checked: usize,
     pub done: bool,
     positions: Vec<(i32, i32, i32)>,
     thinking: Option<ThinkingBudgetTracker>,
@@ -72,6 +73,7 @@ impl Session {
             accepted: 0,
             lookahead: Default::default(),
             drafted: 0,
+            checked: 0,
             done: false,
         })
     }
@@ -156,6 +158,7 @@ impl Session {
         if self.drafted > 0 {
             let _ = self.job.response.send(Event::Stats {
                 drafted: self.drafted,
+                checked: self.checked,
                 accepted: self.accepted,
             });
         }
@@ -249,7 +252,9 @@ impl Session {
                 "invalid grammar transition"
             );
         }
+        self.checked += usize::from(draft.is_some());
         self.accepted += usize::from(accepted);
+        debug_assert!(self.accepted <= self.checked && self.checked <= self.drafted);
         if eos {
             self.finish("stop");
             return Ok(false);

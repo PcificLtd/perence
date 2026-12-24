@@ -175,19 +175,37 @@ pub struct Update<'a> {
 
 impl Pool {
     pub fn new(slots: usize, capacity: usize) -> Result<Self> {
+        Self::reserve(slots, capacity, 0)
+    }
+
+    pub fn hopper(slots: usize, capacity: usize) -> Result<Self> {
+        let tail = if capacity == LIMIT && slots > 1 {
+            64
+        } else {
+            0
+        };
+        Self::reserve(slots, capacity, tail)
+    }
+
+    fn reserve(slots: usize, capacity: usize, tail: usize) -> Result<Self> {
         ensure!(
             (1..=256).contains(&slots)
                 && (PAGE..=LIMIT).contains(&capacity)
                 && capacity.is_multiple_of(PAGE),
             "invalid page pool geometry"
         );
-        let n = capacity / PAGE;
+        let n = capacity / PAGE + tail;
         Ok(Self {
             slots: (0..slots).map(|_| Slot::default()).collect(),
             free: (0..n as i32).map(Reverse).collect(),
             refs: vec![0; n],
         })
     }
+    #[cfg(feature = "native")]
+    pub(crate) fn pages(&self, slot: usize) -> &[i32] {
+        &self.slots[slot].pages
+    }
+
     pub fn len(&self, slot: usize) -> usize {
         self.slots[slot].len
     }

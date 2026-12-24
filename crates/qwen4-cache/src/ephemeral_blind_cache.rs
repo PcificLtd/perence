@@ -1345,17 +1345,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn crypto_workers_started_by_a_pinned_thread_use_the_service_cpus() {
-        use crate::thread_affinity::{CpuSet, pin_current_thread_to_cpu};
+        use crate::thread_affinity::{BoundedWorkerPool, CpuSet, pin_current_thread_to_cpu};
         std::thread::spawn(|| {
             let service = CpuSet::of_current_thread().expect("Linux reports thread affinity");
             assert!(service.cpus().nth(1).is_some(), "needs a service allowed at least two CPUs");
             let cpu = service.cpus().next().unwrap();
             assert!(pin_current_thread_to_cpu(cpu));
             assert_eq!(CpuSet::of_current_thread(), CpuSet::single(cpu));
-            let seen = std::thread::scope(|scope| {
-                spawn_crypto_worker(scope, CpuSet::of_current_thread).join().unwrap()
+            let pool = BoundedWorkerPool::new("cache-test", 2, service.cpus().collect());
+            let expected = service.without(cpu);
+            pool.parallel_for(2, |_| {
+                assert_eq!(CpuSet::of_current_thread().as_ref(), Some(&expected));
             });
-            assert_eq!(seen, Some(service.without(cpu)));
         })
         .join()
         .unwrap();

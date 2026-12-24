@@ -3738,6 +3738,7 @@ mod server_impl {
 
         let mut resume_warmup = Instant::now();
         let mut warmup_step = next_step;
+        let mut second_warmup_bank = false;
         let mut warmup_done = false;
         let worker_queue = std::cell::RefCell::new((job_rx, PriorityLanes::<GpuJob>::default()));
         let mut next_job_id: u64 = 1;
@@ -3763,11 +3764,10 @@ mod server_impl {
                         std::thread::sleep(Duration::from_micros(50));
                         continue;
                     }
-                    if !engine.prewarm_next_step(warmup_step) {
+                    if !engine.prewarm_idle_step(&mut warmup_step, &mut second_warmup_bank) {
                         warmup_done = true;
                         readiness.set_decode_ready();
                     }
-                    warmup_step = warmup_step.saturating_add(1);
                     if warmup_step >= crate::gpu_engine::CRITICAL_PREWARM_TASKS {
                         readiness.set_decode_ready();
                     }
@@ -4086,8 +4086,10 @@ mod server_impl {
     fn process_generate_job(engine: &mut LiveQwen4Engine, job: GenerateJob) {
         let queue_wait_us = job.enqueued_at.elapsed().as_micros() as u64;
         debug!(thinking_budget = ?job.resolved_thinking_budget, "serving generation");
-        let gen_res = engine.generate_stream_ext(&job.input, &job.ext, |tok_id| {
-            forward_token(&job.stop_flag, &job.event_tx, tok_id)
+        let gen_res = engine.with_prefill_stop(&job.stop_flag, |engine| {
+            engine.generate_stream_ext(&job.input, &job.ext, |tok_id| {
+                forward_token(&job.stop_flag, &job.event_tx, tok_id)
+            })
         });
         send_generate_result(&job.event_tx, gen_res, queue_wait_us);
     }

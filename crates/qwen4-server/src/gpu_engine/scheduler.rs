@@ -7,6 +7,103 @@ use super::prefix_and_caches::*;
 #[cfg(any(feature = "cuda", test))]
 use super::spec_and_grammar::*;
 
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn overlap_decode_capture(
+    hardware: &qwen4_core::HardwareProfile,
+    rows: usize,
+) -> bool {
+    !hardware.unified_memory && hardware.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT && rows >= 12
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn record_decode_stage<T, G>(
+    launch: impl FnOnce() -> anyhow::Result<T>,
+    begin: impl FnOnce() -> anyhow::Result<()>,
+    end: impl FnOnce() -> anyhow::Result<G>,
+) -> anyhow::Result<(T, G)> {
+    begin()?;
+    let recorded = launch();
+    let graph = end();
+    Ok((recorded?, graph?))
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn capture_decode_stage<T, G>(
+    overlap: bool,
+    mut launch: impl FnMut() -> anyhow::Result<T>,
+    begin: impl FnOnce() -> anyhow::Result<()>,
+    end: impl FnOnce() -> anyhow::Result<G>,
+    replay: impl FnOnce(&G) -> anyhow::Result<()>,
+) -> anyhow::Result<(T, anyhow::Result<G>)> {
+    let issued = if overlap { Some(launch()?) } else { None };
+    let capture = record_decode_stage(&mut launch, begin, end);
+    match (issued, capture) {
+        (Some(next), result) => Ok((next, result.map(|(_, graph)| graph))),
+        (None, Ok((next, graph))) => {
+            replay(&graph)?;
+            Ok((next, Ok(graph)))
+        }
+        (None, Err(error)) => Ok((launch()?, Err(error))),
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[repr(C)]
+pub(in crate::gpu_engine) struct DFlash2TapGather {
+    pub(in crate::gpu_engine) src: u64,
+    pub(in crate::gpu_engine) dst: u64,
+    pub(in crate::gpu_engine) positions: u64,
+    pub(in crate::gpu_engine) slots: u64,
+    pub(in crate::gpu_engine) rows: [[i32; 3]; 256],
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn gather_dflash2_tap_tiles(
+    rows: &[SpecIngestRow],
+    (capacity, slots): (usize, usize),
+    [src, dst, positions, slot_ptr]: [u64; 4],
+    mut launch: impl FnMut(&mut DFlash2TapGather, u32) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    const ROW_BYTES: usize = DFLASH2_TAP_ROW_ELEMS * 2;
+    const _: () = assert!(ROW_BYTES == 20_480 && std::mem::size_of::<DFlash2TapGather>() == 3104);
+    if rows.len() > capacity
+        || rows.iter().any(|r| {
+            r.tap_row >= capacity
+                || r.tap_row > i32::MAX as usize
+                || r.ring_pos < 0
+                || r.ring_slot < 0
+                || r.ring_slot as usize >= slots
+        })
+    {
+        anyhow::bail!("invalid DFlash2 tap or ring index");
+    }
+    let mut plan = DFlash2TapGather {
+        src,
+        dst,
+        positions,
+        slots: slot_ptr,
+        rows: [[0; 3]; 256],
+    };
+    for tile in rows.chunks(plan.rows.len()) {
+        for (packed, row) in plan.rows.iter_mut().zip(tile) {
+            *packed = [row.tap_row as i32, row.ring_pos, row.ring_slot];
+        }
+        launch(&mut plan, tile.len() as u32)?;
+        plan.dst += (tile.len() * ROW_BYTES) as u64;
+        plan.positions += (tile.len() * 4) as u64;
+        plan.slots += (tile.len() * 4) as u64;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn chunk_interactive_for_hw(
+    hardware: &qwen4_core::HardwareProfile,
+    dual_stream: bool,
+) -> bool {
+    hardware.unified_memory || dual_stream || hardware.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+}
+
 pub fn resolve_active_prefill_chunk(
     active_decode_slots: usize,
     base_chunk: usize,
@@ -1033,6 +1130,68 @@ impl ConcurrentScheduler {
 pub(in crate::gpu_engine) const CONCURRENT_GDN_LAYERS: usize =
     qwen4_core::NUM_LAYERS - qwen4_core::NUM_FULL_ATTENTION_LAYERS;
 
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn stage_decode_page_tables<'a>(
+    shadow: &mut Vec<Vec<u32>>,
+    tables: impl ExactSizeIterator<Item = &'a [u32]>,
+    run: usize,
+    dummy: u32,
+    mut upload: impl FnMut(usize, usize, &[u32]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        tables.len() <= run && run <= qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS,
+        "invalid padded decode width"
+    );
+    shadow.resize_with(run, Vec::new);
+    let dummy = [dummy];
+    let mut tables = tables;
+    for (row, prior) in shadow.iter_mut().enumerate() {
+        let table = tables.next().unwrap_or(&dummy);
+        if prior == table {
+            continue;
+        }
+        let offset = if table.starts_with(prior) { prior.len() } else { 0 };
+        if let Err(err) = upload(row, offset, &table[offset..]) {
+            shadow.clear();
+            return Err(err);
+        }
+        prior.truncate(offset);
+        prior.extend_from_slice(&table[offset..]);
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) struct ConcurrentPointerTables<const N: usize>(Vec<u64>);
+
+#[cfg(any(feature = "cuda", test))]
+impl<const N: usize> ConcurrentPointerTables<N> {
+    pub(in crate::gpu_engine) fn new(
+        capacity: usize,
+        active: usize,
+        ptrs: impl Fn(usize, usize) -> [u64; N],
+    ) -> Self {
+        assert!(active <= capacity);
+        let stride = CONCURRENT_GDN_LAYERS * capacity;
+        let mut words = vec![0; N * stride];
+        for layer in 0..CONCURRENT_GDN_LAYERS {
+            for row in 0..active {
+                for (table, ptr) in ptrs(layer, row).into_iter().enumerate() {
+                    words[table * stride + layer * capacity + row] = ptr.to_le();
+                }
+            }
+        }
+        Self(words)
+    }
+
+    pub(in crate::gpu_engine) fn bytes(&self) -> [&[u8]; N] {
+        let stride = self.0.len() / N;
+        std::array::from_fn(|table| {
+            bytemuck::cast_slice(&self.0[table * stride..(table + 1) * stride])
+        })
+    }
+}
+
 pub fn concurrent_decode_unavailable_reason(
     kv_cache_dtype: KvCacheDType,
     has_v13_multi_slot_kernels: bool,
@@ -1155,6 +1314,51 @@ pub fn kv_page_copy_plan(page_table: &[u32], len: usize) -> Vec<KvPageCopy> {
             rows: (len - i * page).min(page),
         })
         .collect()
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) const SHORT_PREFILL_DESC_BYTES: usize = 32 * 16;
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn short_prefill_scatter_frame(
+    frame: &mut [u8],
+    base: u64,
+    mut layers: impl Iterator<Item = [u64; 8]>,
+    slots: &[(usize, Vec<u32>)],
+    lengths: &[usize],
+) -> Option<(u64, u64)> {
+    use qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
+    const TBL: usize = qwen4_core::NUM_FULL_ATTENTION_LAYERS * 64;
+    const _: () = assert!(KV_PAGE_TOKENS == 16 && MAX_BATCHED_SHORT_PROMPT_LEN == 512);
+    if base == 0 || !base.is_multiple_of(16) || slots.is_empty()
+        || slots.len() != lengths.len() || slots.len() > MAX_BATCHED_SHORT_PREFILL
+    {
+        return None;
+    }
+    let frame = frame.get_mut(..TBL + slots.len() * SHORT_PREFILL_DESC_BYTES)?;
+    base.checked_add(frame.len() as u64)?;
+    let (pointers, descs) = frame.split_at_mut(TBL);
+    for dst in pointers.as_chunks_mut::<64>().0 {
+        let ptrs = layers.next()?;
+        if ptrs.contains(&0) {
+            return None;
+        }
+        dst.copy_from_slice(bytemuck::bytes_of(&ptrs));
+    }
+    let (descs, _) = descs.as_chunks_mut::<SHORT_PREFILL_DESC_BYTES>();
+    for (((_, pages), &len), dst) in slots.iter().zip(lengths).zip(descs) {
+        if !(1..=MAX_BATCHED_SHORT_PROMPT_LEN).contains(&len) {
+            return None;
+        }
+        for (page, &id) in pages.get(..len.div_ceil(KV_PAGE_TOKENS))?.iter().enumerate() {
+            let src = page * KV_PAGE_TOKENS;
+            let count = (len - src).min(KV_PAGE_TOKENS);
+            let row = id.checked_mul(KV_PAGE_TOKENS as u32)?;
+            let fields = [src as u32, row, count as u32, 0];
+            dst[page * 16..page * 16 + 16].copy_from_slice(bytemuck::bytes_of(&fields));
+        }
+    }
+    Some((base, base + TBL as u64))
 }
 
 pub fn kv_page_copy_plan_after_shared(
@@ -1405,6 +1609,45 @@ impl ConcurrentJob {
     pub fn queue_wait_us(&self) -> u64 {
         self.enqueued_at.elapsed().as_micros() as u64
     }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn zdr(&self) -> bool {
+        self.ext.contract.as_ref().is_some_and(|c| c.zdr)
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    pub(in crate::gpu_engine) fn private_short_text(&self) -> bool {
+        self.ext.contract.as_ref().is_some_and(|c| c.zdr && c.cache_ttl_secs == 0)
+            && self.can_yield_prefill()
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    pub(in crate::gpu_engine) fn can_yield_prefill(&self) -> bool {
+        self.input.max_tokens > 0
+            && self.ext.contract.as_ref().is_none_or(|c| {
+                c.tool.as_tool_id() == "generic" && c.schema_hints.is_none()
+            })
+            && resolve_static_prefix_policy(&self.ext).is_none_or(|(_, _, save)| !save)
+            && self.ext.blind_cache_key.is_none()
+            && self.ext.cache_turn.is_none()
+            && !self.ext.final_turn
+            && self.ext.tools_json.is_none()
+            && self.input.tool_hint.is_none()
+            && self.input.json_schema.is_none()
+            && self.input.json_lookahead.is_none()
+            && self.input.images.is_empty()
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn finish_cancelled(self) {
+        let summary = GenerateSummary {
+            prompt_tokens: self.input.prompt_tokens.len(),
+            finish_reason: "stop",
+            queue_wait_us: self.queue_wait_us(),
+            ..GenerateSummary::default()
+        };
+        (self.on_done)(Ok(summary));
+    }
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -1412,6 +1655,13 @@ pub(crate) struct SlotPrefillOutcome {
     pub tok0: Option<i32>,
     pub summary: GenerateSummary,
     pub rope_pos: i32,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl SlotPrefillOutcome {
+    pub(in crate::gpu_engine) fn can_handoff(&self, job: &ConcurrentJob) -> bool {
+        self.tok0.is_some() && !job.is_cancelled()
+    }
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -1465,6 +1715,7 @@ pub(crate) struct SingleYieldSlot {
 #[cfg(any(feature = "cuda", test))]
 pub(crate) enum SingleServeOutcome {
     Finished,
+    Prefilling(Box<PendingBgPrefill>),
     Yielded { slot: usize, ls: Box<LiveConcurrentSlot> },
     YieldFailed { slot: usize },
 }
@@ -1496,6 +1747,9 @@ pub(crate) trait ConcurrentSlotBackend {
         job: &mut ConcurrentJob,
     ) -> anyhow::Result<SlotPrefillOutcome>;
     fn supports_batched_short_prefill(&self) -> bool {
+        false
+    }
+    fn supports_private_short_prefill(&self) -> bool {
         false
     }
     fn supports_mixed_prefill_decode(&self) -> bool {
@@ -1532,6 +1786,7 @@ pub(crate) trait ConcurrentSlotBackend {
     fn chunk_interactive_prompts(&self) -> bool {
         false
     }
+    fn begin_bg_prefill(&mut self) {}
     fn step_bg_prefill_chunk(
         &mut self,
         slot: usize,
@@ -1558,7 +1813,7 @@ pub(crate) trait ConcurrentSlotBackend {
     ) -> Option<anyhow::Result<usize>> {
         None
     }
-    fn poll_dual_stream_bg_prefill(&mut self, _force_wait: bool) -> anyhow::Result<Option<usize>> {
+    fn poll_dual_stream_bg_prefill(&mut self, _force_wait: bool, _pending: Option<&PendingBgPrefill>) -> anyhow::Result<Option<usize>> {
         Ok(None)
     }
     fn publish_loop_shm_state(
@@ -1797,6 +2052,11 @@ pub fn plan_piggyback_prefill_tokens(
         .min(t_max.saturating_sub(decode_c))
 }
 
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn prefill_progress_intervals(previous: usize, ready: bool) -> usize {
+    if ready { 0 } else { previous.saturating_add(1) }
+}
+
 pub fn piecewise_prefill_graph_bucket(b: usize) -> Option<usize> {
     match b {
         128 | 256 | 512 | 1024 => Some(b),
@@ -1951,16 +2211,29 @@ pub(crate) struct LiveConcurrentSlot {
 
 #[cfg(any(feature = "cuda", test))]
 impl LiveConcurrentSlot {
+    fn take_history(input: &mut GenerateInput, generated: &[i32]) -> Vec<i32> {
+        input.pos_t = Vec::new();
+        input.pos_h = Vec::new();
+        input.pos_w = Vec::new();
+        input.images = Vec::new();
+        let mut history = std::mem::take(&mut input.prompt_tokens);
+        let remaining = input.max_tokens.saturating_sub(generated.len()).min(8192);
+        history.reserve_exact(generated.len() + remaining);
+        history.extend_from_slice(generated);
+        history
+    }
+
+    fn prompt(&self) -> &[i32] {
+        &self.history[..self.history.len() - self.generated.len()]
+    }
+
     pub(crate) fn resumed(
-        job: ConcurrentJob,
+        mut job: ConcurrentJob,
         generated: Vec<i32>,
         rope_pos: i32,
         prefill: GenerateSummary,
         think_ids: (Option<i32>, Option<i32>),
     ) -> Self {
-        let mut history = Vec::with_capacity(job.input.prompt_tokens.len() + generated.len());
-        history.extend_from_slice(&job.input.prompt_tokens);
-        history.extend_from_slice(&generated);
         let mut think = ThinkingBudgetTracker::new(
             &job.input.prompt_tokens,
             think_ids.0,
@@ -1971,6 +2244,7 @@ impl LiveConcurrentSlot {
         if let Some(t) = think.as_mut() {
             t.sync(&generated);
         }
+        let history = Self::take_history(&mut job.input, &generated);
         let prior_decode_ms = prefill.decode_ms;
         let decode_rounds = prefill.decode_stats.decode_rounds;
         let verify_us = prefill.decode_stats.verify_us;
@@ -1993,7 +2267,7 @@ impl LiveConcurrentSlot {
         }
     }
 
-    pub(in crate::gpu_engine) fn admitted(job: ConcurrentJob, rope_pos: i32, prefill: GenerateSummary, think_ids: (Option<i32>, Option<i32>)) -> Self {
+    pub(in crate::gpu_engine) fn admitted(mut job: ConcurrentJob, rope_pos: i32, prefill: GenerateSummary, think_ids: (Option<i32>, Option<i32>)) -> Self {
         let think = ThinkingBudgetTracker::new(
             &job.input.prompt_tokens,
             think_ids.0,
@@ -2003,7 +2277,7 @@ impl LiveConcurrentSlot {
         );
         let queue_wait_us = prefill.queue_wait_us;
         Self {
-            history: job.input.prompt_tokens.clone(),
+            history: Self::take_history(&mut job.input, &[]),
             emit_ns: Vec::with_capacity(job.input.max_tokens.min(8192)),
             job,
             next_token: 0,
@@ -2031,7 +2305,7 @@ impl LiveConcurrentSlot {
     }
 
     pub(in crate::gpu_engine) fn zdr(&self) -> bool {
-        self.job.ext.contract.as_ref().is_some_and(|c| c.zdr)
+        self.job.zdr()
     }
 }
 
@@ -2043,11 +2317,11 @@ pub(in crate::gpu_engine) fn release_concurrent_slot<B: ConcurrentSlotBackend>(
     zdr: bool,
 ) {
     let shared_pages = sched.slot_shared_rows(slot) / qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
-    let private: Vec<u32> = sched
+    let private = sched
         .slot_state(slot)
-        .map(|st| st.page_table[shared_pages.min(st.page_table.len())..].to_vec())
+        .map(|st| &st.page_table[shared_pages.min(st.page_table.len())..])
         .unwrap_or_default();
-    backend.scrub_released_slot(slot, &private, zdr);
+    backend.scrub_released_slot(slot, private, zdr);
     let _ = sched.release(slot);
     backend.release_slot(slot);
 }
@@ -2057,6 +2331,53 @@ pub(in crate::gpu_engine) fn retire_single_stream_copy<B: ConcurrentSlotBackend>
     if should_scrub_slot_vram(zdr, backend.scrub_vram_on_release()) {
         backend.scrub_single_stream();
     }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn cancel_pending_prefill<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    slot: usize,
+    parked: bool,
+    job: ConcurrentJob,
+) {
+    if !parked {
+        retire_single_stream_copy(backend, job.zdr());
+    }
+    release_concurrent_slot(backend, sched, slot, job.zdr());
+    job.finish_cancelled();
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn reserve_single_prefill_slot(
+    sched: &mut ConcurrentScheduler,
+    job: (u64, qwen4_cache::paged_slot_pool::SlotPriority, usize, usize),
+    arrived: &ConcurrentJob,
+    short_limit: usize,
+) -> Option<SingleYieldSlot> {
+    use qwen4_cache::paged_slot_pool::{KV_PAGE_TOKENS, SlotPriority};
+    let (id, priority, prompt_len, max_tokens) = job;
+    let short_len = arrived.input.prompt_tokens.len();
+    if priority != SlotPriority::Interactive
+        || concurrent_job_priority(arrived) != SlotPriority::Interactive
+        || arrived.is_cancelled()
+        || arrived.input.max_tokens == 0
+        || !(1..=short_limit).contains(&short_len)
+        || short_len >= prompt_len
+        || sched.capacity_slots().saturating_sub(sched.active_slots()) < 2
+    {
+        return None;
+    }
+    let long_pages = admission_kv_pages_needed(prompt_len.div_ceil(KV_PAGE_TOKENS), max_tokens);
+    let short_pages = admission_kv_pages_needed(
+        short_len.div_ceil(KV_PAGE_TOKENS), arrived.input.max_tokens,
+    );
+    if sched.free_kv_pages() < long_pages.saturating_add(short_pages) {
+        return None;
+    }
+    let slot = sched.admit(id, priority, prompt_len, max_tokens).ok()?;
+    let page_table = sched.slot_state(slot).expect("admitted slot").page_table.clone();
+    Some(SingleYieldSlot { slot, page_table })
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -2092,8 +2413,10 @@ pub(in crate::gpu_engine) fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
 ) {
     let zdr = ls.zdr();
     release_concurrent_slot(backend, sched, slot, zdr);
-    let mut summary = ls.prefill;
     let decode_ms = ls.prior_decode_ms + ls.t_decode.elapsed().as_secs_f64() * 1000.0;
+    let (think_open, think_close) = backend.think_ids();
+    let reasoning_tokens = count_reasoning_tokens(ls.prompt(), &ls.generated, think_open, think_close);
+    let mut summary = ls.prefill;
     let decoded = ls.generated.len().saturating_sub(1);
     summary.completion_tokens = ls.generated.len();
     summary.finish_reason = finish_reason;
@@ -2107,13 +2430,7 @@ pub(in crate::gpu_engine) fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
     summary.decode_stats.decode_rounds = ls.decode_rounds.max(summary.decode_stats.decode_rounds);
     summary.decode_stats.total_emitted = ls.generated.len();
     summary.decode_stats.verify_us = ls.verify_us.max(summary.decode_stats.verify_us);
-    let (think_open, think_close) = backend.think_ids();
-    summary.reasoning_tokens = count_reasoning_tokens(
-        &ls.job.input.prompt_tokens,
-        &ls.generated,
-        think_open,
-        think_close,
-    );
+    summary.reasoning_tokens = reasoning_tokens;
     let mut trace_obj = concurrent_turn_trace(
         summary.turn_trace.as_deref(),
         summary.completion_tokens,
@@ -2174,7 +2491,7 @@ pub(crate) fn accept_concurrent_token<B: ConcurrentSlotBackend>(
             ls.last_text_ends_sentence = text_ends_sentence(&text);
         }
     }
-    if !(ls.job.on_token)(tok, &text) {
+    if !(ls.job.on_token)(tok, &text) || ls.job.is_cancelled() {
         return Some("stop");
     }
     match sched.record_decoded(slot, 1) {
@@ -2184,21 +2501,48 @@ pub(crate) fn accept_concurrent_token<B: ConcurrentSlotBackend>(
 }
 
 #[cfg(any(feature = "cuda", test))]
+struct PrefillReservation {
+    slot: usize,
+    shared_rows: usize,
+    l1_hint: Option<L1PrefixHint>,
+    auto_hint: Option<AutoPrefixHint>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn reserve_prefill_slot<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    job: &ConcurrentJob,
+) -> Result<Option<PrefillReservation>, qwen4_cache::paged_slot_pool::SlotPoolError> {
+    use qwen4_cache::paged_slot_pool::SlotPoolError;
+    let now = release_stale_auto_prefixes(backend, sched);
+    let l1_hint = backend.l1_prefix_hint(job);
+    let auto_hint = if l1_hint.is_none() { backend.auto_prefix_hint(job) } else { None };
+    while !job.is_cancelled() {
+        match admit_with_prefix_hints(sched, job, l1_hint, auto_hint.as_ref(), now) {
+            Ok(admission) => return Ok(Some(PrefillReservation {
+                slot: admission.slot,
+                shared_rows: admission.shared_rows,
+                l1_hint,
+                auto_hint,
+            })),
+            Err(SlotPoolError::OutOfKvPages { .. }) if sched.evict_lru_shared_prefix() => {}
+            Err(SlotPoolError::OutOfSlots | SlotPoolError::OutOfSsmSlots | SlotPoolError::OutOfKvPages { .. }) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     backend: &mut B,
     sched: &mut ConcurrentScheduler,
     live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
     mut job: ConcurrentJob,
 ) -> Option<ConcurrentJob> {
-    use qwen4_cache::paged_slot_pool::SlotPoolError;
     if job.is_cancelled() {
-        let summary = GenerateSummary {
-            prompt_tokens: job.input.prompt_tokens.len(),
-            finish_reason: "stop",
-            queue_wait_us: job.queue_wait_us(),
-            ..GenerateSummary::default()
-        };
-        (job.on_done)(Ok(summary));
+        job.finish_cancelled();
         return None;
     }
     let admitted_queue_wait_us = job.queue_wait_us();
@@ -2206,37 +2550,18 @@ pub(in crate::gpu_engine) fn admit_concurrent_job<B: ConcurrentSlotBackend>(
         backend.serve_single(job);
         return None;
     }
-    let now = release_stale_auto_prefixes(backend, sched);
-    let l1_hint = backend.l1_prefix_hint(&job);
-    let auto_hint = if l1_hint.is_none() { backend.auto_prefix_hint(&job) } else { None };
-    let admit = |sched: &mut ConcurrentScheduler| {
-        admit_with_prefix_hints(sched, &job, l1_hint, auto_hint.as_ref(), now)
-    };
-    let admitted = loop {
-        match admit(sched) {
-            Err(SlotPoolError::OutOfKvPages { .. }) if sched.evict_lru_shared_prefix() => {}
-            other => break other,
-        }
-    };
-    let admission = match admitted {
-        Ok(admission) => admission,
-        Err(
-            SlotPoolError::OutOfSlots
-            | SlotPoolError::OutOfSsmSlots
-            | SlotPoolError::OutOfKvPages { .. },
-        ) => return Some(job),
-        Err(err) => {
-            (job.on_done)(Err(anyhow::anyhow!("admit slot: {err}")));
-            return None;
-        }
-    };
-    let slot = admission.slot;
-    let page_table = sched
-        .slot_state(slot)
-        .map(|s| s.page_table.clone())
-        .unwrap_or_default();
-    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-    let prefilled = backend.prefill_slot(slot, &page_table, admission.shared_rows, &mut job);
+    let PrefillReservation { slot, shared_rows, l1_hint, auto_hint } =
+        match reserve_prefill_slot(backend, sched, &job) {
+            Ok(Some(res)) => res,
+            Ok(None) => return Some(job),
+            Err(err) => {
+                (job.on_done)(Err(anyhow::anyhow!("admit slot: {err}")));
+                return None;
+            }
+        };
+    let page_table = sched.slot_state(slot).expect("admitted slot").page_table.as_slice();
+    let zdr = job.zdr();
+    let prefilled = backend.prefill_slot(slot, page_table, shared_rows, &mut job);
     retire_single_stream_copy(backend, zdr);
     let mut out = match prefilled {
         Ok(out) => out,
@@ -2294,7 +2619,25 @@ pub(in crate::gpu_engine) fn finalize_admitted_slot<B: ConcurrentSlotBackend>(
     out: SlotPrefillOutcome,
 ) {
     let (slot, l1_hint, auto_hint) = slot_hints;
-    let prompt_len = job.input.prompt_tokens.len();
+    let zdr = job.zdr();
+    if job.is_cancelled() {
+        release_concurrent_slot(backend, sched, slot, zdr);
+        job.finish_cancelled();
+        return;
+    }
+    if let Err(err) = sched.complete_prefill(slot, job.input.prompt_tokens.len()) {
+        release_concurrent_slot(backend, sched, slot, zdr);
+        (job.on_done)(Err(anyhow::anyhow!("complete prefill: {err}")));
+        return;
+    }
+    let Some(tok0) = out.tok0 else {
+        release_concurrent_slot(backend, sched, slot, zdr);
+        if let Some(ref trace) = out.summary.turn_trace {
+            backend.record_turn_trace(std::sync::Arc::clone(trace), zdr);
+        }
+        (job.on_done)(Ok(out.summary));
+        return;
+    };
     if let Some(h) = l1_hint
         && let Err(err) = sched.pin_l1_prefix(slot, h)
     {
@@ -2309,25 +2652,8 @@ pub(in crate::gpu_engine) fn finalize_admitted_slot<B: ConcurrentSlotBackend>(
         tracing::warn!(slot, error = %err, "failed to pin the system prefix pages");
     }
     let mut ls = LiveConcurrentSlot::admitted(job, out.rope_pos, out.summary, backend.think_ids());
-    let finished = match (sched.complete_prefill(slot, prompt_len), out.tok0) {
-        (Err(err), _) => {
-            release_concurrent_slot(backend, sched, slot, ls.zdr());
-            (ls.job.on_done)(Err(anyhow::anyhow!("complete prefill: {err}")));
-            return;
-        }
-        (Ok(()), None) => {
-            release_concurrent_slot(backend, sched, slot, ls.zdr());
-            if let Some(ref trace) = ls.prefill.turn_trace {
-                backend.record_turn_trace(std::sync::Arc::clone(trace), ls.zdr());
-            }
-            (ls.job.on_done)(Ok(ls.prefill));
-            return;
-        }
-        (Ok(()), Some(tok0)) => {
-            let tok0 = ls.enforce_thinking_budget(sched, tok0);
-            accept_concurrent_token(backend, sched, slot, &mut ls, tok0)
-        }
-    };
+    let tok0 = ls.enforce_thinking_budget(sched, tok0);
+    let finished = accept_concurrent_token(backend, sched, slot, &mut ls, tok0);
     match finished {
         Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
         None => {
@@ -2337,7 +2663,7 @@ pub(in crate::gpu_engine) fn finalize_admitted_slot<B: ConcurrentSlotBackend>(
 }
 
 #[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) struct PendingBgPrefill {
+pub(crate) struct PendingBgPrefill {
     pub(in crate::gpu_engine) slot: usize,
     pub(in crate::gpu_engine) page_table: Vec<u32>,
     pub(in crate::gpu_engine) shared_rows: usize,
@@ -2352,6 +2678,128 @@ pub(in crate::gpu_engine) struct PendingBgPrefill {
 }
 
 #[cfg(any(feature = "cuda", test))]
+impl PendingBgPrefill {
+    pub(in crate::gpu_engine) fn from_single(
+        res: SingleYieldSlot,
+        job: ConcurrentJob,
+        cursor: usize,
+        started_ms: f64,
+    ) -> Box<Self> {
+        Box::new(Self {
+            slot: res.slot,
+            page_table: res.page_table,
+            shared_rows: 0,
+            l1_hint: None,
+            auto_hint: None,
+            job,
+            cursor,
+            parked_in_slot: false,
+            is_interactive: true,
+            started_ms,
+            burst_mode: false,
+        })
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn short_prefill_slot_runs(
+    slots: &[(usize, Vec<u32>)],
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    slots
+        .chunk_by(|prev, next| prev.0.checked_add(1) == Some(next.0))
+        .map(|run| (run[0].0, run.len() * CONCURRENT_SLOT_STATE_BYTES))
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn resident_prefill_kv_ranges(
+    rows: usize,
+) -> Option<impl Iterator<Item = [std::ops::Range<usize>; 4]>> {
+    if !(1..=MAX_BATCHED_SHORT_PROMPT_LEN).contains(&rows) {
+        return None;
+    }
+    let values = rows * qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
+    let scales = rows * qwen4_core::NUM_KV_HEADS * size_of::<f32>();
+    let stride = 2 * (values + scales);
+    if stride * qwen4_core::NUM_FULL_ATTENTION_LAYERS > CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES {
+        return None;
+    }
+    Some((0..qwen4_core::NUM_FULL_ATTENTION_LAYERS).map(move |layer| {
+        let base = layer * stride;
+        let scale_base = base + 2 * values;
+        [
+            base..base + values,
+            base + values..scale_base,
+            scale_base..scale_base + scales,
+            scale_base + scales..base + stride,
+        ]
+    }))
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn reset_short_prefill_ring(
+    job: &ConcurrentJob,
+    coverage: &mut Dflash2Coverage,
+    wipe: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    coverage.reset();
+    if job.zdr() {
+        wipe()?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn prefill_spare_slot<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    job: &mut ConcurrentJob,
+) -> Option<(usize, anyhow::Result<SlotPrefillOutcome>)> {
+    let len = job.input.prompt_tokens.len();
+    if !(1..=MAX_BATCHED_SHORT_PROMPT_LEN).contains(&len)
+        || !job.can_yield_prefill()
+        || job.is_cancelled()
+        || resolve_static_prefix_policy(&job.ext).is_some_and(|(_, ttl, _)| ttl > 0)
+    {
+        return None;
+    }
+    let queue_wait_us = job.queue_wait_us();
+    let slot = sched.admit_with_shared_prefix(
+        job.job_id, concurrent_job_priority(job), len, job.input.max_tokens, None,
+    ).ok()?.slot;
+    let pages = sched.slot_state(slot).expect("admitted slot").page_table.clone();
+    let Some(result) = backend.prefill_slots_batched(&[(slot, pages)], std::slice::from_mut(job)) else {
+        release_concurrent_slot(backend, sched, slot, job.zdr());
+        return None;
+    };
+    let result = result.and_then(|mut rows| {
+        if rows.len() != 1 {
+            anyhow::bail!("expected one prompt in a spare slot, got {}", rows.len());
+        }
+        let mut out = rows.pop().expect("one outcome");
+        out.summary.queue_wait_us = out.summary.queue_wait_us.max(queue_wait_us);
+        Ok(out)
+    });
+    Some((slot, result))
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn needs_bg_prefill_init(
+    resident: Option<(usize, usize, usize)>,
+    slot: usize,
+    prompt_len: usize,
+    expected_cursor: usize,
+) -> anyhow::Result<bool> {
+    let Some((id, len, cursor)) = resident else {
+        return Ok(true);
+    };
+    anyhow::ensure!(
+        id == slot && len == prompt_len && (expected_cursor == 0 || expected_cursor == cursor),
+        "background prefill cursor does not match the active prompt"
+    );
+    Ok(false)
+}
+
+#[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
     backend: &mut B,
     sched: &mut ConcurrentScheduler,
@@ -2359,91 +2807,51 @@ pub(in crate::gpu_engine) fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
     mut job: ConcurrentJob,
     (chunk_limit, burst_mode): (usize, bool),
 ) -> Result<Option<Box<PendingBgPrefill>>, Box<ConcurrentJob>> {
-    use qwen4_cache::paged_slot_pool::SlotPoolError;
-    let now = release_stale_auto_prefixes(backend, sched);
-    let l1_hint = backend.l1_prefix_hint(&job);
-    let auto_hint = if l1_hint.is_none() { backend.auto_prefix_hint(&job) } else { None };
-    let admit = |sched: &mut ConcurrentScheduler| {
-        admit_with_prefix_hints(sched, &job, l1_hint, auto_hint.as_ref(), now)
-    };
-    let admitted = loop {
-        match admit(sched) {
-            Err(SlotPoolError::OutOfKvPages { .. }) if sched.evict_lru_shared_prefix() => {}
-            other => break other,
-        }
-    };
-    let admission = match admitted {
-        Ok(admission) => admission,
-        Err(
-            SlotPoolError::OutOfSlots
-            | SlotPoolError::OutOfSsmSlots
-            | SlotPoolError::OutOfKvPages { .. },
-        ) => return Err(Box::new(job)),
-        Err(err) => {
-            (job.on_done)(Err(anyhow::anyhow!("admit bg chunked slot: {err}")));
-            return Ok(None);
-        }
-    };
-    let slot = admission.slot;
-    let page_table = sched
-        .slot_state(slot)
-        .map(|s| s.page_table.clone())
-        .unwrap_or_default();
-    if !live.is_empty()
+    if job.is_cancelled() {
+        job.finish_cancelled();
+        return Ok(None);
+    }
+    let PrefillReservation { slot, shared_rows, l1_hint, auto_hint } =
+        match reserve_prefill_slot(backend, sched, &job) {
+            Ok(Some(res)) => res,
+            Ok(None) => return Err(Box::new(job)),
+            Err(err) => {
+                (job.on_done)(Err(anyhow::anyhow!("admit bg chunked slot: {err}")));
+                return Ok(None);
+            }
+        };
+    let page_table = sched.slot_state(slot).expect("admitted slot").page_table.as_slice();
+    backend.begin_bg_prefill();
+    let step = if !live.is_empty()
         && let Some(async_res) = backend.try_launch_dual_stream_bg_prefill(
             slot,
-            &page_table,
-            admission.shared_rows,
+            page_table,
+            shared_rows,
             &mut job,
             0,
             live.len(),
         )
     {
-        match async_res {
-            Ok(_) => {
-                let is_interactive = concurrent_job_priority(&job)
-                    == qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
-                let started_ms = backend.now_ms();
-                return Ok(Some(Box::new(PendingBgPrefill {
-                    slot,
-                    page_table,
-                    shared_rows: admission.shared_rows,
-                    l1_hint,
-                    auto_hint,
-                    job,
-                    cursor: 0,
-                    parked_in_slot: false,
-                    is_interactive,
-                    started_ms,
-                    burst_mode,
-                })));
-            }
-            Err(err) => {
-                let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-                retire_single_stream_copy(backend, zdr);
-                release_concurrent_slot(backend, sched, slot, zdr);
-                (job.on_done)(Err(err));
-                return Ok(None);
-            }
+        async_res.map(|_| BgPrefillStep::InProgress { next_cursor: 0 })
+    } else if job.is_cancelled() {
+        cancel_pending_prefill(backend, sched, slot, false, job);
+        return Ok(None);
+    } else {
+        let step = backend.step_bg_prefill_chunk(slot, page_table, shared_rows, &mut job, 0, chunk_limit);
+        if let Ok(ref progress) = step {
+            sched.record_chunked_prefill_chunk(matches!(progress, BgPrefillStep::InProgress { .. }));
         }
-    }
-    match backend.step_bg_prefill_chunk(
-        slot,
-        &page_table,
-        admission.shared_rows,
-        &mut job,
-        0,
-        chunk_limit,
-    ) {
+        step
+    };
+    match step {
         Ok(BgPrefillStep::InProgress { next_cursor }) => {
-            sched.record_chunked_prefill_chunk(true);
             let is_interactive =
                 concurrent_job_priority(&job) == qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
             let started_ms = backend.now_ms();
             Ok(Some(Box::new(PendingBgPrefill {
                 slot,
-                page_table,
-                shared_rows: admission.shared_rows,
+                page_table: sched.slot_state(slot).expect("admitted slot").page_table.clone(),
+                shared_rows,
                 l1_hint,
                 auto_hint,
                 job,
@@ -2455,13 +2863,12 @@ pub(in crate::gpu_engine) fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
             })))
         }
         Ok(BgPrefillStep::Finished(out)) => {
-            sched.record_chunked_prefill_chunk(false);
-            retire_single_stream_copy(backend, job.ext.contract.as_ref().is_some_and(|c| c.zdr));
+            retire_single_stream_copy(backend, job.zdr());
             finalize_admitted_slot(backend, sched, live, (slot, l1_hint, auto_hint), job, *out);
             Ok(None)
         }
         Err(err) => {
-            let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+            let zdr = job.zdr();
             retire_single_stream_copy(backend, zdr);
             release_concurrent_slot(backend, sched, slot, zdr);
             (job.on_done)(Err(err));
@@ -2500,22 +2907,7 @@ pub(in crate::gpu_engine) fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
     let mut spec_slots = Vec::new();
     let mut forced_plain_slots = Vec::new();
     if k > 0 && !kv_ready_slots.is_empty() {
-        let kv_rows: Vec<DecodeRow<'_>> = kv_ready_slots
-            .iter()
-            .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
-            .map(|(slot, ls)| DecodeRow {
-                slot,
-                token: ls.next_token,
-                rope_pos: ls.rope_pos,
-                kv_len: ls.history.len(),
-                page_table: sched
-                    .slot_state(slot)
-                    .map_or(&[][..], |s| s.page_table.as_slice()),
-                history: &ls.history,
-                generated: &ls.generated,
-                sampling: &ls.job.input.sampling,
-            })
-            .collect();
+        let kv_rows = decode_rows(sched, live, &kv_ready_slots);
         let probe_k = widest_concurrent_spec_k(kv_ready_slots.len(), ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS)
             .clamp(2, CONCURRENT_SPEC_K);
         let part = backend.partition_spec_rows(&kv_rows, probe_k);
@@ -2603,6 +2995,87 @@ pub(in crate::gpu_engine) fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
 }
 
 #[cfg(any(feature = "cuda", test))]
+fn decode_rows<'a>(
+    sched: &'a ConcurrentScheduler,
+    live: &'a std::collections::BTreeMap<usize, LiveConcurrentSlot>,
+    slots: &[usize],
+) -> Vec<DecodeRow<'a>> {
+    let mut rows = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        if let Some(ls) = live.get(&slot) {
+            rows.push(DecodeRow {
+                slot,
+                token: ls.next_token,
+                rope_pos: ls.rope_pos,
+                kv_len: ls.history.len(),
+                page_table: sched.slot_state(slot).map_or(&[], |s| s.page_table.as_slice()),
+                history: &ls.history,
+                generated: &ls.generated,
+                sampling: &ls.job.input.sampling,
+            });
+        }
+    }
+    rows
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn commit_decode_block<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
+    slot: usize,
+    block: &[i32],
+    step_us: u64,
+) {
+    let Some(ls) = live.get_mut(&slot) else { return };
+    ls.decode_rounds += 1;
+    ls.verify_us = ls.verify_us.saturating_add(step_us);
+    for (i, &token) in block.iter().enumerate() {
+        let token = if i + 1 == block.len() {
+            ls.enforce_thinking_budget(sched, token)
+        } else {
+            token
+        };
+        ls.rope_pos += 1;
+        if let Some(reason) = accept_concurrent_token(backend, sched, slot, ls, token) {
+            let ls = live.remove(&slot).expect("finished live slot");
+            finish_concurrent_slot(backend, sched, slot, ls, reason);
+            return;
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn commit_plain_rows<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
+    slots: &[usize],
+    tokens: &[i32],
+    step_us: u64,
+) {
+    for (&slot, token) in slots.iter().zip(tokens) {
+        commit_decode_block(backend, sched, live, slot, std::slice::from_ref(token), step_us);
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn fail_decode_slots<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
+    slots: &[usize],
+    err: &anyhow::Error,
+) {
+    for &slot in slots {
+        if let Some(ls) = live.remove(&slot) {
+            release_concurrent_slot(backend, sched, slot, ls.zdr());
+            (ls.job.on_done)(Err(anyhow::anyhow!("concurrent decode step: {err:#}")));
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn concurrent_decode_group<B: ConcurrentSlotBackend>(
     backend: &mut B,
     sched: &mut ConcurrentScheduler,
@@ -2610,76 +3083,56 @@ pub(in crate::gpu_engine) fn concurrent_decode_group<B: ConcurrentSlotBackend>(
     slots: &[usize],
     max_block: usize,
 ) {
-    let rows: Vec<DecodeRow<'_>> = slots
-        .iter()
-        .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
-        .map(|(slot, ls)| DecodeRow {
-            slot,
-            token: ls.next_token,
-            rope_pos: ls.rope_pos,
-            kv_len: ls.history.len(),
-            page_table: sched
-                .slot_state(slot)
-                .map_or(&[][..], |s| s.page_table.as_slice()),
-            history: &ls.history,
-            generated: &ls.generated,
-            sampling: &ls.job.input.sampling,
-        })
-        .collect();
+    enum Output {
+        Plain(Vec<i32>),
+        Speculative(Vec<Vec<i32>>),
+    }
+
+    let rows = decode_rows(sched, live, slots);
     let t_step_ms = backend.now_ms();
     let result = if max_block > 1 {
-        backend.decode_spec_step(&rows)
+        backend.decode_spec_step(&rows).map(Output::Speculative)
     } else {
-        backend
-            .decode_step(&rows)
-            .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
+        backend.decode_step(&rows).map(Output::Plain)
     };
     let step_us = ((backend.now_ms() - t_step_ms).max(0.0) * 1000.0) as u64;
-    let result = result.and_then(|blocks: Vec<Vec<i32>>| {
-        if blocks.len() != slots.len() {
-            anyhow::bail!(
-                "decode step returned {} rows for {} slots",
-                blocks.len(),
-                slots.len()
-            );
+    let result = result.and_then(|out| {
+        let count = match &out {
+            Output::Plain(tokens) => tokens.len(),
+            Output::Speculative(blocks) => {
+                if let Some(bad) = blocks.iter().find(|b| !(1..=max_block).contains(&b.len())) {
+                    anyhow::bail!("decode step returned {} tokens for one slot (1..={max_block})", bad.len());
+                }
+                blocks.len()
+            }
+        };
+        if count != slots.len() {
+            anyhow::bail!("decode step returned {count} rows for {} slots", slots.len());
         }
-        if let Some(bad) = blocks.iter().find(|b| !(1..=max_block).contains(&b.len())) {
-            anyhow::bail!("decode step returned {} tokens for one slot (1..={max_block})", bad.len());
-        }
-        Ok(blocks)
+        Ok(out)
     });
-    drop(rows);
     match result {
-        Ok(blocks) => {
+        Ok(Output::Plain(tokens)) => commit_plain_rows(backend, sched, live, slots, &tokens, step_us),
+        Ok(Output::Speculative(blocks)) => {
             for (&slot, block) in slots.iter().zip(blocks) {
-                let Some(mut ls) = live.remove(&slot) else {
-                    continue;
-                };
-                ls.decode_rounds += 1;
-                ls.verify_us = ls.verify_us.saturating_add(step_us);
-                let last = block.len() - 1;
-                let finished = block.into_iter().enumerate().find_map(|(i, tok)| {
-                    let tok = if i == last { ls.enforce_thinking_budget(sched, tok) } else { tok };
-                    ls.rope_pos += 1;
-                    accept_concurrent_token(backend, sched, slot, &mut ls, tok)
-                });
-                match finished {
-                    Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
-                    None => {
-                        live.insert(slot, ls);
-                    }
-                }
+                commit_decode_block(backend, sched, live, slot, &block, step_us);
             }
         }
-        Err(err) => {
-            for &slot in slots {
-                if let Some(ls) = live.remove(&slot) {
-                    release_concurrent_slot(backend, sched, slot, ls.zdr());
-                    (ls.job.on_done)(Err(anyhow::anyhow!("concurrent decode step: {err:#}")));
-                }
-            }
-        }
+        Err(err) => fail_decode_slots(backend, sched, live, slots, &err),
     }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn retire_cancelled_streams<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
+) -> bool {
+    let before = live.len();
+    for (slot, ls) in live.extract_if(.., |_, ls| ls.job.is_cancelled()) {
+        finish_concurrent_slot(backend, sched, slot, ls, "stop");
+    }
+    before != live.len()
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -2695,6 +3148,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     let mut pending: std::collections::VecDeque<ConcurrentJob> = initial_jobs.into();
     let mut scheduler = scheduler;
     let mut live = std::collections::BTreeMap::new();
+    let mut bg_prefill = None;
     while pending.len() <= 1 {
         if let Some(job) = poll_new_jobs() {
             pending.push_back(job);
@@ -2724,21 +3178,36 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             job.input.prompt_tokens.len(),
             job.input.max_tokens,
         );
-        let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+        let zdr = job.zdr();
         let mut arrived: Option<ConcurrentJob> = None;
+        let short_limit = backend.active_prefill_chunk(1, sched.prefill_chunk());
         let outcome = {
             let mut gate = |generated: usize| {
-                if arrived.is_none() {
-                    arrived = poll_new_jobs();
+                loop {
+                    if arrived.is_none() {
+                        arrived = poll_new_jobs();
+                    }
+                    if !arrived.as_ref()?.is_cancelled() {
+                        break;
+                    }
+                    arrived.take().expect("cancelled arrival").finish_cancelled();
                 }
-                arrived.as_ref()?;
-                reserve_single_yield_slot(sched, reservation, generated)
+                let next = arrived.as_ref()?;
+                if generated == 0 {
+                    reserve_single_prefill_slot(sched, reservation, next, short_limit)
+                } else {
+                    reserve_single_yield_slot(sched, reservation, generated)
+                }
             };
             backend.serve_single_preemptible(job, &mut gate)
         };
         match outcome {
             SingleServeOutcome::Finished if arrived.is_none() => return,
             SingleServeOutcome::Finished => {}
+            SingleServeOutcome::Prefilling(bg) => {
+                sched.record_chunked_prefill_chunk(true);
+                bg_prefill = Some(bg);
+            }
             SingleServeOutcome::Yielded { slot, ls } => {
                 retire_single_stream_copy(backend, zdr);
                 live.insert(slot, *ls);
@@ -2749,7 +3218,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             }
         }
         pending.extend(arrived);
-        if !live.is_empty() {
+        if !live.is_empty() || bg_prefill.is_some() {
             break;
         }
     }
@@ -2773,7 +3242,6 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         std::collections::HashMap::new();
     let mut last_admitted_prefix_sig: Option<u64> = None;
     let mut lpm_coalesce_streak: usize = 0;
-    let mut bg_prefill: Option<Box<PendingBgPrefill>> = None;
     let mut bg_decode_cooldown: usize = 0;
     let mut prefill_burst_active = false;
     let mut interactive_blocked = false;
@@ -2788,6 +3256,30 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             pending.push_back(job);
             interactive_blocked = false;
         }
+        if retire_cancelled_streams(backend, sched, &mut live) {
+            interactive_blocked = false;
+        }
+        let mut i = 0;
+        while i < pending.len() {
+            if pending[i].is_cancelled() {
+                let job = pending.remove(i).expect("pending index in range");
+                waiting_since.remove(&job.job_id);
+                cached_prefix_hints.remove(&job.job_id);
+                cached_auto_prefix_hints.remove(&job.job_id);
+                job.finish_cancelled();
+            } else {
+                i += 1;
+            }
+        }
+        if !backend.dual_stream_prefill_in_flight()
+            && bg_prefill.as_ref().is_some_and(|bg| bg.job.is_cancelled())
+            && let Some(bg) = bg_prefill.take()
+        {
+            cancel_pending_prefill(backend, sched, bg.slot, bg.parked_in_slot, bg.job);
+            bg_decode_cooldown = 0;
+            interactive_blocked = false;
+        }
+        let may_prefill = bg_prefill.is_some() || !pending.is_empty();
         let pending_long_now = pending_long_prompt_count(&pending);
         if pending_long_now >= 2 || (bg_prefill.is_some() && pending_long_now >= 1) {
             prefill_burst_active = true;
@@ -2814,38 +3306,68 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     || !backend.supports_chunked_bg_prefill(j))
         });
         let interactive_can_preempt = has_interactive_waiting && !interactive_blocked;
-
+        let mut ran_bg_chunk_this_tick = false;
         if interactive_can_preempt
             && !backend.dual_stream_prefill_in_flight()
             && let Some(ref mut bg) = bg_prefill
             && !bg.parked_in_slot
         {
-            let parked = backend.park_bg_prefill_to_slot(bg.slot, &bg.page_table, bg.cursor, bg.shared_rows);
-            retire_single_stream_copy(backend, bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr));
-            match parked {
-                Ok(()) => {
-                    bg.parked_in_slot = true;
-                    sched.record_chunked_prefill_preemption();
+            if live.is_empty()
+                && pending.len() == 1
+                && bg.cursor > 0
+                && bg.job.can_yield_prefill()
+                && backend.supports_private_short_prefill()
+                && let Some((slot, result)) = prefill_spare_slot(backend, sched, &mut pending[0])
+            {
+                let job = pending.pop_front().expect("short prompt");
+                waiting_since.remove(&job.job_id);
+                cached_prefix_hints.remove(&job.job_id);
+                cached_auto_prefix_hints.remove(&job.job_id);
+                match result {
+                    Ok(out) => {
+                        sched.record_chunked_prefill_preemption();
+                        sched.record_interleaved_admissions(1);
+                        finalize_admitted_slot(backend, sched, &mut live, (slot, None, None), job, out);
+                    }
+                    Err(err) => {
+                        let bg = bg_prefill.take().expect("resident prompt");
+                        let zdr = bg.job.zdr();
+                        retire_single_stream_copy(backend, zdr || job.zdr());
+                        release_concurrent_slot(backend, sched, slot, job.zdr());
+                        release_concurrent_slot(backend, sched, bg.slot, zdr);
+                        (job.on_done)(Err(anyhow::anyhow!("spare slot prefill: {err:#}")));
+                        (bg.job.on_done)(Err(err));
+                    }
                 }
-                Err(err) => {
-                    let bg = bg_prefill.take().expect("bg present");
-                    let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-                    release_concurrent_slot(backend, sched, bg.slot, zdr);
-                    (bg.job.on_done)(Err(err));
-                    interactive_blocked = false;
-                    if pending_long_prompt_count(&pending) == 0 {
-                        prefill_burst_active = false;
+                ran_bg_chunk_this_tick = true;
+            } else {
+                let pages = bg.cursor.div_ceil(qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS);
+                let parked = backend.park_bg_prefill_to_slot(
+                    bg.slot, &bg.page_table[..pages], bg.cursor, bg.shared_rows,
+                );
+                retire_single_stream_copy(backend, bg.job.zdr());
+                match parked {
+                    Ok(()) => {
+                        bg.parked_in_slot = true;
+                        sched.record_chunked_prefill_preemption();
+                    }
+                    Err(err) => {
+                        let bg = bg_prefill.take().expect("bg present");
+                        let zdr = bg.job.zdr();
+                        release_concurrent_slot(backend, sched, bg.slot, zdr);
+                        (bg.job.on_done)(Err(err));
+                        interactive_blocked = false;
+                        if pending_long_prompt_count(&pending) == 0 {
+                            prefill_burst_active = false;
+                        }
                     }
                 }
             }
         }
 
-        let mut ran_bg_chunk_this_tick = false;
         let mut decoded_via_mixed_this_tick = false;
         if backend.dual_stream_prefill_in_flight() {
-            let must_wait = live.is_empty()
-                || bg_prefill.as_ref().is_some_and(|b| b.job.is_cancelled());
-            match backend.poll_dual_stream_bg_prefill(must_wait) {
+            match backend.poll_dual_stream_bg_prefill(live.is_empty(), bg_prefill.as_deref()) {
                 Ok(Some(next_cursor)) => {
                     if let Some(bg) = bg_prefill.as_mut() {
                         bg.cursor = next_cursor;
@@ -2867,7 +3389,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         if pending_long_prompt_count(&pending) == 0 {
                             prefill_burst_active = false;
                         }
-                        let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                        let zdr = bg.job.zdr();
                         retire_single_stream_copy(backend, zdr);
                         release_concurrent_slot(backend, sched, bg.slot, zdr);
                         (bg.job.on_done)(Err(err));
@@ -2892,16 +3414,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 if pending_long_prompt_count(&pending) == 0 {
                     prefill_burst_active = false;
                 }
-                let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-                retire_single_stream_copy(backend, zdr);
-                release_concurrent_slot(backend, sched, bg.slot, zdr);
-                let summary = GenerateSummary {
-                    prompt_tokens: bg.job.input.prompt_tokens.len(),
-                    finish_reason: "stop",
-                    queue_wait_us: bg.job.queue_wait_us(),
-                    ..GenerateSummary::default()
-                };
-                (bg.job.on_done)(Ok(summary));
+                cancel_pending_prefill(backend, sched, bg.slot, bg.parked_in_slot, bg.job);
                 interactive_blocked = false;
             } else {
             let decoding = live.len();
@@ -2944,13 +3457,17 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         if pending_long_prompt_count(&pending) == 0 {
                             prefill_burst_active = false;
                         }
-                        let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                        let zdr = bg.job.zdr();
                         retire_single_stream_copy(backend, zdr);
                         release_concurrent_slot(backend, sched, bg.slot, zdr);
                         (bg.job.on_done)(Err(err));
                         interactive_blocked = false;
                     }
                 }
+            } else if bg.job.is_cancelled() {
+                bg_decode_cooldown = 0;
+                interactive_blocked = false;
+                cancel_pending_prefill(backend, sched, bg.slot, bg.parked_in_slot, bg.job);
             } else {
             let remaining_prefill = bg.job.input.prompt_tokens.len().saturating_sub(bg.cursor);
             let unified_mem = backend.is_unified_memory();
@@ -2969,22 +3486,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             );
             let mixed_attempt = if resume_res.is_ok() && piggyback_p > 0 {
                 let decode_slots: Vec<usize> = live.keys().copied().collect();
-                let decode_rows: Vec<DecodeRow<'_>> = decode_slots
-                    .iter()
-                    .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
-                    .map(|(slot, ls)| DecodeRow {
-                        slot,
-                        token: ls.next_token,
-                        rope_pos: ls.rope_pos,
-                        kv_len: ls.history.len(),
-                        page_table: sched
-                            .slot_state(slot)
-                            .map_or(&[][..], |s| s.page_table.as_slice()),
-                        history: &ls.history,
-                        generated: &ls.generated,
-                        sampling: &ls.job.input.sampling,
-                    })
-                    .collect();
+                let decode_rows = decode_rows(sched, &live, &decode_slots);
                 let mixed_args = MixedPrefillArgs {
                     slot: bg.slot,
                     cursor: bg.cursor,
@@ -3006,33 +3508,14 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                             decode_toks.len(),
                             decode_slots.len()
                         );
-                        for &slot in &decode_slots {
-                            if let Some(ls) = live.remove(&slot) {
-                                release_concurrent_slot(backend, sched, slot, ls.zdr());
-                                (ls.job.on_done)(Err(anyhow::anyhow!("{err}")));
-                            }
-                        }
+                        fail_decode_slots(backend, sched, &mut live, &decode_slots, &err);
                         Err(err)
                     } else {
                         let step_ms = (backend.now_ms() - t0).max(0.0);
                         let step_us = (step_ms * 1000.0) as u64;
                         let before_live = live.len();
                         backend.record_plain_decode_step(decode_slots.len());
-                        for (&slot, tok) in decode_slots.iter().zip(decode_toks) {
-                            let Some(mut ls) = live.remove(&slot) else {
-                                continue;
-                            };
-                            ls.decode_rounds += 1;
-                            ls.verify_us = ls.verify_us.saturating_add(step_us);
-                            let tok = ls.enforce_thinking_budget(sched, tok);
-                            ls.rope_pos += 1;
-                            match accept_concurrent_token(backend, sched, slot, &mut ls, tok) {
-                                Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
-                                None => {
-                                    live.insert(slot, ls);
-                                }
-                            }
-                        }
+                        commit_plain_rows(backend, sched, &mut live, &decode_slots, &decode_toks, step_us);
                         if live.len() < before_live {
                             interactive_blocked = false;
                         }
@@ -3042,12 +3525,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     }
                 }
                 Some((decode_slots, Err(err))) => {
-                    for &slot in &decode_slots {
-                        if let Some(ls) = live.remove(&slot) {
-                            release_concurrent_slot(backend, sched, slot, ls.zdr());
-                            (ls.job.on_done)(Err(anyhow::anyhow!("mixed prefill/decode step: {err:#}")));
-                        }
-                    }
+                    fail_decode_slots(backend, sched, &mut live, &decode_slots, &err);
                     Err(err)
                 }
                 None => resume_res.and_then(|()| {
@@ -3093,7 +3571,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     if pending_long_prompt_count(&pending) == 0 {
                         prefill_burst_active = false;
                     }
-                    retire_single_stream_copy(backend, bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr));
+                    retire_single_stream_copy(backend, bg.job.zdr());
                     finalize_admitted_slot(
                         backend,
                         sched,
@@ -3108,7 +3586,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     if pending_long_prompt_count(&pending) == 0 {
                         prefill_burst_active = false;
                     }
-                    let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                    let zdr = bg.job.zdr();
                     retire_single_stream_copy(backend, zdr);
                     release_concurrent_slot(backend, sched, bg.slot, zdr);
                     (bg.job.on_done)(Err(err));
@@ -3119,354 +3597,168 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             }
         }
 
-        if !pending.is_empty() {
-            let mut i = 0;
-            while i < pending.len() {
-                if pending[i].is_cancelled() {
-                    if let Some(job) = pending.remove(i) {
-                        waiting_since.remove(&job.job_id);
-                        cached_prefix_hints.remove(&job.job_id);
-                        cached_auto_prefix_hints.remove(&job.job_id);
-                        let summary = GenerateSummary {
-                            prompt_tokens: job.input.prompt_tokens.len(),
-                            finish_reason: "stop",
-                            queue_wait_us: job.queue_wait_us(),
-                            ..GenerateSummary::default()
-                        };
-                        (job.on_done)(Ok(summary));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-        }
-
         if !ran_bg_chunk_this_tick {
             let decoding_at_start = live.len();
             let mut batched_admitted_this_tick = false;
-            if decoding_at_start > 0
-                && backend.supports_mixed_prefill_decode()
+            let mixed = decoding_at_start > 0 && backend.supports_mixed_prefill_decode();
+            let batched = pending.len() >= 2 && backend.supports_batched_short_prefill();
+            if !pending.is_empty()
+                && (mixed || batched)
                 && bg_prefill.as_ref().is_none_or(|bg| bg.parked_in_slot)
-                && !pending.is_empty()
             {
-                let pending_meta: Vec<(usize, bool)> = pending
-                    .iter()
-                    .map(|j| {
-                        let ok = !j.is_cancelled()
-                            && j.input.max_tokens > 0
-                            && j.input.images.is_empty()
-                            && j.input.prompt_tokens.len() <= MAX_BATCHED_SHORT_PROMPT_LEN
-                            && backend.l1_prefix_hint(j).is_none()
-                            && !*cached_auto_prefix_hints
-                                .entry(j.job_id)
-                                .or_insert_with(|| backend.auto_prefix_hint(j).is_some())
-                            && j.ext.contract.is_none()
-                            && *cached_prefix_hints
-                                .entry(j.job_id)
-                                .or_insert_with(|| backend.estimated_cached_prefix_tokens(sched, j))
-                                == 0;
-                        (j.input.prompt_tokens.len(), ok)
-                    })
-                    .collect();
-                let burst_now = prefill_burst_active || pending_long_prompt_count(&pending) > 0;
-                let mixed_cap = mixed_short_prefill_cap_for_ramp(
-                    decoding_at_start,
-                    burst_now,
-                    pending.len(),
-                );
-                let max_tot = batched_short_prefill_max_tot_for_ramp(
+                let private = backend.supports_private_short_prefill()
+                    && pending.front().is_some_and(ConcurrentJob::private_short_text);
+                let pending_meta: Vec<_> = pending.iter().map(|j| {
+                    let len = j.input.prompt_tokens.len();
+                    let ok = !j.is_cancelled()
+                        && j.input.max_tokens > 0
+                        && j.input.images.is_empty()
+                        && len <= MAX_BATCHED_SHORT_PROMPT_LEN
+                        && if private {
+                            j.private_short_text()
+                        } else {
+                            j.ext.contract.is_none()
+                                && j.ext.blind_cache_key.is_none()
+                                && backend.l1_prefix_hint(j).is_none()
+                                && !*cached_auto_prefix_hints
+                                    .entry(j.job_id)
+                                    .or_insert_with(|| backend.auto_prefix_hint(j).is_some())
+                                && *cached_prefix_hints
+                                    .entry(j.job_id)
+                                    .or_insert_with(|| backend.estimated_cached_prefix_tokens(sched, j))
+                                    == 0
+                        };
+                    (len, ok)
+                }).collect();
+                let burst = prefill_burst_active || pending_long_prompt_count(&pending) > 0;
+                let mut max_tot = batched_short_prefill_max_tot_for_ramp(
                     decoding_at_start,
                     sched.prefill_chunk(),
-                    burst_now,
+                    burst,
                     pending.len(),
-                )
-                .min(mixed_cap);
-                let picked = select_mixed_short_prefill_indices(
-                    &pending_meta,
-                    decoding_at_start,
-                    MAX_BATCHED_SHORT_PREFILL,
-                    MAX_BATCHED_SHORT_PROMPT_LEN,
-                    max_tot,
                 );
-                if !picked.is_empty() {
-                    let mut batch_jobs = Vec::with_capacity(picked.len());
-                    for &idx in picked.iter().rev() {
-                        if let Some(j) = pending.remove(idx) {
-                            batch_jobs.push(j);
-                        }
+                if private && decoding_at_start > 0 {
+                    max_tot = active_chunk_now.min(sched.prefill_chunk());
+                }
+                for with_decode in [true, false] {
+                    let mut picked = if with_decode && mixed {
+                        let cap = if private {
+                            max_tot
+                        } else {
+                            max_tot.min(mixed_short_prefill_cap_for_ramp(
+                                decoding_at_start, burst, pending.len(),
+                            ))
+                        };
+                        select_mixed_short_prefill_indices(
+                            &pending_meta, decoding_at_start, MAX_BATCHED_SHORT_PREFILL,
+                            MAX_BATCHED_SHORT_PROMPT_LEN, cap,
+                        )
+                    } else if !with_decode && batched {
+                        select_batched_short_prefill_indices(
+                            &pending_meta, decoding_at_start, MAX_BATCHED_SHORT_PREFILL,
+                            MAX_BATCHED_SHORT_PROMPT_LEN, max_tot,
+                        )
+                    } else {
+                        continue;
+                    };
+                    picked.retain(|&idx| !pending[idx].is_cancelled());
+                    if picked.is_empty() || (!with_decode && picked.len() < 2) {
+                        continue;
                     }
-                    batch_jobs.reverse();
-
-                    let mut admitted_slots: Vec<(usize, Vec<u32>)> = Vec::with_capacity(batch_jobs.len());
-                    let mut admitted_jobs: Vec<ConcurrentJob> = Vec::with_capacity(batch_jobs.len());
-                    let mut leftover: Vec<ConcurrentJob> = Vec::new();
-                    for job in batch_jobs {
-                        if !leftover.is_empty() {
-                            leftover.push(job);
-                            continue;
-                        }
-                        let prio = concurrent_job_priority(&job);
-                        let plen = job.input.prompt_tokens.len();
-                        match sched.admit(job.job_id, prio, plen, job.input.max_tokens) {
-                            Ok(slot) => {
-                                let pt = sched
-                                    .slot_state(slot)
-                                    .map_or_else(Vec::new, |s| s.page_table.clone());
-                                admitted_slots.push((slot, pt));
-                                admitted_jobs.push(job);
-                            }
-                            Err(_) => {
-                                leftover.push(job);
-                            }
-                        }
+                    let mut slots = Vec::with_capacity(picked.len());
+                    for &idx in &picked {
+                        let job = &pending[idx];
+                        let Ok(admission) = sched.admit_with_shared_prefix(
+                            job.job_id, concurrent_job_priority(job),
+                            job.input.prompt_tokens.len(), job.input.max_tokens, None,
+                        ) else { break };
+                        let slot = admission.slot;
+                        let pages = sched.slot_state(slot).expect("admitted slot").page_table.clone();
+                        slots.push((slot, pages));
                     }
-                    for job in leftover.into_iter().rev() {
-                        pending.push_front(job);
+                    if slots.is_empty() || (!with_decode && slots.len() < 2) {
+                        for (slot, _) in slots {
+                            let _ = sched.release(slot);
+                        }
+                        continue;
                     }
-
-                    if !admitted_jobs.is_empty() {
-                        let wait_us: Vec<u64> =
-                            admitted_jobs.iter().map(ConcurrentJob::queue_wait_us).collect();
-                        let any_zdr = admitted_jobs
-                            .iter()
-                            .any(|j| j.ext.contract.as_ref().is_some_and(|c| c.zdr));
-                        let decode_slots: Vec<usize> = live.keys().copied().collect();
-                        let decode_rows: Vec<DecodeRow<'_>> = decode_slots
-                            .iter()
-                            .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
-                            .map(|(slot, ls)| DecodeRow {
-                                slot,
-                                token: ls.next_token,
-                                rope_pos: ls.rope_pos,
-                                kv_len: ls.history.len(),
-                                page_table: sched
-                                    .slot_state(slot)
-                                    .map_or(&[][..], |s| s.page_table.as_slice()),
-                                history: &ls.history,
-                                generated: &ls.generated,
-                                sampling: &ls.job.input.sampling,
-                            })
-                            .collect();
-                        let t0 = backend.now_ms();
-                        let mixed_short_res = backend.step_mixed_short_prefill_decode(
-                            &admitted_slots,
-                            &mut admitted_jobs,
-                            &decode_rows,
-                        );
-                        drop(decode_rows);
-                        match mixed_short_res {
-                            Some(Ok((decode_toks, outcomes)))
-                                if decode_toks.len() == decode_slots.len()
-                                    && outcomes.len() == admitted_jobs.len() =>
-                            {
-                                let step_ms = (backend.now_ms() - t0).max(0.0);
-                                let step_us = (step_ms * 1000.0) as u64;
-                                let before_live = live.len();
+                    let selected = &picked[..slots.len()];
+                    let mut jobs: Vec<_> = selected.iter().rev()
+                        .map(|&idx| pending.remove(idx).expect("selected pending request"))
+                        .collect();
+                    jobs.reverse();
+                    let waits: Vec<_> = jobs.iter().map(ConcurrentJob::queue_wait_us).collect();
+                    let mut decode_slots = Vec::new();
+                    let t0 = backend.now_ms();
+                    let result = if with_decode {
+                        decode_slots.extend(live.keys().copied());
+                        let rows = decode_rows(sched, &live, &decode_slots);
+                        backend.step_mixed_short_prefill_decode(&slots, &mut jobs, &rows)
+                    } else {
+                        backend.prefill_slots_batched(&slots, &mut jobs)
+                            .map(|result| result.map(|out| (Vec::new(), out)))
+                    };
+                    let Some(result) = result else {
+                        for ((slot, _), (job, &idx)) in slots.into_iter().zip(jobs.into_iter().zip(selected)) {
+                            release_concurrent_slot(backend, sched, slot, private);
+                            pending.insert(idx, job);
+                        }
+                        continue;
+                    };
+                    let elapsed = (backend.now_ms() - t0).max(0.0);
+                    let validated = result.and_then(|(tokens, outcomes)| {
+                        if tokens.len() != decode_slots.len() || outcomes.len() != jobs.len() {
+                            anyhow::bail!(
+                                "batched prefill returned {} of {} decode rows and {} of {} prompt rows",
+                                tokens.len(), decode_slots.len(), outcomes.len(), jobs.len()
+                            );
+                        }
+                        Ok((tokens, outcomes))
+                    });
+                    batched_admitted_this_tick = true;
+                    for job in &jobs {
+                        waiting_since.remove(&job.job_id);
+                        cached_prefix_hints.remove(&job.job_id);
+                        cached_auto_prefix_hints.remove(&job.job_id);
+                    }
+                    match validated {
+                        Ok((tokens, outcomes)) => {
+                            if with_decode {
                                 backend.record_plain_decode_step(decode_slots.len());
-                                for (&slot, tok) in decode_slots.iter().zip(decode_toks) {
-                                    let Some(mut ls) = live.remove(&slot) else {
-                                        continue;
-                                    };
-                                    ls.decode_rounds += 1;
-                                    ls.verify_us = ls.verify_us.saturating_add(step_us);
-                                    let tok = ls.enforce_thinking_budget(sched, tok);
-                                    ls.rope_pos += 1;
-                                    match accept_concurrent_token(backend, sched, slot, &mut ls, tok) {
-                                        Some(reason) => finish_concurrent_slot(
-                                            backend,
-                                            sched,
-                                            slot,
-                                            ls,
-                                            reason,
-                                        ),
-                                        None => {
-                                            live.insert(slot, ls);
-                                        }
-                                    }
-                                }
-                                if live.len() < before_live {
+                                commit_plain_rows(
+                                    backend, sched, &mut live, &decode_slots, &tokens,
+                                    (elapsed * 1000.0) as u64,
+                                );
+                                if live.len() < decoding_at_start {
                                     interactive_blocked = false;
                                 }
-                                sched.record_decode_tick(step_ms);
-                                retire_single_stream_copy(backend, any_zdr);
-                                let n_done = admitted_jobs.len();
-                                for (((slot, _), mut out), (job, w_us)) in admitted_slots
-                                    .into_iter()
-                                    .zip(outcomes)
-                                    .zip(admitted_jobs.into_iter().zip(wait_us))
-                                {
-                                    waiting_since.remove(&job.job_id);
-                                    cached_prefix_hints.remove(&job.job_id);
-                                    cached_auto_prefix_hints.remove(&job.job_id);
-                                    out.summary.queue_wait_us = out.summary.queue_wait_us.max(w_us);
-                                    finalize_admitted_slot(
-                                        backend,
-                                        sched,
-                                        &mut live,
-                                        (slot, None, None),
-                                        job,
-                                        out,
-                                    );
-                                }
-                                sched.record_interleaved_admissions(n_done);
-                                batched_admitted_this_tick = true;
+                                sched.record_decode_tick(elapsed);
                                 decoded_via_mixed_this_tick = true;
+                            } else if decoding_at_start > 0 {
+                                sched.record_decode_stall(elapsed);
                             }
-                            Some(Ok(_)) | None => {
-                                for ((slot, _), job) in
-                                    admitted_slots.into_iter().zip(admitted_jobs).rev()
-                                {
-                                    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-                                    release_concurrent_slot(backend, sched, slot, zdr);
-                                    pending.push_front(job);
-                                }
+                            retire_single_stream_copy(backend, private);
+                            sched.record_interleaved_admissions(jobs.len());
+                            for (((slot, _), mut out), (job, wait)) in slots
+                                .into_iter().zip(outcomes).zip(jobs.into_iter().zip(waits))
+                            {
+                                out.summary.queue_wait_us = out.summary.queue_wait_us.max(wait);
+                                finalize_admitted_slot(
+                                    backend, sched, &mut live, (slot, None, None), job, out,
+                                );
                             }
-                            Some(Err(err)) => {
-                                retire_single_stream_copy(backend, any_zdr);
-                                for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs)
-                                {
-                                    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-                                    release_concurrent_slot(backend, sched, slot, zdr);
-                                    (job.on_done)(Err(anyhow::anyhow!("{err}")));
-                                }
+                        }
+                        Err(err) => {
+                            retire_single_stream_copy(backend, private);
+                            fail_decode_slots(backend, sched, &mut live, &decode_slots, &err);
+                            for ((slot, _), job) in slots.into_iter().zip(jobs) {
+                                release_concurrent_slot(backend, sched, slot, private);
+                                (job.on_done)(Err(anyhow::anyhow!("batched short prefill: {err:#}")));
                             }
+                            interactive_blocked = false;
                         }
                     }
-                }
-            }
-            if !batched_admitted_this_tick
-                && backend.supports_batched_short_prefill()
-                && bg_prefill.as_ref().is_none_or(|bg| bg.parked_in_slot)
-                && pending.len() >= 2
-            {
-                let pending_meta: Vec<(usize, bool)> = pending
-                    .iter()
-                    .map(|j| {
-                        let ok = !j.is_cancelled()
-                            && j.input.max_tokens > 0
-                            && j.input.images.is_empty()
-                            && j.input.prompt_tokens.len() <= MAX_BATCHED_SHORT_PROMPT_LEN
-                            && backend.l1_prefix_hint(j).is_none()
-                            && !*cached_auto_prefix_hints
-                                .entry(j.job_id)
-                                .or_insert_with(|| backend.auto_prefix_hint(j).is_some())
-                            && j.ext.contract.is_none()
-                            && *cached_prefix_hints
-                                .entry(j.job_id)
-                                .or_insert_with(|| backend.estimated_cached_prefix_tokens(sched, j))
-                                == 0;
-                        (j.input.prompt_tokens.len(), ok)
-                    })
-                    .collect();
-                let max_tot = batched_short_prefill_max_tot_for_ramp(decoding_at_start, sched.prefill_chunk(), prefill_burst_active || pending_long_prompt_count(&pending) > 0, pending.len());
-                let picked = select_batched_short_prefill_indices(
-                    &pending_meta,
-                    decoding_at_start,
-                    MAX_BATCHED_SHORT_PREFILL,
-                    MAX_BATCHED_SHORT_PROMPT_LEN,
-                    max_tot,
-                );
-                if picked.len() >= 2 {
-                    let mut batch_jobs = Vec::with_capacity(picked.len());
-                    for &idx in picked.iter().rev() {
-                        if let Some(j) = pending.remove(idx) {
-                            batch_jobs.push(j);
-                        }
-                    }
-                    batch_jobs.reverse();
-
-                    let mut admitted_slots: Vec<(usize, Vec<u32>)> = Vec::with_capacity(batch_jobs.len());
-                    let mut admitted_jobs: Vec<ConcurrentJob> = Vec::with_capacity(batch_jobs.len());
-                    let mut leftover: Vec<ConcurrentJob> = Vec::new();
-                    for job in batch_jobs {
-                        if !leftover.is_empty() {
-                            leftover.push(job);
-                            continue;
-                        }
-                        let prio = concurrent_job_priority(&job);
-                        let plen = job.input.prompt_tokens.len();
-                        match sched.admit(job.job_id, prio, plen, job.input.max_tokens) {
-                            Ok(slot) => {
-                                let pt = sched
-                                    .slot_state(slot)
-                                    .map_or_else(Vec::new, |s| s.page_table.clone());
-                                admitted_slots.push((slot, pt));
-                                admitted_jobs.push(job);
-                            }
-                            Err(_) => {
-                                leftover.push(job);
-                            }
-                        }
-                    }
-                    for job in leftover.into_iter().rev() {
-                        pending.push_front(job);
-                    }
-
-                    if admitted_jobs.len() >= 2 {
-                        let wait_us: Vec<u64> = admitted_jobs.iter().map(ConcurrentJob::queue_wait_us).collect();
-                        let any_zdr = admitted_jobs
-                            .iter()
-                            .any(|j| j.ext.contract.as_ref().is_some_and(|c| c.zdr));
-                        let t0 = backend.now_ms();
-                        match backend.prefill_slots_batched(&admitted_slots, &mut admitted_jobs) {
-                            Some(Ok(outcomes)) if outcomes.len() == admitted_jobs.len() => {
-                                let ms = backend.now_ms() - t0;
-                                if decoding_at_start > 0 {
-                                    sched.record_decode_stall(ms);
-                                }
-                                retire_single_stream_copy(backend, any_zdr);
-                                let n_done = admitted_jobs.len();
-                                for (((slot, _), mut out), (job, w_us)) in admitted_slots
-                                    .into_iter()
-                                    .zip(outcomes)
-                                    .zip(admitted_jobs.into_iter().zip(wait_us))
-                                {
-                                    waiting_since.remove(&job.job_id);
-                                    cached_prefix_hints.remove(&job.job_id);
-                                    cached_auto_prefix_hints.remove(&job.job_id);
-                                    out.summary.queue_wait_us = out.summary.queue_wait_us.max(w_us);
-                                    finalize_admitted_slot(
-                                        backend,
-                                        sched,
-                                        &mut live,
-                                        (slot, None, None),
-                                        job,
-                                        out,
-                                    );
-                                }
-                                sched.record_interleaved_admissions(n_done);
-                                batched_admitted_this_tick = true;
-                            }
-                            Some(Ok(_)) => {
-                                retire_single_stream_copy(backend, any_zdr);
-                                for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs) {
-                                    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-                                    release_concurrent_slot(backend, sched, slot, zdr);
-                                    pending.push_front(job);
-                                }
-                            }
-                            Some(Err(err)) => {
-                                retire_single_stream_copy(backend, any_zdr);
-                                for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs) {
-                                    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-                                    release_concurrent_slot(backend, sched, slot, zdr);
-                                    (job.on_done)(Err(anyhow::anyhow!("batched short prefill: {err:#}")));
-                                }
-                                batched_admitted_this_tick = true;
-                            }
-                            None => {
-                                for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs).rev() {
-                                    let _ = sched.release(slot);
-                                    pending.push_front(job);
-                                }
-                            }
-                        }
-                    } else {
-                        for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs).rev() {
-                            let _ = sched.release(slot);
-                            pending.push_front(job);
-                        }
-                    }
+                    break;
                 }
             }
             if !batched_admitted_this_tick {
@@ -3530,7 +3822,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 };
                 let needs_chunking = (chunk_interactive && decoding > 0)
                     || priority == qwen4_cache::paged_slot_pool::SlotPriority::Background;
-                if bg_prefill.is_none()
+                let rejected = if bg_prefill.is_none()
                     && needs_chunking
                     && job.input.max_tokens > 0
                     && job.input.prompt_tokens.len() > bg_chunk
@@ -3555,7 +3847,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         (first_chunk, burst_mode),
                     );
                     let ms = backend.now_ms() - t0;
-                    if first_chunk > 0 {
+                    if first_chunk > 0 && decoding > 0 {
                         sched.record_decode_stall(ms);
                     }
                     match started {
@@ -3584,18 +3876,17 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                             sched.record_interleaved_admissions(1);
                             continue;
                         }
-                        Err(job) => {
-                            pending.push_front(*job);
-                            break;
-                        }
+                        Err(job) => Some(*job),
                     }
-                }
-                let t0 = backend.now_ms();
-                let rejected = admit_concurrent_job(backend, sched, &mut live, job);
-                if decoding > 0 {
-                    let ms = backend.now_ms() - t0;
-                    sched.record_decode_stall(ms);
-                }
+                } else {
+                    let t0 = backend.now_ms();
+                    let rejected = admit_concurrent_job(backend, sched, &mut live, job);
+                    if decoding > 0 {
+                        let ms = backend.now_ms() - t0;
+                        sched.record_decode_stall(ms);
+                    }
+                    rejected
+                };
                 match rejected {
                     None => {
                         waiting_since.remove(&job_id);
@@ -3607,11 +3898,20 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         }
                     }
                     Some(job) => {
+                        if job.is_cancelled() {
+                            waiting_since.remove(&job_id);
+                            cached_prefix_hints.remove(&job_id);
+                            cached_auto_prefix_hints.remove(&job_id);
+                            job.finish_cancelled();
+                            continue;
+                        }
                         if live.is_empty() && bg_prefill.is_none() {
                             waiting_since.remove(&job_id);
                             cached_prefix_hints.remove(&job_id);
                             cached_auto_prefix_hints.remove(&job_id);
                             record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
+                            let (kv_used, kv_total) = sched.kv_page_usage();
+                            backend.publish_loop_shm_state(0, kv_used, kv_total);
                             backend.serve_single(job);
                         } else {
                             if priority
@@ -3627,6 +3927,9 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 }
             }
             }
+        }
+        if may_prefill && retire_cancelled_streams(backend, sched, &mut live) {
+            interactive_blocked = false;
         }
         if live.is_empty() {
             if bg_prefill.is_some() {
@@ -3693,7 +3996,35 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     }
 }
 
-pub type YieldGate<'a> = Option<&'a mut dyn FnMut(usize) -> bool>;
+pub struct SingleStreamGate<'a> {
+    pub reserve: &'a mut dyn FnMut(usize) -> Option<usize>,
+    pub allow_prefill: bool,
+}
+
+pub type YieldGate<'a> = Option<SingleStreamGate<'a>>;
+
+#[cfg(any(feature = "cuda", test))]
+pub(in crate::gpu_engine) fn prefill_yield_slot(
+    gate: &mut YieldGate<'_>,
+    cursor: usize,
+    prompt_len: usize,
+    pending_split: bool,
+    run_mtp_prefill: bool,
+    stop: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    finish_chunk: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<Option<usize>> {
+    let Some(gate) = gate.as_mut().filter(|g| g.allow_prefill) else {
+        return Ok(None);
+    };
+    if cursor == 0 || cursor >= prompt_len || pending_split || run_mtp_prefill || prefill_cancelled(stop) {
+        return Ok(None);
+    }
+    finish_chunk()?;
+    if prefill_cancelled(stop) {
+        return Ok(None);
+    }
+    Ok((gate.reserve)(0))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct GenerateRequestExt {
@@ -3917,6 +4248,70 @@ mod cuda_part {
             self.clear_slot_draft_state(slot);
             self.slot_drafts[slot] = self.new_slot_draft_state(slot, job);
         }
+
+        fn install_slot_decoder(&mut self, slot: usize, job: &ConcurrentJob) {
+            self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
+                self.engine
+                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
+            });
+            self.install_slot_draft_state(slot, job);
+            self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
+        }
+
+        fn prepare_short_slots(&mut self, slots: &[(usize, Vec<u32>)], jobs: &[ConcurrentJob]) {
+            for (&(slot, _), job) in slots.iter().zip(jobs) {
+                self.install_slot_decoder(slot, job);
+                self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
+            }
+        }
+
+        fn copy_ready_prompt(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            shared_prefix_rows: usize,
+            job: &ConcurrentJob,
+        ) -> anyhow::Result<()> {
+            let pool = self
+                .pool
+                .as_deref_mut()
+                .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
+            self.engine.copy_prefill_state_to_slot(
+                pool,
+                slot,
+                page_table,
+                job.input.prompt_tokens.len(),
+                shared_prefix_rows,
+            )?;
+            self.engine.handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)
+        }
+
+        fn finish_slot_prefill(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            shared_prefix_rows: usize,
+            job: &ConcurrentJob,
+            tok0: Option<i32>,
+            summary: GenerateSummary,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            let out = SlotPrefillOutcome { tok0, summary, rope_pos: self.engine.next_rope_pos };
+            if out.can_handoff(job) {
+                self.copy_ready_prompt(slot, page_table, shared_prefix_rows, job)?;
+                if let Some(sp) = session_prefix_for(&job.input, &job.ext).filter(|sp| {
+                    sp.save
+                        && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none()
+                        && (job.ext.contract.is_some() || job.input.prompt_tokens.len() >= 256)
+                }) {
+                    self.engine.save_session_state(&sp, &job.input.prompt_tokens);
+                }
+            }
+            if !job.is_cancelled() {
+                self.install_slot_decoder(slot, job);
+                self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
+            }
+            Ok(out)
+        }
     }
 
     impl ConcurrentSlotBackend for EngineSlotBackend<'_> {
@@ -3932,11 +4327,7 @@ mod cuda_part {
 
         fn serve_single(&mut self, job: ConcurrentJob) {
             if job.is_cancelled() {
-                let mut summary = GenerateSummary::default();
-                summary.prompt_tokens = job.input.prompt_tokens.len();
-                summary.finish_reason = "stop";
-                summary.queue_wait_us = job.queue_wait_us();
-                (job.on_done)(Ok(summary));
+                job.finish_cancelled();
                 return;
             }
             if let Err(err) = self.make_room_for_single(&job) {
@@ -3980,13 +4371,7 @@ mod cuda_part {
             yield_gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
         ) -> SingleServeOutcome {
             if job.is_cancelled() {
-                let summary = GenerateSummary {
-                    prompt_tokens: job.input.prompt_tokens.len(),
-                    finish_reason: "stop",
-                    queue_wait_us: job.queue_wait_us(),
-                    ..GenerateSummary::default()
-                };
-                (job.on_done)(Ok(summary));
+                job.finish_cancelled();
                 return SingleServeOutcome::Finished;
             }
             if self.pool.is_none() {
@@ -4004,13 +4389,18 @@ mod cuda_part {
                 .then(|| StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             let mut generated: Vec<i32> = Vec::with_capacity(job.input.max_tokens.min(8192));
             let mut reserved: Option<SingleYieldSlot> = None;
+            let preemptible = job.input.prompt_tokens.len() > self.engine.max_prefill_chunk
+                && self.supports_private_short_prefill()
+                && self.engine.bg_prefill.is_none()
+                && job.can_yield_prefill()
+                && (self.engine.dflash2.is_none()
+                    || self.pool.as_ref().and_then(|p| p.spec.as_ref()).is_some_and(|s| s.spec_slots > 0));
             let result = {
-                let mut gate = |n: usize| match yield_gate(n) {
-                    Some(res) => {
-                        reserved = Some(res);
-                        true
-                    }
-                    None => false,
+                let mut gate = |n: usize| {
+                    let res = yield_gate(n)?;
+                    let slot = res.slot;
+                    reserved = Some(res);
+                    Some(slot)
                 };
                 let on_token = &mut job.on_token;
                 self.engine.restore_single_stream_l2_persist();
@@ -4019,7 +4409,7 @@ mod cuda_part {
                     &job.input,
                     &job.ext,
                     (true, false),
-                    Some(&mut gate),
+                    Some(SingleStreamGate { reserve: &mut gate, allow_prefill: preemptible }),
                     |tok| {
                         if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
                             return false;
@@ -4056,7 +4446,18 @@ mod cuda_part {
                     return SingleServeOutcome::YieldFailed { slot: res.slot };
                 }
             };
-            let fed = &generated[..generated.len().saturating_sub(1)];
+            if generated.is_empty() {
+                if self.engine.bg_prefill.as_ref().is_none_or(|cur| {
+                    cur.slot != res.slot || cur.start != y.kv_rows || cur.prompt_len != job.input.prompt_tokens.len()
+                }) {
+                    (job.on_done)(Err(anyhow!("missing partial prompt state at handoff")));
+                    return SingleServeOutcome::YieldFailed { slot: res.slot };
+                }
+                return SingleServeOutcome::Prefilling(PendingBgPrefill::from_single(
+                    res, job, y.kv_rows, self.now_ms(),
+                ));
+            }
+            let fed = &generated[..generated.len() - 1];
             let handoff = (|| -> Result<()> {
                 let pool = self
                     .pool
@@ -4110,58 +4511,37 @@ mod cuda_part {
         ) -> anyhow::Result<SlotPrefillOutcome> {
             let pool = self
                 .pool
-                .as_deref_mut()
+                .as_deref()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
             let max_tokens = job.input.max_tokens;
             let force_dflash2_prefill = prefill_slot_forces_dflash2(pool.spec.is_some(), max_tokens);
             job.input.max_tokens = 1;
             let mut tok0 = None;
-            let result = self.engine.generate_stream_traced(
-                &job.input,
-                &job.ext,
-                (false, force_dflash2_prefill),
-                None,
-                |tok| {
-                    tok0 = Some(tok);
-                    true
-                },
-            );
+            let result = self.engine.with_prefill_stop(&job.stop_flag, |engine| {
+                engine.generate_stream_traced(
+                    &job.input,
+                    &job.ext,
+                    (false, force_dflash2_prefill),
+                    None,
+                    |tok| {
+                        tok0 = Some(tok);
+                        true
+                    },
+                )
+            });
             job.input.max_tokens = max_tokens;
             let summary = result?;
-            if tok0.is_some() {
-                self.engine.copy_prefill_state_to_slot(
-                    pool,
-                    slot,
-                    page_table,
-                    job.input.prompt_tokens.len(),
-                    shared_prefix_rows,
-                )?;
-                self.engine
-                    .handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
-                if let Some(sp) = session_prefix_for(&job.input, &job.ext).filter(|sp| {
-                    sp.save
-                        && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none()
-                        && (job.ext.contract.is_some() || job.input.prompt_tokens.len() >= 256)
-                }) {
-                    self.engine.save_session_state(&sp, &job.input.prompt_tokens);
-                }
-            }
-            self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                self.engine
-                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
-            });
-            self.install_slot_draft_state(slot, job);
-            self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
-            self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
-            Ok(SlotPrefillOutcome {
-                tok0,
-                summary,
-                rope_pos: self.engine.next_rope_pos,
-            })
+            self.finish_slot_prefill(slot, page_table, shared_prefix_rows, job, tok0, summary)
         }
 
         fn supports_batched_short_prefill(&self) -> bool {
             self.pool.is_some()
+        }
+
+        fn supports_private_short_prefill(&self) -> bool {
+            self.engine.hardware_profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+                && !self.engine.hardware_profile.unified_memory
+                && self.supports_mixed_prefill_decode()
         }
 
         fn supports_mixed_prefill_decode(&self) -> bool {
@@ -4179,27 +4559,20 @@ mod cuda_part {
         ) -> Option<anyhow::Result<Vec<SlotPrefillOutcome>>> {
             self.pool.as_ref()?;
             let n = slots.len();
-            if !(2..=MAX_BATCHED_SHORT_PREFILL).contains(&n) || n != jobs.len() {
+            if !(1..=MAX_BATCHED_SHORT_PREFILL).contains(&n) || n != jobs.len()
+                || (n == 1 && (!self.supports_private_short_prefill() || self.engine.bg_prefill.is_none()))
+            {
                 return None;
             }
-            for (&(slot, _), job) in slots.iter().zip(jobs.iter()) {
-                self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                    self.engine
-                        .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
-                });
-                self.install_slot_draft_state(slot, job);
-                self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
-                self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
-            }
+            self.prepare_short_slots(slots, jobs);
             let pool = self.pool.as_deref_mut()?;
-            let res = self.engine.prefill_slots_batched_cuda(
+            self.engine.prefill_slots_batched_cuda(
                 pool,
                 slots,
                 jobs,
                 &mut self.samplers,
                 &self.slot_grammars,
-            )?;
-            Some(res)
+            )
         }
 
         fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
@@ -4257,36 +4630,15 @@ mod cuda_part {
             let Ok((decode_toks, step)) = res else {
                 return Some(res);
             };
-            if let BgPrefillStep::Finished(out) = step {
-                if out.tok0.is_some() {
-                    if let Err(err) = self.engine.copy_prefill_state_to_slot(
-                        pool,
-                        bg.slot,
-                        bg.page_table,
-                        bg_job.input.prompt_tokens.len(),
-                        bg.shared_rows,
-                    ) {
-                        return Some(Err(err));
-                    }
-                    if let Err(err) = self.engine.handoff_prefill_to_spec(
-                        pool,
-                        bg.slot,
-                        &bg_job.input.prompt_tokens,
-                    ) {
-                        return Some(Err(err));
-                    }
+            if let BgPrefillStep::Finished(out) = &step {
+                if out.can_handoff(bg_job)
+                    && let Err(err) = self.copy_ready_prompt(bg.slot, bg.page_table, bg.shared_rows, bg_job)
+                {
+                    return Some(Err(err));
                 }
-                self.slot_grammars[bg.slot] = bg_job.input.json_schema.as_ref().map(|schema| {
-                    self.engine.new_grammar_state(
-                        schema,
-                        &bg_job.ext,
-                        &bg_job.input.prompt_tokens,
-                    )
-                });
-                self.install_slot_draft_state(bg.slot, bg_job);
-                self.decoders[bg.slot] =
-                    Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
-                return Some(Ok((decode_toks, BgPrefillStep::Finished(out))));
+                if !bg_job.is_cancelled() {
+                    self.install_slot_decoder(bg.slot, bg_job);
+                }
             }
             Some(Ok((decode_toks, step)))
         }
@@ -4305,16 +4657,7 @@ mod cuda_part {
             {
                 return None;
             }
-            for (&(slot, _), job) in slots.iter().zip(jobs.iter()) {
-                self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                    self.engine
-                        .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
-                });
-                self.install_slot_draft_state(slot, job);
-                self.decoders[slot] =
-                    Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
-                self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
-            }
+            self.prepare_short_slots(slots, jobs);
             let pool = self.pool.as_deref_mut()?;
             self.engine.step_mixed_short_prefill_decode_cuda(
                 pool,
@@ -4360,8 +4703,10 @@ mod cuda_part {
         }
 
         fn chunk_interactive_prompts(&self) -> bool {
-            self.engine.hardware_profile.unified_memory
-                || self.engine.dual_stream_green_ctx.is_some()
+            chunk_interactive_for_hw(
+                &self.engine.hardware_profile,
+                self.engine.dual_stream_green_ctx.is_some(),
+            )
         }
 
         fn dual_stream_prefill_in_flight(&self) -> bool {
@@ -4382,16 +4727,19 @@ mod cuda_part {
                 prefill_slot_forces_dflash2(pool.spec.is_some(), job.input.max_tokens);
             self.engine.try_launch_dual_stream_bg_prefill_cuda(
                 slot,
-                &job.input,
-                &job.ext,
+                job,
                 cursor,
                 active_decode,
                 force_dflash2_prefill,
             )
         }
 
-        fn poll_dual_stream_bg_prefill(&mut self, force_wait: bool) -> anyhow::Result<Option<usize>> {
-            self.engine.poll_dual_stream_bg_prefill_cuda(force_wait)
+        fn poll_dual_stream_bg_prefill(&mut self, force_wait: bool, pending: Option<&PendingBgPrefill>) -> anyhow::Result<Option<usize>> {
+            self.engine.poll_dual_stream_bg_prefill_cuda(force_wait, pending)
+        }
+
+        fn begin_bg_prefill(&mut self) {
+            self.engine.bg_prefill = None;
         }
 
         fn publish_loop_shm_state(
@@ -4415,18 +4763,20 @@ mod cuda_part {
         ) -> anyhow::Result<BgPrefillStep> {
             let pool = self
                 .pool
-                .as_deref_mut()
+                .as_deref()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
             let force_dflash2_prefill =
                 prefill_slot_forces_dflash2(pool.spec.is_some(), job.input.max_tokens);
-            let step = self.engine.step_bg_prefill_chunk(
-                slot,
-                &job.input,
-                &job.ext,
-                cursor,
-                chunk_limit,
-                force_dflash2_prefill,
-            )?;
+            let step = self.engine.with_prefill_stop(&job.stop_flag, |engine| {
+                engine.step_bg_prefill_chunk(
+                    slot,
+                    &job.input,
+                    &job.ext,
+                    cursor,
+                    chunk_limit,
+                    force_dflash2_prefill,
+                )
+            })?;
             let Some((tok0, summary)) = step else {
                 let next_cursor = self
                     .engine
@@ -4435,36 +4785,8 @@ mod cuda_part {
                     .map_or(job.input.prompt_tokens.len(), |c| c.start);
                 return Ok(BgPrefillStep::InProgress { next_cursor });
             };
-            if tok0.is_some() {
-                self.engine.copy_prefill_state_to_slot(
-                    pool,
-                    slot,
-                    page_table,
-                    job.input.prompt_tokens.len(),
-                    shared_prefix_rows,
-                )?;
-                self.engine
-                    .handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
-                if let Some(sp) = session_prefix_for(&job.input, &job.ext).filter(|sp| {
-                    sp.save
-                        && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none()
-                        && (job.ext.contract.is_some() || job.input.prompt_tokens.len() >= 256)
-                }) {
-                    self.engine.save_session_state(&sp, &job.input.prompt_tokens);
-                }
-            }
-            self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                self.engine
-                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
-            });
-            self.install_slot_draft_state(slot, job);
-            self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
-            self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
-            Ok(BgPrefillStep::Finished(Box::new(SlotPrefillOutcome {
-                tok0,
-                summary,
-                rope_pos: self.engine.next_rope_pos,
-            })))
+            let out = self.finish_slot_prefill(slot, page_table, shared_prefix_rows, job, tok0, summary)?;
+            Ok(BgPrefillStep::Finished(Box::new(out)))
         }
 
         fn park_bg_prefill_to_slot(
@@ -4824,6 +5146,11 @@ mod cuda_part {
         }
 
         fn release_slot(&mut self, slot: usize) {
+            if self.engine.bg_prefill.as_ref().is_some_and(|bg| bg.slot == slot)
+                && !self.engine.dual_stream_prefill_in_flight()
+            {
+                self.engine.bg_prefill = None;
+            }
             self.decoders[slot] = None;
             self.samplers[slot] = None;
             self.slot_grammars[slot] = None;
@@ -4845,6 +5172,7 @@ mod cuda_part {
                 self.engine.hardware_profile.unified_memory,
                 self.engine.total_vram_bytes,
             ) && self.decoders.iter().all(Option::is_none)
+                && self.engine.bg_prefill.is_none()
                 && let Some(pool) = self.pool.as_deref_mut()
             {
                 let _ = self.engine.backend.synchronize();
@@ -4969,12 +5297,12 @@ mod cuda_part {
                 && self.engine.supports_zero_rollback_ckpts();
             let use_shortlist = self.engine.dflash2_use_shortlist(
                 self.engine.lm_head_shortlist_ids.is_some()
-                    && super::shortlist_prompt_in_domain(&ls.job.input.prompt_tokens)
+                    && super::shortlist_prompt_in_domain(ls.prompt())
                     && self
                         .engine
                         .tokenizer
                         .prompt_in_shortlist_ratio(
-                            &ls.job.input.prompt_tokens,
+                            ls.prompt(),
                             &self.engine.shortlist_ids_host,
                         )
                         >= 0.85,
@@ -4987,6 +5315,9 @@ mod cuda_part {
             let mut gpu_rng_step: u32 = 0;
 
             loop {
+                if ls.job.is_cancelled() {
+                    return LoneSlotPromotion::Finished { ls, reason: "stop" };
+                }
                 if let Some(arriving) = poll_new_jobs() {
                     let cur_pt = sched
                         .slot_state(slot)
@@ -5162,11 +5493,12 @@ mod cuda_part {
                         let adv = drafts_matched + 1;
                         let trans =
                             decide_ssm_bank_transition(self.engine.active_ssm_bank, adv, verify_b);
-                        if !all_accepted {
-                            if let (Some(bank), Some(replay_fn)) = (
+                        if !all_accepted
+                            && let (Some(bank), Some(replay_fn)) = (
                                 self.engine.ckpt_bank.as_ref(),
                                 self.engine.kernels.gdn_replay_all30_sm120.as_ref(),
-                            ) && let Err(err) = bank.replay_and_restore_slot(
+                            )
+                            && let Err(err) = bank.replay_and_restore_slot(
                                 &self.engine.mem_ops,
                                 stream,
                                 (drafts_matched, verify_b),
@@ -5184,12 +5516,12 @@ mod cuda_part {
                                         .as_ref(),
                                     self.engine.use_pdl,
                                 ),
-                            ) {
-                                return LoneSlotPromotion::Failed {
-                                    ls,
-                                    err: format!("{err:#}"),
-                                };
-                            }
+                            )
+                        {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
                         }
                         self.engine.active_ssm_bank = trans.next_bank;
                         self.engine.cur_pos = old_pos + adv as i32;
@@ -5305,6 +5637,17 @@ mod cuda_part {
     }
 
     impl LiveQwen4Engine {
+        pub(crate) fn with_prefill_stop<R>(
+            &mut self,
+            stop_flag: &Arc<std::sync::atomic::AtomicBool>,
+            run: impl FnOnce(&mut Self) -> R,
+        ) -> R {
+            let previous = self.single_stop.replace(Arc::clone(stop_flag));
+            let result = run(self);
+            self.single_stop = previous;
+            result
+        }
+
 
         pub fn concurrent_decode_unavailable_reason(&self) -> Option<String> {
             let has_v13_multi_slot_kernels = self.kernels.gdn_decode_multi_slot_v13_sm120.is_some()

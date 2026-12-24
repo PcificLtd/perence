@@ -6,6 +6,234 @@ use qwen4_core::{HardwareProfile, KvCacheDType};
 use qwen4_weights::{EngramCachePolicy, FlatLoadOptions};
 
 #[test]
+fn ordered_selectors_require_the_complete_pair_in_thread_count_order() {
+    let small = "qsa_select_ordered_128_pro6000_sm120a";
+    let large = "qsa_select_ordered_512_pro6000_sm120a";
+    for image in [vec![large], vec![small], vec![], vec![large, small]] {
+        let pair = resolve_qsa_selectors(|name| image.contains(&name).then_some(name));
+        assert_eq!(pair, (image.len() == 2).then_some([small, large]));
+    }
+}
+
+#[test]
+fn sparse_scoring_never_mixes_split_and_single_pass_entry_points() {
+    let a = "qsa_indexer_score_topk_tc_fp8_split_v35_sm120";
+    let b = "qsa_indexer_score_topk_tc_fp8_bm32_1pass_split_v36_sm120";
+    let x = "qsa_indexer_score_topk_tc_fp8_v35_sm120";
+    let y = "qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120";
+    for (image, expected) in [
+        (vec![a, b, x, y], (true, Some(a), Some(b))),
+        (vec![a, b], (true, Some(a), Some(b))),
+        (vec![a, x, y], (false, Some(x), Some(y))),
+        (vec![b, x], (false, Some(x), None)),
+        (vec![a, y], (false, None, Some(y))),
+        (vec![], (false, None, None)),
+    ] {
+        let selected = resolve_qsa_scorers(|name| image.contains(&name).then_some(name));
+        assert_eq!(selected, expected);
+    }
+}
+
+#[test]
+fn wy_prep_parallel_width_matches_the_loaded_entry_point() {
+    let wide = "gdn_wy_prep_wide_pro6000_sm120a";
+    let legacy = "gdn_prefill_wy_chunk64_prep_sm120";
+    for (image, expected) in [
+        (vec![wide, legacy], Some((wide, 256))),
+        (vec![wide], Some((wide, 256))),
+        (vec![legacy], Some((legacy, 128))),
+        (vec![], None),
+    ] {
+        assert_eq!(resolve_wy_prep(|name| image.contains(&name).then_some(name)), expected);
+    }
+}
+
+#[test]
+fn fused_convolution_requires_chunk32_for_every_subtile_including_the_tail() {
+    let use_fused = |rows: usize, cap: usize, workspace: usize, sms: usize| {
+        let tiles = gdn_prefill_subtile_slices_with_cap(rows, cap);
+        let max = v27_gdn_workspace_chunks16_with_cap(workspace, cap);
+        can_fuse_gdn_conv32(sms, &tiles, max)
+    };
+    for cap in [512, 2048, 10_240] {
+        for n in [32, 33, 63, 64, 255, cap - 1, cap, 2 * cap, cap + 32, 3 * cap + 47] {
+            assert!(use_fused(n, cap, 10_240, 188));
+        }
+        for n in 0..32 {
+            assert!(!use_fused(n, cap, 10_240, 188));
+            if n > 0 {
+                assert!(!use_fused(cap + n, cap, 10_240, 188));
+            }
+        }
+    }
+    assert!(!use_fused(513, 513, 10_240, 188));
+    assert!(!use_fused(513, 1024, 528, 188));
+    assert!(!use_fused(512, 1024, 1024, 24));
+    assert!(use_fused(512, 513, 10_240, 188));
+    for rows in [32, 48, 512, 10_240, 10_272, 10_289] {
+        let tiles = gdn_prefill_subtile_slices_with_cap(rows, 2048);
+        let mut next = 0_usize;
+        let mut history = [-3, -2, -1];
+        for (off, n) in tiles {
+            assert_eq!(off, next);
+            assert_eq!(history, std::array::from_fn(|i| off as isize + i as isize - 3));
+            next += n;
+            history = std::array::from_fn(|i| next as isize + i as isize - 3);
+        }
+        assert_eq!(next, rows);
+    }
+}
+
+#[test]
+fn recurrence_image_selects_width_and_threads_together_for_every_head() {
+    let quad = "gdn_recur_quad_chunk32_pro6000_sm120a";
+    let legacy = "gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120";
+    for (image, expected) in [
+        (vec![legacy, quad], Some((quad, ((4, 32, 1), (256, 1, 1))))),
+        (vec![quad], Some((quad, ((4, 32, 1), (256, 1, 1))))),
+        (vec![legacy], Some((legacy, ((16, 32, 1), (64, 1, 1))))),
+        (vec![], None),
+    ] {
+        assert_eq!(resolve_gdn_recur32(|name| image.contains(&name).then_some(name)), expected);
+    }
+}
+
+#[test]
+fn optional_half_gate_uses_full_heads_and_an_unpadded_grid() {
+    let pro = "gdn_gate_f16_pro6000_sm120a";
+    let old = "gdn_rmsnorm_silu_gate_fp16_d128";
+    for (image, expected) in [
+        (vec![old, pro], Some((pro, 8))),
+        (vec![pro], Some((pro, 8))),
+        (vec![old], Some((old, 1))),
+        (vec![], None),
+    ] {
+        let selected = resolve_gdn_gate_f16(|name| image.contains(&name).then_some(name));
+        assert_eq!(selected, expected);
+        if let Some((_, warps)) = selected {
+            for rows in [1, 2, 3, 4, 7, 8, 12, 16, 32, 39, 63, 64, 129] {
+                let ((x, y, z), (tx, ty, tz)) = gdn_half_gate_grid(warps, rows);
+                let width = if rows <= 12 && warps == 8 { 128 } else { 32 * warps };
+                assert_eq!((x * tx, tx, y, z, ty, tz), (1024, width, rows, 1, 1, 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn float_gate_selects_the_matching_entry_and_never_touches_padding() {
+    let pro = "gdn_gate_f32_pro6000_sm120a";
+    let old = "gdn_rmsnorm_silu_gate_d128";
+    for (image, expected) in [
+        (vec![old, pro], Some((pro, 8))),
+        (vec![pro], Some((pro, 8))),
+        (vec![old], Some((old, 1))),
+        (vec![], None),
+    ] {
+        let selected = resolve_gdn_gate_f32(|name| image.contains(&name).then_some(name));
+        assert_eq!(selected, expected);
+        if let Some((_, warps)) = selected {
+            for rows in [1, 127, 129, 1025, 4097] {
+                let ((x, y, z), (tx, ty, tz)) = gdn_gate_rows(warps, rows);
+                assert_eq!((z, ty, tz), (1, 1, 1));
+                assert_eq!((x * tx, tx, y), (32 * 32, warps * 32, rows));
+            }
+        }
+    }
+}
+
+#[test]
+fn slot_precision_selects_its_matching_entry_and_column_count() {
+    let pro = "gdn_decode_slots_pair_pro6000_sm120a";
+    let old = "gdn_decode_multi_slot_v13_sm120";
+    let pro_bf = "gdn_decode_slots_pair_bf16_pro6000_sm120a";
+    let old_bf = "gdn_decode_multi_slot_bf16io_v34_sm120";
+    for (image, full, narrow) in [
+        (vec![old, old_bf, pro, pro_bf], Some((pro, 4)), Some((pro_bf, 4))),
+        (vec![old, old_bf], Some((old, 8)), Some((old_bf, 8))),
+        (vec![old_bf, pro], Some((pro, 4)), Some((old_bf, 8))),
+        (vec![old, pro_bf], Some((old, 8)), Some((pro_bf, 4))),
+        (vec![pro], Some((pro, 4)), None),
+        (vec![pro_bf], None, Some((pro_bf, 4))),
+        (vec![], None, None),
+    ] {
+        for (bf16, expected) in [(false, full), (true, narrow)] {
+            let selected = resolve_gdn_slots(|name| image.contains(&name).then_some(name), bf16);
+            assert_eq!(selected, expected);
+            if let Some((entry, tiles)) = selected {
+                let cols = if entry == pro || entry == pro_bf { 32 } else { 16 };
+                assert_eq!(tiles * cols, 128);
+            }
+        }
+    }
+}
+
+#[test]
+fn full_precision_convolution_updates_history_once_and_covers_every_row() {
+    let fused = "gdn_conv_f32_pro6000_sm120a";
+    let legacy = "gdn_conv1d_silu_prefill_2d_sm120";
+    let state = "gdn_conv1d_update_state_sm120";
+    for (image, expected) in [
+        (vec![state, legacy, fused], Some((fused, None))),
+        (vec![fused], Some((fused, None))),
+        (vec![legacy, state], Some((legacy, Some(state)))),
+        (vec![legacy], None),
+        (vec![state], None),
+        (vec![], None),
+    ] {
+        let selected = resolve_gdn_conv_f32(|name| image.contains(&name).then_some(name));
+        assert_eq!(selected, expected);
+        if let Some((name, update)) = selected {
+            let tile = if name == fused { 8 } else { 1 };
+            for rows in [1, 2, 3, 4, 7, 8, 9, 39, 64, 128, 1024, 4507, 10240] {
+                let (x, y, z) = gdn_conv_f32_grid(rows, update.is_some());
+                assert_eq!((x, z), (32, 1));
+                assert!((y - 1) * tile < rows as u32 && y * tile >= rows as u32);
+            }
+        }
+    }
+}
+
+#[test]
+fn gdn_gate_pairing_preserves_32_heads_and_all_padded_rows() {
+    let pro = "gdn_gate_quant_pro6000_sm120a";
+    let old = "gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120";
+    for (image, expected) in [
+        (vec![old, pro], Some((pro, 8))),
+        (vec![pro], Some((pro, 8))),
+        (vec![old], Some((old, 1))),
+        (vec![], None),
+    ] {
+        let selected = resolve_gdn_gate(|name| image.contains(&name).then_some(name));
+        assert_eq!(selected, expected);
+        if let Some((_, warps)) = selected {
+            for rows in [1, 128, 129, 511, 4097, 10240] {
+                let ((x, y, z), (tx, ty, tz)) = gdn_gate_grid(warps, rows);
+                assert_eq!((z, ty, tz), (1, 1, 1));
+                assert_eq!(x * tx, 32 * 32);
+                assert_eq!(tx, warps * 32);
+                assert_eq!(y, rows.next_multiple_of(128) as u32);
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_launch_geometry_is_selected_with_its_entry_point() {
+    let pro = "gdn_verify_deferred_replay_pro6000_sm120a";
+    let old = "gdn_verify_deferred_replay_cluster4_rtx5090_sm120a";
+    for (image, expected) in [
+        (vec![old, pro], Some((pro, 1))),
+        (vec![pro], Some((pro, 1))),
+        (vec![old], Some((old, 4))),
+        (vec![], None),
+    ] {
+        let selected = resolve_gdn_replay(|name| image.contains(&name).then_some(name));
+        assert_eq!(selected, expected);
+    }
+}
+
+#[test]
 fn live_engine_config_resolves_rtx5090_and_gb10_profiles_and_overrides() {
     let cfg = LiveEngineConfig::default();
     assert_eq!(cfg.kv_cache_dtype, None);
@@ -17,15 +245,27 @@ fn live_engine_config_resolves_rtx5090_and_gb10_profiles_and_overrides() {
     assert!(cfg.enable_json_lookahead);
     assert!(!cfg.swizzle_nvfp4_scales);
 
-    let rtx = cfg.resolve_runtime_settings(&HardwareProfile::rtx_5090());
-    assert_eq!(rtx.kv_cache_dtype, KvCacheDType::FP8E4M3);
     let rtx_profile = HardwareProfile::rtx_5090();
+    let rtx = cfg.resolve_runtime_settings(&rtx_profile);
+    assert_eq!(rtx.kv_cache_dtype, KvCacheDType::FP8E4M3);
     assert_eq!(resolve_prefill_chunk(None, &rtx_profile, 32 << 30), 2048);
     assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::rtx_pro_6000(), 96 << 30), 2048);
     assert_eq!(resolve_prefill_chunk(None, &rtx_profile, 24 << 30), 1024);
     assert!(rtx.use_cuda_graphs);
     assert!(rtx.pin_ssm_in_l2);
-    assert_eq!(rtx.engram_cache_policy, EngramCachePolicy::RetainInHostRam);
+    assert_eq!(
+        rtx.engram_cache_policy,
+        resolve_engram_cache_policy(&rtx_profile, detect_host_ram_bytes())
+    );
+    let retain_threshold = 64_u64 << 30;
+    assert_eq!(
+        resolve_engram_cache_policy(&rtx_profile, Some(retain_threshold - 1)),
+        EngramCachePolicy::TrimHostRss
+    );
+    assert_eq!(
+        resolve_engram_cache_policy(&rtx_profile, Some(retain_threshold)),
+        EngramCachePolicy::RetainInHostRam
+    );
 
     let gb10 = cfg.resolve_runtime_settings(&HardwareProfile::gb10_spark());
     assert_eq!(gb10.kv_cache_dtype, KvCacheDType::FP8E4M3);
@@ -1903,7 +2143,7 @@ fn wave13_parallel_fp8_quantize_matches_serial_bit_for_bit() {
     let total_q = 16 * 32 + 24 * 32 + 32 * 16;
     let total_s = 16 + 24 + 32;
     let mut src = vec![0u8; total_bf16_bytes];
-    for (i, chunk) in src.chunks_exact_mut(2).enumerate() {
+    for (i, chunk) in src.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let v = (i as f32 * 0.137).sin() * 3.5;
         let bits = (v.to_bits() >> 16) as u16;
         chunk.copy_from_slice(&bits.to_le_bytes());
@@ -2732,19 +2972,22 @@ fn gb10_live_vit_bf16_vs_fp8_proof() {
     use std::path::Path;
     use std::sync::Arc;
     use std::time::Instant;
-    use crate::qwen4_vision::{PreprocessedImage, VisionEncoderGpu, VIT_PATCH_DIM, VIT_ROPE_HALF_DIM};
+    use crate::qwen4_vision::{
+        PreprocessedImage, VisionEncoderGpu, VIT_OUT_HIDDEN_SIZE, VIT_PATCH_DIM, VIT_ROPE_HALF_DIM,
+    };
     use qwen4_kernels::backend::CudaBackend;
 
     let ckpt_dir = std::env::var("MODEL_DIR")
         .expect("set MODEL_DIR to the Qwen4-35B-A3B-NVFP4 checkpoint directory");
     let ckpt = Path::new(&ckpt_dir);
-    let cubin = [
+    let selected = std::env::var_os("QWEN4_TEST_CUBIN");
+    let cubin = selected.as_deref().map(Path::new).or_else(|| [
         Path::new("target/qwen4_sm121a.cubin"),
         Path::new("../../target/qwen4_sm121a.cubin"),
     ]
     .into_iter()
-    .find(|p| p.exists())
-    .expect("qwen4_sm121a.cubin");
+    .find(|p| p.exists()))
+    .expect("set QWEN4_TEST_CUBIN to the device image");
 
     let backend = Arc::new(CudaBackend::new(0).expect("CudaBackend::new(0)"));
     let num_images = 15usize;
@@ -2769,7 +3012,8 @@ fn gb10_live_vit_bf16_vs_fp8_proof() {
             std::env::set_var("QWEN4_VIT_FP8", fp8_flag);
         }
         let vit = VisionEncoderGpu::load(&backend, ckpt, cubin).expect("load VisionEncoderGpu");
-        let (dev_out, _) = vit
+        assert_eq!(vit.using_fp8_weights(), fp8_flag == "1");
+        let (dev_out, encoded) = vit
             .encode_image_refs_to_device(&backend, &refs)
             .expect("warmup encode");
         backend.synchronize().expect("sync warmup");
@@ -2783,11 +3027,12 @@ fn gb10_live_vit_bf16_vs_fp8_proof() {
         }
         backend.synchronize().expect("sync timed");
         let ms = (t0.elapsed().as_secs_f64() * 1000.0) / iters as f64;
-        let mut host = vec![0u8; 4096 * 4];
-        dev_out.copy_to_host(&mut host).expect("copy sample");
-        let sample: Vec<f32> = bytemuck::cast_slice(&host).to_vec();
+        assert_eq!(encoded, num_images * 1024);
+        let mut sample = vec![0.0f32; encoded * VIT_OUT_HIDDEN_SIZE];
+        dev_out.copy_to_host(bytemuck::cast_slice_mut(&mut sample)).expect("copy all embeddings");
+        assert!(sample.iter().all(|v| v.is_finite()));
         println!(
-            "[GB10-VIT-PROOF] {mode_label:<10} (using_fp8={}): 15x 1024x1024 (61,440 patches / 15,360 vis tok) = {ms:.1} ms",
+            "[VIT-PROOF] {mode_label:<10} (using_fp8={}) 15x 1024x1024 (61,440 patches / 15,360 vis tok) = {ms:.1} ms",
             vit.using_fp8_weights()
         );
         (ms, sample)
@@ -2795,19 +3040,25 @@ fn gb10_live_vit_bf16_vs_fp8_proof() {
 
     let (bf16_ms, bf16_sample) = bench("BF16-ViT", "0");
     let (fp8_ms, fp8_sample) = bench("FP8-ViT", "1");
-    let dot: f64 = bf16_sample
-        .iter()
-        .zip(&fp8_sample)
-        .map(|(&a, &b)| f64::from(a) * f64::from(b))
-        .sum();
-    let n1: f64 = bf16_sample.iter().map(|&a| f64::from(a) * f64::from(a)).sum::<f64>().sqrt();
-    let n2: f64 = fp8_sample.iter().map(|&b| f64::from(b) * f64::from(b)).sum::<f64>().sqrt();
-    let cos_sim = dot / (n1 * n2).max(1e-12);
-    println!(
-        "[GB10-VIT-PROOF] Speedup={:.2}x (BF16={bf16_ms:.1}ms -> FP8={fp8_ms:.1}ms) cosine_sim={cos_sim:.5}",
-        bf16_ms / fp8_ms.max(0.1)
-    );
-    assert!(cos_sim > 0.98, "FP8 ViT cosine similarity too low: {cos_sim}");
+    for (bf16_sample, fp8_sample) in [
+        (&bf16_sample[..4096], &fp8_sample[..4096]),
+        (&bf16_sample[..], &fp8_sample[..]),
+    ] {
+        let dot: f64 = bf16_sample
+            .iter()
+            .zip(fp8_sample)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        let n1: f64 = bf16_sample.iter().map(|&a| f64::from(a) * f64::from(a)).sum::<f64>().sqrt();
+        let n2: f64 = fp8_sample.iter().map(|&b| f64::from(b) * f64::from(b)).sum::<f64>().sqrt();
+        let cos_sim = dot / (n1 * n2).max(1e-12);
+        println!(
+            "[VIT-PROOF] n={} Speedup={:.2}x (BF16={bf16_ms:.1}ms -> FP8={fp8_ms:.1}ms) cosine_sim={cos_sim:.5}",
+            bf16_sample.len(),
+            bf16_ms / fp8_ms.max(0.1)
+        );
+        assert!(cos_sim > 0.98, "FP8 ViT cosine similarity too low: {cos_sim}");
+    }
 }
 
 #[test]
@@ -3944,19 +4195,19 @@ fn wave4_10_c4_triple_fusion_b5_prose_and_b8_cliff_guard_tdd() {
 #[test]
 fn pro6000_v4_watchdog_profiler_parity_knows_moe_down_atomic_v32_tdd() {
     let cov = qwen4_kernels::global_kernel_coverage();
-    cov.reset_counts();
-    let slot = cov.register("moe_nvfp4_down_atomic_v32_sm120");
-    cov.record_launch(slot, 1024);
-    let snap = kernel_coverage_snapshot_json();
-    assert_eq!(
-        snap["profiler_parity"]["top_moe_launched"].as_str(),
-        Some("moe_nvfp4_down_atomic_v32_sm120")
-    );
-    assert_eq!(
-        snap["profiler_parity"]["moe_parity_ok"].as_bool(),
-        Some(true),
-        "moe_nvfp4_down_atomic_v32_sm120 is the primary B<=8 MoE down kernel and must pass profiler_parity"
-    );
+    for name in [
+        "moe_nvfp4_down_atomic_v32_sm120",
+        "moe_nvfp4_down_atomic_pair_pro6000_sm120a",
+        "moe_w4a4_tma_down_reduce_4strip_pro6000_sm120a",
+        "moe_nvfp4_down_projected_pro6000_sm120a",
+    ] {
+        cov.reset_counts();
+        cov.record_launch(cov.register(name), 1024);
+        let snap = kernel_coverage_snapshot_json();
+        let parity = &snap["profiler_parity"];
+        assert_eq!(parity["top_moe_launched"].as_str(), Some(name));
+        assert_eq!(parity["moe_parity_ok"].as_bool(), Some(true));
+    }
 }
 
 #[test]

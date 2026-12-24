@@ -1,0 +1,32 @@
+[package]
+name = "perence-h100"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+hopper = ["perence-a100/native"]
+
+[dependencies]
+anyhow.workspace = true
+perence-a100 = { path = "../perence-a100" }
+
+[[bin]]
+name = "perence-h100"
+path = "src/bin/perence-h100.rs"
+required-features = ["hopper"]
+
+[dev-dependencies]
+qwen4-core.workspace = true
+qwen4-server = { path = "../qwen4-server" }
+serde_json.workspace = true
+
+[[test]]
+name = "batches"
+required-features = ["hopper"]
+
+[[example]]
+name = "h100-eval"
+required-features = ["hopper"]

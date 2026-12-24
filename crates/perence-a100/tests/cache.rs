@@ -101,8 +101,8 @@ fn lexical_blocks_match_each_row_across_slots_and_irregular_tails() {
         .map(|i| Row::from_history((i * 7) % 64, &ids, i).unwrap())
         .collect::<Vec<_>>();
     let mut expected = vec![0; rows.len() * WORDS];
-    for (row, out) in rows.iter().zip(expected.chunks_exact_mut(WORDS)) {
-        for (chunk, id) in out.chunks_exact_mut(128).zip(reference(&groups, row)) {
+    for (row, out) in rows.iter().zip(expected.as_chunks_mut::<WORDS>().0) {
+        for (chunk, id) in out.as_chunks_mut::<128>().0.iter_mut().zip(reference(&groups, row)) {
             chunk.copy_from_slice(&source[id * 128..id * 128 + 128]);
         }
     }
@@ -166,7 +166,7 @@ fn lexical_workers_preserve_row_order_and_cancel_from_the_caller() {
             assert!(dst[64 * WORDS..].iter().all(|&v| v == 0xffff));
         }
         assert!(groups.gather_rows(rows, &source, dst, || false));
-        for (r, out) in rows.iter().zip(dst.chunks_exact(WORDS)) {
+        for (r, out) in rows.iter().zip(dst.as_chunks::<WORDS>().0) {
             for (h, id) in reference(&groups, r).into_iter().enumerate() {
                 assert_eq!(
                     &out[h * 128..h * 128 + 128],
@@ -187,4 +187,35 @@ fn released_long_prompts_reuse_the_lowest_resident_page_first() {
     assert_eq!(pool.extend(2, 1).unwrap().pages, [20]);
     pool.release(1).unwrap();
     assert_eq!(pool.extend(2, 257).unwrap().pages, [0]);
+}
+
+#[test]
+fn hopper_keeps_full_context_distinct_from_shared_tail_storage() {
+    use perence_a100::cache::LIMIT;
+    let mut pool = Pool::hopper(76, LIMIT).unwrap();
+    let tokens = pool.available();
+    assert_eq!(tokens, LIMIT + 64 * PAGE);
+    let half = LIMIT / 2;
+    for i in 0..2 {
+        pool.extend(i, half + 29).unwrap();
+        let (a, b) = pool.fork(i, i + 2).unwrap().tail.unwrap();
+        assert_ne!(a, b);
+    }
+    assert!(pool.extend(0, LIMIT + 1).is_err());
+    assert_eq!(pool.available(), tokens - LIMIT - 4 * PAGE);
+    for i in 0..4 {
+        pool.release(i).unwrap();
+    }
+    assert_eq!(pool.available(), tokens);
+    assert_eq!(pool.extend(0, LIMIT).unwrap().pages.len(), 4096);
+    assert!(
+        pool.extend(1, 64 * PAGE)
+            .unwrap()
+            .pages
+            .iter()
+            .all(|&p| p >= 4096)
+    );
+    assert!(pool.extend(1, 65 * PAGE).is_err());
+    assert_eq!(Pool::hopper(2, 4 * PAGE).unwrap().available(), 4 * PAGE);
+    assert!(Pool::hopper(2, LIMIT + PAGE).is_err());
 }

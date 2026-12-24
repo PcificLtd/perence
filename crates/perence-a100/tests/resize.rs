@@ -109,3 +109,39 @@ fn generate_vision_reference() -> std::io::Result<()> {
     }
     out.flush()
 }
+
+#[test]
+fn consecutive_grids_keep_image_order_and_bound_work_between_cancellation_checks() {
+    use perence_a100::resize::{Frame, batches};
+    let mut images = Vec::new();
+    for (count, h, w) in [
+        (2, 8, 8),
+        (5, 16, 16),
+        (2, 16, 24),
+        (1, 24, 16),
+        (3, 32, 32),
+        (2, 64, 64),
+        (2, 8, 16),
+    ] {
+        for _ in 0..count {
+            images.push(Frame {
+                grid_thw: (1, h, w),
+                rgb: RgbImage::new(1 + images.len() as u32, 1),
+            });
+        }
+    }
+    assert!(batches(&[], true).next().is_none());
+    assert!(batches(&images, false).all(|group| group.len() == 1));
+    let groups: Vec<_> = batches(&images, true).collect();
+    assert_eq!(
+        groups.iter().map(|v| v.len()).collect::<Vec<_>>(),
+        [1, 1, 4, 1, 2, 1, 2, 1, 1, 1, 2]
+    );
+    assert!(
+        groups
+            .into_iter()
+            .flatten()
+            .zip(&images)
+            .all(|(x, y)| std::ptr::eq(x, y))
+    );
+}

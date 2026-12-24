@@ -54,9 +54,9 @@ fn resample(src: &RgbImage, width: u32, height: u32) -> RgbImage {
                 *y += x as f32 * w;
             }
         }
-        for ((k, taps), rgb) in xs.iter().zip(out.chunks_exact_mut(3)) {
+        for ((k, taps), rgb) in xs.iter().zip(out.as_chunks_mut::<3>().0) {
             let mut pixel = [0f32; 3];
-            for (&w, p) in taps.iter().zip(row[k * 3..].chunks_exact(3)) {
+            for (&w, p) in taps.iter().zip(row[k * 3..].as_chunks::<3>().0) {
                 for c in 0..3 {
                     pixel[c] += w * p[c];
                 }
@@ -77,6 +77,21 @@ impl Drop for Frame {
     fn drop(&mut self) {
         self.rgb.as_mut().zeroize();
     }
+}
+
+pub fn batches(frames: &[Frame], hopper: bool) -> impl Iterator<Item = &[Frame]> {
+    frames
+        .chunk_by(|a, b| a.grid_thw == b.grid_thw)
+        .flat_map(move |group| {
+            let (_, h, w) = group[0].grid_thw;
+            let patches = h.saturating_mul(w);
+            let count = if hopper && (128..=1024).contains(&patches) {
+                (2048 / patches).min(4)
+            } else {
+                1
+            };
+            group.chunks(count)
+        })
 }
 
 pub fn prepare(bytes: &[u8]) -> Result<Frame> {

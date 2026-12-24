@@ -1,7 +1,9 @@
 #pragma once
 #include "block.cuh"
-#include "experts.cuh"
-#include "linear.cuh"
+#include "target.cuh"
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/links.cuh"
+#endif
 #include <cuda_pipeline.h>
 #include <stdexcept>
 #include <type_traits>
@@ -189,17 +191,24 @@ __device__ __forceinline__ void quantize_row(const float *x,int8_t *q,float *xs,
     if(!(t%32)) peaks[t/32]=bits;
     __syncthreads();
     bits=__reduce_max_sync(0xffffffff,t%32<16?peaks[t%32]:0u);
-    float scale=a100_dense::peak_scale(__uint_as_float(bits));
+    float scale=q4::dense::peak_scale(__uint_as_float(bits));
     if(!t) xs[row]=scale;
     float inv=__frcp_rn(scale);
-    using a100_dense::quant_byte;
+#ifdef PERENCE_HOPPER
+    reinterpret_cast<int*>(q)[row*512+t]=q4::dense::pack4(f,inv);
+#else
+    using q4::dense::quant_byte;
     reinterpret_cast<char4*>(q)[row*512+t]=make_char4(quant_byte(f.x,inv),quant_byte(f.y,inv),
                                                      quant_byte(f.z,inv),quant_byte(f.w,inv));
+#endif
 }
 
 template<bool Double,int Width=1>
 __global__ void side_quant(const BF *__restrict__ x,const BF *__restrict__ w,float *__restrict__ y,int m,int n,
                            const float *raw,int8_t *q,float *xs,BF *tap) {
+#ifdef PERENCE_HOPPER
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     constexpr int K=2048,W=16;
     if(blockIdx.x>=n/(8*Width)) {
         int row=blockIdx.y*(Double?16:8)+blockIdx.x-n/(8*Width);
@@ -229,17 +238,28 @@ __global__ void side_quant(const BF *__restrict__ x,const BF *__restrict__ w,flo
     y[row*n+r+(t/(rows*8))*8+t%8]=v;
 }
 
+inline bool combined_projection(int m,int width) {
+#ifdef PERENCE_HOPPER
+    return m<=128 || (m<=256 && width<=128) || (m<=512 && width==64);
+#else
+    return m<=32;
+#endif
+}
+
 inline void project_quant(cudaStream_t s,const float *raw,const BF *packed,const BF *w,float *y,
                           int8_t *q,float *xs,BF *tap,int m,int n) {
     if(m<=8) side_quant<false><<<n/8+m,512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
-    else if(n==640 && m>=16) side_quant<true,2><<<dim3(n/16+16,(m+15)/16),512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
+    else if(m>64 || (n==640 && m>=16)) side_quant<true,2><<<dim3(n/16+16,(m+15)/16),512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
     else side_quant<true><<<dim3(n/8+(m<16?m:16),(m+15)/16),512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
 }
 
 template<bool Add,bool Stats=false,int Groups=0,bool Packed=false>
 __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ out,
                      BF *__restrict__ rounded,const float *__restrict__ prev,const float *__restrict__ inj,
-                     perence_a100_experts::Reduction reduced={}) {
+                     q4::experts::Reduction reduced={}) {
+#ifdef PERENCE_HOPPER
+    if constexpr(!Stats && Groups<=1) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     constexpr int count=Groups?Groups:1;
     int t=threadIdx.x,b=blockIdx.y,head=blockIdx.x*count;
     if constexpr(Groups==4) b=gridDim.y-1-b;
@@ -284,17 +304,23 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
 }
 
 inline void apply_experts(cudaStream_t s,float *res,const BF *w,float *aux,BF *packed,
-                          const float *inj,perence_a100_experts::Reduction r,int m) {
+                          const float *inj,q4::experts::Reduction r,int m) {
     if(m<=20) norm<true,false,1><<<dim3(4,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
     else if(m<=32) norm<true,false,2><<<dim3(2,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
     else if(m<=48) norm<true,true,2><<<dim3(2,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
+#ifndef PERENCE_HOPPER
     else if(r.packed.ids) norm<true,true,4,true><<<dim3(1,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
+#endif
     else norm<true,true,4><<<dim3(1,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
 }
 
 template<bool Double>
 __global__ void down(const BF *__restrict__ x,const BF *__restrict__ w,const BF *__restrict__ inject,
                      float *__restrict__ partial,int m) {
+#ifdef PERENCE_HOPPER
+    if constexpr(!Double) cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     int warp=threadIdx.x/32,lane=threadIdx.x%32,group=lane/4;
     int row=8*blockIdx.x+group,col=blockIdx.y*512+warp*32+(lane%4)*8;
     int j=blockIdx.z*(Double?16:8)+group;
@@ -316,13 +342,25 @@ __device__ __forceinline__ float sum16(const float *p) {
     return v;
 }
 
-__global__ void finish(const float *partial,BF *low,float *inj) {
+__device__ __forceinline__ void finish_row(const float *partial,BF *low,float *inj) {
     int c=blockIdx.x*64+threadIdx.x,b=blockIdx.y;
     if(c>=260 || (c>=256 && !inj)) return;
     float v=sum16(partial+b*16*264+c);
     if(c<256) low[b*256+c]=gate(v);
     else inj[b*4+c-256]=v;
 }
+
+__global__ void finish(const float *partial,BF *low,float *inj) {
+    finish_row(partial,low,inj);
+}
+
+#ifdef PERENCE_HOPPER
+__global__ void join(const float *partial,BF *low,float *inj) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    finish_row(partial,low,inj);
+}
+#endif
 
 template<bool Double,bool Fuse=false,bool Packed=false>
 __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ low,const BF *__restrict__ w,
@@ -340,7 +378,28 @@ __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ l
         __syncthreads();
         input=tile;
     }
-    auto d=dot<256,2,Double>(input+b*256+k,w+(strand*2048+blockIdx.x*8+group)*256+k,input+b2*256+k);
+    const BF *weights=w+(strand*2048+blockIdx.x*8+group)*256+k;
+    float4 d{};
+#ifdef PERENCE_HOPPER
+    if constexpr(!Double && !Fuse) {
+        uint4 values[4];
+        #pragma unroll
+        for(int i=0;i<4;i++) values[i]=vec(weights+i*64);
+        cudaGridDependencySynchronize();
+        #pragma unroll
+        for(int i=0;i<4;i++) {
+            auto a=vec(input+b*256+k+i*64),v=values[i];
+            mma(d,{a.x,0,a.y,0},v.x,v.y);
+            mma(d,{a.z,0,a.w,0},v.z,v.w);
+        }
+    } else
+#endif
+    {
+#ifdef PERENCE_HOPPER
+        if constexpr(!Fuse) cudaGridDependencySynchronize();
+#endif
+        d=dot<256,2,Double>(input+b*256+k,weights,input+b2*256+k);
+    }
     __shared__ float2 buf[Double?16:8][32];
     if(part) {
         buf[warp][lane]={d.x,d.y};
@@ -375,7 +434,11 @@ __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ l
 }
 
 inline void tiled_down(cudaStream_t s,const BF *x,const BF *w,const BF *inject,float *buf,int m) {
+#ifdef PERENCE_HOPPER
+    hopper::project_links(s,x,w,inject,buf,m);
+#else
     panel<32,true><<<dim3(inject?9:8,16,(m+31)/32),128,0,s>>>(x,w,buf,m,264,inject);
+#endif
 }
 
 template<bool Double,bool Panel=false>
@@ -384,6 +447,12 @@ inline void apply(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *injec
     constexpr int rows=Double?16:8;
     int tiles=(m+rows-1)/rows;
     if constexpr(Panel) tiled_down(s,scratch,down_w,inject,buf,m);
+#ifdef PERENCE_HOPPER
+    else if constexpr(!Double) {
+        auto status=hopper::dependent(s,dim3(inject?33:32,16,tiles),128,0,down<Double>,scratch,down_w,inject,buf,m);
+        if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    }
+#endif
     else down<Double><<<dim3(inject?33:32,16,tiles),128,0,s>>>(scratch,down_w,inject,buf,m);
     if constexpr(!Double) {
         if(m==1) {
@@ -391,15 +460,23 @@ inline void apply(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *injec
             return;
         }
     }
+#ifdef PERENCE_HOPPER
+    auto status=hopper::dependent(s,dim3(inject?5:4,m),64,0,join,buf,scratch,inject?inj:nullptr);
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    status=hopper::dependent(s,dim3(256,tiles),256,0,up<Double,false,true>,aux,scratch,up_w,out,m,
+                             scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr));
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+#else
     finish<<<dim3(inject?5:4,m),64,0,s>>>(buf,scratch,inject?inj:nullptr);
     up<Double,false,true><<<dim3(256,tiles),256,0,s>>>(aux,scratch,up_w,out,m,scratch+256*m);
+#endif
 }
 
 }
 
 inline bool a100_mix(cudaStream_t s,float *res,const BF *w,const BF *down,const BF *up,
                      const BF *inject,float *aux,float *,float *buf,float *inj,float *out,int m,
-                     BF *scratch,const float *previous=nullptr,perence_a100_experts::Reduction reduced={}) {
+                     BF *scratch,const float *previous=nullptr,q4::experts::Reduction reduced={}) {
     if(m<1 || m>32) return false;
     if(reduced.terms) hc80::apply_experts(s,res,w,aux,scratch,inj,reduced,m);
     else if(previous) hc80::norm<true><<<dim3(4,m),512,0,s>>>(res,w,aux,scratch,previous,inj);
@@ -555,7 +632,12 @@ __global__ __launch_bounds__(T,512/T) void mix_rows(const float *__restrict__ x,
         }
         if(r<m) {
             auto v=scaled(result,.25f);
-            *reinterpret_cast<float4*>(out+r*2048+col)=v;
+            auto *dst=reinterpret_cast<float4*>(out+r*2048+col);
+#ifdef PERENCE_HOPPER
+            if constexpr(!Split) __stcs(dst,v);
+            else
+#endif
+                *dst=v;
             *reinterpret_cast<uint2*>(packed+r*2048+col)={pair(v.x,v.y),pair(v.z,v.w)};
         }
     }
@@ -581,6 +663,7 @@ inline int compression_parts(int m) {
     return m>=7424 && m<=8192;
 }
 
+#if !defined(PERENCE_HOPPER) || defined(PERENCE_REFERENCE)
 constexpr int compression_scratch=3*352*64*sizeof(BF);
 
 __device__ __forceinline__ int compression_offset(int row,int col) {
@@ -675,6 +758,7 @@ __global__ __launch_bounds__(256) void compress_rows(const BF *__restrict__ x,co
         }
     }
 }
+#endif
 
 __global__ void sum_scores(const float *x,BF *low,float *inj,int parts) {
     int r=blockIdx.x,c=threadIdx.x;
@@ -707,10 +791,14 @@ inline void compress(D &d,const BF *down,const BF *inject,const BF *up,float *sc
 
 }
 
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/compress.cuh"
+#endif
+
 template<class D>
 inline void a100_mix_prompt(D &d,float *res,const BF *norm,const BF *down,const BF *up,const BF *inject,
                             float *aux,float *,float *buf,float *inj,float *out,int m,const float *previous,
-                            perence_a100_experts::Reduction reduced={}) {
+                            q4::experts::Reduction reduced={}) {
     int parts=hc80::contiguous(down,inject,up)?hc80::compression_parts(m):0;
     auto normalized=d.bf_input+(parts?m*256:0);
     if(reduced.terms) hc80::apply_experts(d.stream,res,norm,aux,normalized,inj,reduced,m);
@@ -720,11 +808,16 @@ inline void a100_mix_prompt(D &d,float *res,const BF *norm,const BF *down,const 
         hc80::tiled_down(d.stream,d.bf_input,down,inject,buf,m);
         hc80::finish<<<dim3(inject?5:4,m),64,0,d.stream>>>(buf,d.bf_input,inject?inj:nullptr);
     } else if(parts) {
+#ifdef PERENCE_HOPPER
+        auto status=hopper::launch_compress(d.stream,normalized,down,inject,buf,d.bf_input,inj,m,parts);
+        if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+#else
         static const auto setup=cudaFuncSetAttribute(hc80::compress_rows,cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                      hc80::compression_scratch);
         if(setup!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(setup));
         hc80::compress_rows<<<dim3(3,(m+255)/256,parts),256,hc80::compression_scratch,d.stream>>>(
             normalized,inject,buf,d.bf_input,inj,m,128/parts);
+#endif
         if(parts>1) hc80::sum_scores<<<m,256,0,d.stream>>>(buf,d.bf_input,inj,parts);
     } else hc80::compress(d,down,inject,up,buf,inj,m);
     if(m<=128) hc80::prompt_up<128,true>(d.stream,res,d.bf_input,up,out,m,norm,aux);

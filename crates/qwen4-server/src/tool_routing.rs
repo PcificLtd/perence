@@ -2094,11 +2094,12 @@ impl std::hash::Hasher for FastNgramHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let mut h = self.0;
-        for chunk in bytes.chunks_exact(4) {
-            let v = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+        let (chunks, tail) = bytes.as_chunks::<4>();
+        for &chunk in chunks {
+            let v = u32::from_ne_bytes(chunk) as u64;
             h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
-        for &b in bytes.chunks_exact(4).remainder() {
+        for &b in tail {
             h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
         self.0 = h;

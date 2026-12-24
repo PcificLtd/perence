@@ -91,16 +91,22 @@ inline void tail(cudaStream_t stream,const Row* rows,int batch,int len,const flo
 
 template<int Span,bool Full,int Stride>
 __device__ __forceinline__ void window(const Row *rows,int len,const float *x,const BF *filter,
-                                        float *history,float *dest,int channel) {
-    int base=blockIdx.z*len,first=blockIdx.y*Span;
-    const float *src=x+(base+first)*12288+channel;
+                                        float *history,float *dest,int channel,int base) {
+    int first=blockIdx.y*Span;
+    const float *src=x+base*12288+channel;
     float4 w=unpack4(filter+channel*4);
     float a,b,c;
     if(!first) {
         float *slot=history+size_t(rows[base].slot)*24576+channel;
         a=slot[0];b=slot[8192];c=slot[16384];
-        const float *last=src+(len-3)*12288;
-        slot[0]=last[0];slot[8192]=last[12288];slot[16384]=last[24576];
+        if(Full || len>=3) {
+            const float *last=src+(len-3)*12288;
+            slot[0]=last[0];slot[8192]=last[12288];slot[16384]=last[24576];
+        } else {
+            slot[0]=len==1?b:c;
+            slot[8192]=len==1?c:src[0];
+            slot[16384]=src[(len-1)*12288];
+        }
     } else {
         a=src[-36864];b=src[-24576];c=src[-12288];
     }
@@ -114,11 +120,19 @@ __device__ __forceinline__ void window(const Row *rows,int len,const float *x,co
     }
 }
 
-template<int Span,bool Full>
+template<int Span,bool Full,bool Packed=false>
 __global__ void convolve(const Row *__restrict__ rows,int len,const float *__restrict__ x,
-                         const BF *__restrict__ filter,float *__restrict__ history,float *__restrict__ y) {
-    int channel=blockIdx.x*128+threadIdx.x,base=blockIdx.z*len+blockIdx.y*Span;
-    window<Span,Full,8192>(rows,len,x,filter,history,y+base*8192+channel,channel);
+                         const BF *__restrict__ filter,float *__restrict__ history,float *__restrict__ y,
+                         const int2 *__restrict__ spans=nullptr) {
+    int channel=blockIdx.x*128+threadIdx.x,first=blockIdx.y*Span,base=blockIdx.z*len;
+    if constexpr(Packed) {
+        int2 span=spans[blockIdx.z];
+        if(first>=span.y)return;
+        base=span.x;
+        len=span.y;
+    }
+    base+=first;
+    window<Span,Full,8192>(rows,len,x,filter,history,y+base*8192+channel,channel,base);
 }
 
 struct Keys {
@@ -179,7 +193,7 @@ __global__ void factors(int len,const float *__restrict__ qkv,const float *__res
     }
     if constexpr(Filter) {
         int channel=kh*128+(id&127)+(id/128)*2048;
-        window<16,true,132>(rows,len,qkv,filter,history,(id<128?q:k)+(id&127),channel);
+        window<16,true,132>(rows,len,qkv,filter,history,(id<128?q:k)+(id&127),channel,base);
         __syncthreads();
     }
     #pragma unroll
@@ -211,7 +225,7 @@ __global__ void factors(int len,const float *__restrict__ qkv,const float *__res
     }
     if constexpr(Filter) {
         int channel=4096+kh*256+id;
-        window<16,true,8192>(rows,len,qkv,filter,history,values+base*8192+channel,channel);
+        window<16,true,8192>(rows,len,qkv,filter,history,values+base*8192+channel,channel,base);
     }
     __syncthreads();
     if(id<32) {
@@ -464,6 +478,12 @@ inline void fast_conv(cudaStream_t stream,const Row *rows,int batch,int len,cons
     if(len<=8) launch_conv(stream,rows,batch,len,x,filter,history,y);
     else if(len%16) convolve<8,false><<<dim3(64,(len+7)/8,batch),128,0,stream>>>(rows,len,x,filter,history,y);
     else convolve<16,true><<<dim3(64,len/16,batch),128,0,stream>>>(rows,len,x,filter,history,y);
+}
+
+inline void packed_conv(cudaStream_t stream,const Row *rows,const int2 *spans,int batch,int width,
+                        const float *x,const BF *filter,float *history,float *y) {
+    a100_delta::convolve<16,false,true><<<dim3(64,(width+15)/16,batch),128,0,stream>>>(
+        rows,0,x,filter,history,y,spans);
 }
 
 inline size_t delta_bytes(int m) {

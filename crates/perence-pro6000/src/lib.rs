@@ -5,6 +5,7 @@ pub mod telemetry_ecu;
 pub mod vram_planner;
 
 pub const RTX_PRO_6000_SM_COUNT: usize = 188;
+pub const PRO6000_PREFILL_CHUNK: usize = 10_240;
 pub const RTX_PRO_6000_L2_BYTES: usize = 128 * 1024 * 1024;
 pub const RTX_PRO_6000_DEFAULT_PERSISTING_L2_BYTES: usize = 96 * 1024 * 1024;
 pub const RTX_PRO_6000_TOTAL_VRAM_BYTES: usize = 96 * 1024 * 1024 * 1024;

@@ -35,6 +35,8 @@ pub(super) const GPU_ENGINE_PROD_SRC: &str = concat!(
 pub(super) const SM120_ALL_CUDA_SRC: &str = concat!(
     include_str!("../../../../qwen4-kernels/kernels/sm120/common.cuh"),
     "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/scrub.cuh"),
+    "\n",
     include_str!("../../../../qwen4-kernels/kernels/sm120/gemv_gemm.cuh"),
     "\n",
     include_str!("../../../../qwen4-kernels/kernels/sm120/hc_and_norms.cuh"),
@@ -50,6 +52,8 @@ pub(super) const SM120_ALL_CUDA_SRC: &str = concat!(
     include_str!("../../../../qwen4-kernels/kernels/sm120/lmhead.cuh"),
     "\n",
     include_str!("../../../../qwen4-kernels/kernels/sm120/dflash2.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/dflash2_ingest.cuh"),
     "\n",
     include_str!("../../../../qwen4-kernels/kernels/sm120/vision_and_ple.cuh"),
 );

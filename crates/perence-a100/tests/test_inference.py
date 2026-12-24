@@ -1,19 +1,18 @@
 import json
 import subprocess
 import unittest
-import pathlib
-import os
+
+from runtime_target import target
 
 
 class LiveTest(unittest.TestCase):
     def test_inference(self):
-        p = pathlib.Path(os.environ["A100_CHECKPOINT"])
         requests = [
             {"text": "The boiling point of water at standard atmospheric pressure is", "tokens": 12},
             {"text": "The boiling point of water at standard atmospheric pressure is", "tokens": 12, "chunk": 1},
             {"text": "def add(a: int, b: int) -> int:\n    return", "tokens": 6},
         ]
-        proc = subprocess.run(["target/release/a100-eval", str(p/"qwen.a8"), str(p/"qwen")],
+        proc = subprocess.run(target.evaluator(),
                               input="".join(json.dumps(r)+"\n" for r in requests), text=True, stdout=subprocess.PIPE)
         self.assertEqual(proc.returncode, 0)
         rows = [json.loads(r) for r in proc.stdout.splitlines()]
@@ -24,14 +23,13 @@ class LiveTest(unittest.TestCase):
 
 
     def test_verified_decoding(self):
-        p = pathlib.Path(os.environ["A100_CHECKPOINT"])
         prompts = [
             "def euclid(a: int, b: int) -> int:\n    while b:\n        ",
             "Quand la lumière traverse un prisme en verre, ses différentes longueurs d'onde",
             "The outer planets of our solar system in order of increasing distance from the sun are",
         ]
         rows = [dict(text=s, tokens=48, steps=n, fork=5) for s in prompts for n in (0, 3, 7)]
-        proc = subprocess.run(["target/release/a100-eval", str(p/"qwen.a8"), str(p/"qwen")],
+        proc = subprocess.run(target.evaluator(),
                               input="".join(json.dumps(r)+"\n" for r in rows), text=True, stdout=subprocess.PIPE, check=True)
         results = [json.loads(r) for r in proc.stdout.splitlines()]
         self.assertEqual(len(results),len(rows))

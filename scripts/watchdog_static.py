@@ -304,12 +304,16 @@ def _valid_target(target: str) -> str:
     return target
 
 
+def qwen_kernel_dirs(root: pathlib.Path) -> tuple[str, ...]:
+    pro = "crates/perence-pro6000/kernels"
+    if (root / pro / "qwen4_pro6000_sm120a.cu").is_file():
+        return (*QWEN_KERNEL_DIRS, pro)
+    return QWEN_KERNEL_DIRS
+
+
 def collect_cuda_kernels(root: pathlib.Path, target: str = "qwen4") -> dict[str, list[str]]:
     _valid_target(target)
-    kernel_dirs = [
-        root / "crates/qwen4-kernels/kernels",
-        root / "crates/perence-5090/kernels",
-    ]
+    kernel_dirs = [root / path for path in qwen_kernel_dirs(root)]
     syms: dict[str, list[str]] = {}
     for kdir in kernel_dirs:
         if not kdir.exists():
@@ -532,7 +536,7 @@ def audit_repo(root: pathlib.Path, allowlist_path: pathlib.Path, target: str = "
             v9p_flagged[rel_common] = flagged
 
         scanned_kfiles = collect_kernel_files_in_dirs(
-            root, QWEN_KERNEL_DIRS, skip_inkling=True
+            root, qwen_kernel_dirs(root), skip_inkling=True
         ) + collect_kernel_files_in_dirs(root, EXTRA_KERNEL_DIRS)
         for fpath in sorted(set(scanned_kfiles)):
             rel = str(fpath.relative_to(root))

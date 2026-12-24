@@ -197,14 +197,14 @@ fn linux_aligned_huge_buffer_maps_real_2mib_anon_hugepages_unlike_alloc_zeroed_f
                 in_range = hi > addr && lo < end;
                 continue;
             }
-            if in_range && let Some(rest) = line.strip_prefix("AnonHugePages:") {
-                if let Some(kb) = rest
+            if in_range
+                && let Some(rest) = line.strip_prefix("AnonHugePages:")
+                && let Some(kb) = rest
                     .split_whitespace()
                     .next()
                     .and_then(|s| s.parse::<usize>().ok())
-                {
-                    total_kb += kb;
-                }
+            {
+                total_kb += kb;
             }
         }
         Some(total_kb)

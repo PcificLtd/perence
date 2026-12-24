@@ -86,6 +86,10 @@ pub struct StateSnapshotHeader {
 }
 
 impl StateSnapshotHeader {
+    pub fn has_payload_checksum(&self) -> bool {
+        self.payload_checksum_crc32c.is_some() || self.payload_checksum_fnv1a64 != 0
+    }
+
     pub fn validate_fingerprint(&self, expected: u64) -> Result<(), StateSnapshotError> {
         if self.weights_fingerprint == 0 || expected == 0 || self.weights_fingerprint == expected {
             return Ok(());
@@ -241,12 +245,10 @@ pub fn crc32c_sw(init_crc: u32, bytes: &[u8]) -> u32 {
 unsafe fn crc32c_aarch64_hw(init_crc: u32, bytes: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
     let mut crc = !init_crc;
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        crc = __crc32cd(crc, v);
+    let (chunks, mut rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        crc = __crc32cd(crc, u64::from_le_bytes(chunk));
     }
-    let mut rem = chunks.remainder();
     if rem.len() >= 4 {
         let v = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
         crc = __crc32cw(crc, v);
@@ -268,13 +270,11 @@ unsafe fn crc32c_aarch64_hw(init_crc: u32, bytes: &[u8]) -> u32 {
 unsafe fn crc32c_x86_hw(init_crc: u32, bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u32, _mm_crc32_u64};
     let mut crc = u64::from(!init_crc);
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        crc = _mm_crc32_u64(crc, v);
+    let (chunks, mut rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(chunk));
     }
     let mut crc32 = crc as u32;
-    let mut rem = chunks.remainder();
     if rem.len() >= 4 {
         let v = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
         crc32 = _mm_crc32_u32(crc32, v);
@@ -420,6 +420,41 @@ pub struct FrozenToolStateInput<'a> {
     pub ple_conv: Option<&'a [u8]>,
 }
 
+impl FrozenToolStateInput<'_> {
+    pub fn validate(&self) -> Result<(), StateSnapshotError> {
+        if self.tool_id.trim().is_empty() {
+            return Err(StateSnapshotError::InvalidInput(
+                "tool_id must not be empty".into(),
+            ));
+        }
+        if self.release.trim().is_empty() {
+            return Err(StateSnapshotError::InvalidInput(
+                "release must not be empty".into(),
+            ));
+        }
+        if self.prompt_tokens.is_empty() {
+            return Err(StateSnapshotError::InvalidInput(
+                "prompt_tokens must not be empty".into(),
+            ));
+        }
+
+        let mtp_k = self.mtp_k.unwrap_or(&[]);
+        let mtp_v = self.mtp_v.unwrap_or(&[]);
+        let has_mtp_kv = !mtp_k.is_empty() || !mtp_v.is_empty();
+        if has_mtp_kv && (mtp_k.is_empty() || mtp_v.is_empty()) {
+            return Err(StateSnapshotError::InvalidInput(
+                "mtp_k and mtp_v must either both be populated or both be empty".into(),
+            ));
+        }
+
+        self.prompt_tokens
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| StateSnapshotError::InvalidInput("prompt_tokens size overflow".into()))?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FrozenToolState {
     header: StateSnapshotHeader,
@@ -448,40 +483,15 @@ impl Drop for FrozenToolState {
 
 impl FrozenToolState {
     pub fn build(input: FrozenToolStateInput<'_>) -> Result<Self, StateSnapshotError> {
-        if input.tool_id.trim().is_empty() {
-            return Err(StateSnapshotError::InvalidInput(
-                "tool_id must not be empty".into(),
-            ));
-        }
-        if input.release.trim().is_empty() {
-            return Err(StateSnapshotError::InvalidInput(
-                "release must not be empty".into(),
-            ));
-        }
-        if input.prompt_tokens.is_empty() {
-            return Err(StateSnapshotError::InvalidInput(
-                "prompt_tokens must not be empty".into(),
-            ));
-        }
-
+        input.validate()?;
         let mtp_k = input.mtp_k.unwrap_or(&[]);
         let mtp_v = input.mtp_v.unwrap_or(&[]);
         let mtp_last_hc = input.mtp_last_hc.unwrap_or(&[]);
-        let has_mtp_kv = !mtp_k.is_empty() || !mtp_v.is_empty();
-        if has_mtp_kv && (mtp_k.is_empty() || mtp_v.is_empty()) {
-            return Err(StateSnapshotError::InvalidInput(
-                "mtp_k and mtp_v must either both be populated or both be empty".into(),
-            ));
-        }
-
+        let has_mtp_kv = !mtp_k.is_empty();
         let ple_conv = input.ple_conv.unwrap_or(&[]);
         let has_ple_conv = !ple_conv.is_empty();
 
-        let prompt_bytes_len = input
-            .prompt_tokens
-            .len()
-            .checked_mul(4)
-            .ok_or_else(|| StateSnapshotError::InvalidInput("prompt_tokens size overflow".into()))?;
+        let prompt_bytes_len = std::mem::size_of_val(input.prompt_tokens);
         let mut prompt_raw = Zeroizing::new(Vec::with_capacity(prompt_bytes_len));
         for &tok in input.prompt_tokens {
             prompt_raw.extend_from_slice(&tok.to_le_bytes());
@@ -578,45 +588,56 @@ impl FrozenToolState {
         self.prompt_tokens.as_mut_slice().zeroize();
     }
 
+    pub fn build_ephemeral_capture(
+        header: StateSnapshotHeader,
+        prompt_tokens: Vec<i32>,
+        payload: Vec<u8>,
+    ) -> Result<Self, StateSnapshotError> {
+        if header.has_payload_checksum()
+            || header.version != STATE_SNAPSHOT_VERSION
+            || header.tool_id.trim().is_empty()
+            || header.release.trim().is_empty()
+            || prompt_tokens.is_empty()
+            || header.prompt_token_len != prompt_tokens.len()
+            || header.prompt_hash_fnv1a64 != fnv1a64_tokens(&prompt_tokens)
+            || header.has_mtp_kv != (header.mtp_k_bytes.len > 0 && header.mtp_v_bytes.len > 0)
+            || header.has_ple_conv != (header.ple_conv_bytes.len > 0)
+            || (header.qsa_valid_len > 0) != (header.qsa_pooled_k_bytes.len > 0)
+            || header.qsa_valid_len > prompt_tokens.len()
+        {
+            return Err(StateSnapshotError::InvalidInput("invalid memory-only capture metadata".into()));
+        }
+        validate_header_spans(&header, payload.len(), Path::new("<memory>"))?;
+        let state = Self {
+            header,
+            prompt_tokens,
+            payload: Arc::new(payload),
+            zeroize_on_drop: false,
+        };
+        if state.prompt_tokens_bytes().as_chunks::<4>().0.iter().zip(state.prompt_tokens())
+            .any(|(bytes, token)| *bytes != token.to_le_bytes())
+        {
+            return Err(StateSnapshotError::InvalidInput("memory-only capture prompt mismatch".into()));
+        }
+        Ok(state)
+    }
+
     pub fn build_ephemeral(
         input: FrozenToolStateInput<'_>,
         qsa: Option<(&[u8], usize)>,
     ) -> Result<Self, StateSnapshotError> {
-        if input.tool_id.trim().is_empty() {
-            return Err(StateSnapshotError::InvalidInput(
-                "tool_id must not be empty".into(),
-            ));
-        }
-        if input.release.trim().is_empty() {
-            return Err(StateSnapshotError::InvalidInput(
-                "release must not be empty".into(),
-            ));
-        }
-        if input.prompt_tokens.is_empty() {
-            return Err(StateSnapshotError::InvalidInput(
-                "prompt_tokens must not be empty".into(),
-            ));
-        }
+        input.validate()?;
         let mtp_k = input.mtp_k.unwrap_or(&[]);
         let mtp_v = input.mtp_v.unwrap_or(&[]);
         let mtp_last_hc = input.mtp_last_hc.unwrap_or(&[]);
-        let has_mtp_kv = !mtp_k.is_empty() || !mtp_v.is_empty();
-        if has_mtp_kv && (mtp_k.is_empty() || mtp_v.is_empty()) {
-            return Err(StateSnapshotError::InvalidInput(
-                "mtp_k and mtp_v must either both be populated or both be empty".into(),
-            ));
-        }
+        let has_mtp_kv = !mtp_k.is_empty();
         let ple_conv = input.ple_conv.unwrap_or(&[]);
         let has_ple_conv = !ple_conv.is_empty();
         let (qsa_slice, qsa_valid_len) = match qsa {
             Some((bytes, vlen)) if !bytes.is_empty() && vlen > 0 => (bytes, vlen),
             _ => (&[][..], 0usize),
         };
-        let prompt_bytes_len = input
-            .prompt_tokens
-            .len()
-            .checked_mul(4)
-            .ok_or_else(|| StateSnapshotError::InvalidInput("prompt_tokens size overflow".into()))?;
+        let prompt_bytes_len = std::mem::size_of_val(input.prompt_tokens);
         let mut prompt_raw = Zeroizing::new(Vec::with_capacity(prompt_bytes_len));
         for &tok in input.prompt_tokens {
             prompt_raw.extend_from_slice(&tok.to_le_bytes());
@@ -803,6 +824,9 @@ impl FrozenToolState {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), StateSnapshotError> {
+        if !self.header.has_payload_checksum() {
+            return Err(StateSnapshotError::InvalidInput("memory-only snapshot cannot be saved".into()));
+        }
         let json = self.header.to_json();
         let json_bytes = json.as_bytes();
         let total_header = HEADER_PREFIX_BYTES + json_bytes.len();
@@ -956,8 +980,8 @@ impl FrozenToolState {
         let prompt_span = header.prompt_tokens_bytes;
         let prompt_raw = &payload[prompt_span.offset..prompt_span.offset + prompt_span.len];
         let mut prompt_tokens = Vec::with_capacity(header.prompt_token_len);
-        for chunk in prompt_raw.chunks_exact(4) {
-            prompt_tokens.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in prompt_raw.as_chunks::<4>().0 {
+            prompt_tokens.push(i32::from_le_bytes(chunk));
         }
 
         let computed_prompt_hash = fnv1a64_tokens(&prompt_tokens);
@@ -1172,6 +1196,11 @@ impl ToolStateBank {
         &mut self,
         state: FrozenToolState,
     ) -> (Option<PathBuf>, Option<StateSnapshotError>) {
+        if !state.header().has_payload_checksum() {
+            return (None, Some(StateSnapshotError::InvalidInput(
+                "memory-only snapshot cannot enter the tool bank".into(),
+            )));
+        }
         let key = ToolStateKey::new(
             state.header().tool_id.clone(),
             state.header().release.clone(),
@@ -1560,6 +1589,13 @@ fn parse_header_block(
                 "JSON header version {} does not match binary version {STATE_SNAPSHOT_VERSION}",
                 header.version
             ),
+        });
+    }
+
+    if !header.has_payload_checksum() {
+        return Err(StateSnapshotError::CorruptedSnapshot {
+            path: path.to_path_buf(),
+            reason: "missing payload checksum".into(),
         });
     }
 
@@ -2052,6 +2088,45 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn snapshot_input_validation_matches_both_builders() {
+        for case in 0..6 {
+            let mut input = FrozenToolStateInput {
+                tool_id: "tool".into(),
+                release: "test".into(),
+                prompt_tokens: &[42],
+                next_rope_pos: 1,
+                kv_dtype: KvCacheDType::FP8E4M3,
+                num_full_layers: 1,
+                num_linear_layers: 1,
+                full_k: &[4],
+                full_v: &[5],
+                mtp_k: None,
+                mtp_v: None,
+                mtp_last_hc: None,
+                ssm: &[6],
+                conv: &[7],
+                ple_conv: None,
+            };
+            match case {
+                0 => input.tool_id.clear(),
+                1 => input.release = "  ".into(),
+                2 => input.prompt_tokens = &[],
+                3 => input.mtp_k = Some(&[1]),
+                4 => input.mtp_v = Some(&[1]),
+                _ => input.mtp_v = Some(&[]),
+            }
+            let checked = input.validate().err().map(|e| e.to_string());
+            assert_eq!(checked.is_none(), case == 5);
+            for result in [
+                FrozenToolState::build(input.clone()),
+                FrozenToolState::build_ephemeral(input, None),
+            ] {
+                assert_eq!(result.err().map(|e| e.to_string()), checked);
+            }
+        }
+    }
 
     struct TempDir(PathBuf);
 
@@ -2630,6 +2705,43 @@ mod tests {
     }
 
     #[test]
+    fn memory_only_snapshots_cannot_enter_the_tool_bank_or_external_files() {
+        let dir = TempDir::new("memory_only");
+        let path = dir.path().join("state.q4state");
+        let mut state = make_sample_state("tool", "v1", 7, 0);
+        state.header.payload_checksum_crc32c = None;
+        state.save_atomic(&path).unwrap();
+        assert_eq!(FrozenToolState::load_from_file(&path, true).unwrap(), state);
+        state.header.payload_checksum_fnv1a64 = 0;
+        let mut bank = ToolStateBank::open(dir.path(), 1 << 20).unwrap();
+        let before = bank.discovered_count();
+        assert!(state.save_atomic(&path).is_err());
+        assert!(bank.save_snapshot(state.clone()).is_err());
+        assert!(matches!(bank.save_or_register_in_memory(state), (None, Some(_))));
+        assert_eq!(bank.discovered_count(), before);
+        assert!(FrozenToolState::load_from_file(&path, true).is_ok());
+    }
+
+    #[test]
+    fn external_snapshots_with_no_payload_checksum_are_always_rejected() {
+        let dir = TempDir::new("no_checksum");
+        let path = dir.path().join("state.q4state");
+        let mut state = make_sample_state("tool", "v1", 7, 0);
+        state.save_atomic(&path).unwrap();
+        let mut data = fs::read(&path).unwrap();
+        state.header.payload_checksum_crc32c = None;
+        state.header.payload_checksum_fnv1a64 = 0;
+        let json = state.header.to_json();
+        data[12..16].copy_from_slice(&(json.len() as u32).to_le_bytes());
+        data[16..16 + json.len()].copy_from_slice(json.as_bytes());
+        fs::write(&path, data).unwrap();
+        assert!(FrozenToolState::load_header_only(&path).is_err());
+        for verify in [true, false] {
+            assert!(FrozenToolState::load_from_file(&path, verify).is_err());
+        }
+    }
+
+    #[test]
     fn ephemeral_build_with_qsa_skips_redundant_checksums_and_preserves_sections() {
         let prompt = vec![10i32, 20, 30, 40];
         let full_k = vec![1u8; 256];
@@ -2671,6 +2783,35 @@ mod tests {
         assert_eq!(eph.prompt_tokens(), full.prompt_tokens());
         assert_eq!(eph.header().payload_checksum_crc32c, None);
         assert_eq!(eph.header().payload_checksum_fnv1a64, 0);
+
+        let payload = eph.payload().to_vec();
+        let addr = payload.as_ptr();
+        let captured = FrozenToolState::build_ephemeral_capture(eph.header().clone(), prompt.clone(), payload).unwrap();
+        assert_eq!(captured.payload().as_ptr(), addr);
+        assert_eq!(captured.header(), eph.header());
+        assert_eq!(captured.payload(), eph.payload());
+        let dir = TempDir::new("memory-capture");
+        assert!(captured.save_atomic(&dir.0.join("state.q4state")).is_err());
+        for case in 0..12 {
+            let mut header = eph.header().clone();
+            let mut tokens = prompt.clone();
+            let mut bytes = eph.payload().to_vec();
+            match case {
+                0 => header.payload_checksum_crc32c = Some(0),
+                1 => header.payload_checksum_fnv1a64 = 1,
+                2 => header.version += 1,
+                3 => header.full_v_bytes = header.full_k_bytes,
+                4 => header.prompt_tokens_bytes.offset = usize::MAX,
+                5 => header.prompt_hash_fnv1a64 ^= 1,
+                6 => tokens[1] += 1,
+                7 => bytes[header.prompt_tokens_bytes.offset] ^= 1,
+                8 => bytes.truncate(bytes.len() - 1),
+                9 => header.has_mtp_kv = true,
+                10 => header.qsa_valid_len = 0,
+                _ => header.tool_id.clear(),
+            }
+            assert!(FrozenToolState::build_ephemeral_capture(header, tokens, bytes).is_err(), "case {case}");
+        }
     }
 
     #[test]

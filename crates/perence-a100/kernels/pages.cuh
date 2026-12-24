@@ -7,9 +7,16 @@
 #include <stdexcept>
 #include "attention.cuh"
 #include "delta.cuh"
-#include "experts.cuh"
+#include "target.cuh"
 
 namespace vmm80 {
+
+#ifdef PERENCE_HOPPER
+constexpr int max_pages=4096+64;
+#else
+constexpr int max_pages=4096;
+#endif
+constexpr int index_units=(max_pages*10+4095)/4096;
 
 __host__ __device__ constexpr int base_page(int page) {
     return (page&~63)*10+(page&63);
@@ -74,7 +81,7 @@ class Pool {
     }
 
 protected:
-    void *reserve(int pages) {
+    void *reserve(int pages,size_t bytes=Bytes) {
         if(base || pages<=0 || pages>Capacity) throw std::runtime_error("invalid physical page count");
         prop.type=CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type=CU_MEM_LOCATION_TYPE_DEVICE;
@@ -83,7 +90,7 @@ protected:
         access.flags=CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         size_t granularity=0;
         require(cuMemGetAllocationGranularity(&granularity,&prop,CU_MEM_ALLOC_GRANULARITY_MINIMUM));
-        unit=unit_bytes(Bytes*std::min(Span,pages),granularity,pages>Span);
+        unit=unit_bytes(bytes*std::min(Span,pages),granularity,pages>Span);
         require(cuMemAddressReserve(&base,size_t((pages+Span-1)/Span)*unit,0,0,0));
         count=pages;
         return reinterpret_cast<void*>(base);
@@ -138,8 +145,8 @@ public:
 }
 
 template<int Width>
-class PageGroup:public vmm80::Pool<size_t(10)*256*Width*2,64,4096,1> {
-    using Base=vmm80::Pool<size_t(10)*256*Width*2,64,4096,1>;
+class PageGroup:public vmm80::Pool<size_t(10)*256*Width*2,64,vmm80::max_pages,1> {
+    using Base=vmm80::Pool<size_t(10)*256*Width*2,64,vmm80::max_pages,1>;
 public:
     void *init(int pages) {return Base::reserve(pages);}
 
@@ -155,7 +162,6 @@ public:
     }
 };
 
-using PageMemory=PageGroup<1024>;
 using IndexMemory=PageGroup<32>;
 
 template<class T,size_t Bytes>
@@ -190,6 +196,32 @@ public:
     }
 };
 
+class PageMemory:public PageGroup<1024> {
+    using Base=PageGroup<1024>;
+    GrowingMemory<16ull<<20,vmm80::index_units> factors;
+    float *scale{};
+    size_t group{},peak{};
+public:
+    void *init(int pages,bool fp8=false) {
+        if(!fp8) return Base::init(pages);
+        void *data=Base::reserve(pages,10ull*256*1024);
+        group=size_t(std::min(pages,64))*10*256*4*sizeof(float);
+        scale=static_cast<float*>(factors.init(((pages+63)/64)*group));
+        return data;
+    }
+
+    void acquire(const int *ids,int *offsets,int n) {
+        Base::acquire(ids,offsets,n);
+        if(scale && n>0) factors.grow((*std::max_element(ids,ids+n)/64+1)*group);
+        peak=std::max(peak,mapped());
+    }
+
+    float *scales() const {return scale;}
+    size_t reserved() const {return Base::reserved()+factors.reserved();}
+    size_t mapped() const {return Base::mapped()+factors.mapped();}
+    size_t high_water() const {return peak;}
+};
+
 using ScratchMemory=GrowingMemory<64ull<<20,32>;
 
 template<int Vocab,size_t Vision>
@@ -197,7 +229,7 @@ class WorkMemory {
     GrowingMemory<16ull<<20,64> scores;
     GrowingMemory<32ull<<20,16> traces;
     GrowingMemory<8ull<<20,8> pixels;
-    GrowingMemory<16ull<<20,10> keys;
+    GrowingMemory<16ull<<20,vmm80::index_units> keys;
     static constexpr size_t trace=30ull*8192*sizeof(float);
     static constexpr size_t image_bytes=2048*sizeof(float);
     int page_count{},chunk{},limit{},verified{};
@@ -205,7 +237,7 @@ class WorkMemory {
 
     static size_t compute(int m,int span,int outputs) {
         return std::max({size_t(outputs)*Vocab*sizeof(float),attention_words(span,m)*sizeof(float),
-                         a100_experts_bytes(m),delta_bytes(m)});
+                         q4::experts::bytes(m),delta_bytes(m)});
     }
 
 public:
@@ -213,7 +245,7 @@ public:
     BF *raw{};
 
     void init(int capacity,int rows,int outputs,int verify) {
-        if(capacity<256 || capacity>(1<<20) || capacity%256 || rows<1 || rows>8192 ||
+        if(capacity<256 || capacity>vmm80::max_pages*256 || capacity%256 || rows<1 || rows>8192 ||
            outputs<1 || outputs>rows || outputs>1024 || verify<0 || verify>outputs || verify>512 || verify%8)
             throw std::runtime_error("invalid work shape");
         page_count=capacity/256;
@@ -222,7 +254,7 @@ public:
         verified=verify;
         group=size_t(std::min(page_count,64))*256*10*raw_width*sizeof(BF);
         raw=static_cast<BF*>(keys.init(group*((page_count+63)/64)));
-        logits=static_cast<float*>(scores.init(std::max(compute(rows,capacity,outputs),4096*Vision*sizeof(float))));
+        logits=static_cast<float*>(scores.init(std::max(compute(rows,std::min(capacity,1<<20),outputs),4096*Vision*sizeof(float))));
         images=static_cast<float*>(pixels.init(8192*image_bytes));
         constexpr size_t initial=64ull<<20;
         static_assert(4096*Vision*sizeof(float)>=initial);
@@ -244,7 +276,7 @@ public:
     }
 
     void forward(int m,int stride,int outputs,int verify) {
-        if(m<1 || m>chunk || stride<1 || stride>page_count*64 || outputs<0 ||
+        if(m<1 || m>chunk || stride<1 || stride>std::min(page_count,4096)*64 || outputs<0 ||
            outputs>limit || verify<0 || verify>verified || verify>m)
             throw std::runtime_error("invalid workspace request");
         scores.grow(compute(m,stride*4,outputs));

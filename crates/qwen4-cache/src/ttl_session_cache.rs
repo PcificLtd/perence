@@ -78,12 +78,10 @@ fn crc32c_software(data: &[u8]) -> u32 {
 unsafe fn crc32c_aarch64(data: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
     let mut crc = !0u32;
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
-        crc = __crc32cd(crc, word);
+    let (chunks, mut rem) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        crc = __crc32cd(crc, u64::from_le_bytes(chunk));
     }
-    let mut rem = chunks.remainder();
     if rem.len() >= 4 {
         let word = u32::from_le_bytes(rem[..4].try_into().unwrap());
         crc = __crc32cw(crc, word);
@@ -105,13 +103,12 @@ unsafe fn crc32c_aarch64(data: &[u8]) -> u32 {
 unsafe fn crc32c_x86_64(data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut crc = !0u64;
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
-        crc = _mm_crc32_u64(crc, word);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(chunk));
     }
     let mut crc32 = crc as u32;
-    for &b in chunks.remainder() {
+    for &b in rem {
         crc32 = _mm_crc32_u8(crc32, b);
     }
     !crc32
@@ -192,16 +189,16 @@ impl Sha256 {
         padding[pad_len..pad_len + 8].copy_from_slice(&bit_len.to_be_bytes());
         self.update(&padding[..pad_len + 8]);
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
         }
         out
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -326,17 +323,30 @@ impl PrefixKeyInput<'_> {
         keys[0].ok_or_else(|| SessionCacheError::InvalidInput("unreachable depth".into()))
     }
 
+    fn token_record(&self, pos: usize, image: bool) -> [u8; 17] {
+        let implied = i32::try_from(pos).unwrap_or(i32::MAX);
+        let [t, h, w] = self.mrope_positions.get(pos).copied().unwrap_or([implied; 3]);
+        let mut record = [0; 17];
+        for (dst, value) in record.as_chunks_mut::<4>().0.iter_mut().zip([self.token_ids[pos], t, h, w]) {
+            *dst = value.to_le_bytes();
+        }
+        record[16] = u8::from(image);
+        record
+    }
+
     pub fn keys_at(&self, depths: &[usize]) -> Result<Vec<Option<Key256>>, SessionCacheError> {
+        use sha2::Digest;
+
         self.validate()?;
         let mut order: Vec<usize> = (0..depths.len()).collect();
         order.sort_by_key(|&i| depths[i]);
         let mut out = vec![None; depths.len()];
 
-        let mut h = Sha256::new();
+        let mut h = sha2::Sha256::new();
         h.update(b"perence.q4.prefix.v1\0");
-        h.update(&(self.tenant_salt.len() as u64).to_le_bytes());
+        h.update((self.tenant_salt.len() as u64).to_le_bytes());
         h.update(self.tenant_salt);
-        h.update(&self.weights_fingerprint.to_le_bytes());
+        h.update(self.weights_fingerprint.to_le_bytes());
 
         let mut images = self.image_hashes.iter().peekable();
         let mut pos = 0usize;
@@ -346,28 +356,16 @@ impl PrefixKeyInput<'_> {
                 break;
             }
             while pos < depth {
-                h.update(&self.token_ids[pos].to_le_bytes());
-                let implied = i32::try_from(pos).unwrap_or(i32::MAX);
-                let mrope = self
-                    .mrope_positions
-                    .get(pos)
-                    .copied()
-                    .unwrap_or([implied; 3]);
-                for m in mrope {
-                    h.update(&m.to_le_bytes());
-                }
-                match images.next_if(|(p, _)| *p == pos) {
-                    Some((_, hash)) => {
-                        h.update(&[1]);
-                        h.update(hash);
-                    }
-                    None => h.update(&[0]),
+                let image = images.next_if(|(p, _)| *p == pos);
+                h.update(self.token_record(pos, image.is_some()));
+                if let Some((_, hash)) = image {
+                    h.update(hash);
                 }
                 pos += 1;
             }
             let mut fin = h.clone();
-            fin.update(&(depth as u64).to_le_bytes());
-            out[i] = Some(Key256(fin.finalize()));
+            fin.update((depth as u64).to_le_bytes());
+            out[i] = Some(Key256(fin.finalize().into()));
         }
         Ok(out)
     }
@@ -947,8 +945,33 @@ impl ConversationCheckpointStore {
             depth: pending.depth,
             prefix_key: pending.prefix_key,
             tier: Tier::Ssd,
-            payload: Arc::from(payload),
+            payload,
         })
+    }
+
+    pub fn execute_ssd_read_into(
+        pending: &PendingSsdRead,
+        buffer: &mut [u8],
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, SessionCacheError> {
+        let dst = buffer.get_mut(..pending.expected_len).ok_or_else(|| {
+            SessionCacheError::InvalidInput("checkpoint destination too small".into())
+        })?;
+        let result = (|| {
+            if cancelled() {
+                return Ok(false);
+            }
+            let mut file = File::open(&pending.path)?;
+            let file_len = file.metadata()?.len();
+            read_checkpoint_into(
+                &mut file, file_len, &pending.path, (&pending.id, &pending.prefix_key),
+                (pending.expected_len, pending.now), |_| &mut *dst, cancelled,
+            )
+        })();
+        if !matches!(result, Ok(true)) {
+            dst.zeroize();
+        }
+        result
     }
 
     pub fn lookup_deepest(
@@ -1010,13 +1033,13 @@ impl ConversationCheckpointStore {
         let (payload, tier) = match &entry.residence {
             Residence::Ram(bytes) => (Arc::clone(bytes), Tier::HostRam),
             Residence::Ssd { path, len } => (
-                Arc::from(read_checkpoint_file(
+                read_checkpoint_file(
                     path,
                     id,
                     &entry.prefix_key,
                     *len,
                     now,
-                )?),
+                )?,
                 Tier::Ssd,
             ),
         };
@@ -1583,17 +1606,54 @@ fn read_checkpoint_file(
     prefix_key: &Key256,
     expected_len: usize,
     now: SystemTime,
-) -> Result<Vec<u8>, SessionCacheError> {
+) -> Result<Arc<[u8]>, SessionCacheError> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    read_checkpoint(&mut file, file_len, path, id, prefix_key, expected_len, now)
+}
+
+fn read_checkpoint(
+    file: &mut impl Read,
+    file_len: u64,
+    path: &Path,
+    id: &Key256,
+    prefix_key: &Key256,
+    expected_len: usize,
+    now: SystemTime,
+) -> Result<Arc<[u8]>, SessionCacheError> {
+    let mut owned: Option<Arc<[u8]>> = None;
+    read_checkpoint_into(file, file_len, path, (id, prefix_key), (expected_len, now), |n| {
+        Arc::get_mut(owned.insert(std::iter::repeat_n(0u8, n).collect())).expect("new checkpoint buffer")
+    }, || false)?;
+    Ok(owned.expect("read checkpoint payload"))
+}
+
+fn read_checkpoint_into<'a>(
+    file: &mut impl Read,
+    file_len: u64,
+    path: &Path,
+    (id, prefix_key): (&Key256, &Key256),
+    (expected_len, now): (usize, SystemTime),
+    destination: impl FnOnce(usize) -> &'a mut [u8],
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<bool, SessionCacheError> {
     let corrupt = |reason: &str| SessionCacheError::CorruptedCheckpoint {
         path: path.to_path_buf(),
         reason: reason.to_owned(),
     };
-    let mut raw = Vec::with_capacity(CHECKPOINT_FILE_HEADER_BYTES + expected_len);
-    File::open(path)?.read_to_end(&mut raw)?;
-    if raw.len() != CHECKPOINT_FILE_HEADER_BYTES + expected_len {
+    let total = expected_len.checked_add(CHECKPOINT_FILE_HEADER_BYTES);
+    if total.is_none_or(|n| n > isize::MAX as usize || n as u64 != file_len) {
         return Err(corrupt("unexpected file length"));
     }
-    let (header, payload) = raw.split_at(CHECKPOINT_FILE_HEADER_BYTES);
+    let read_error = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            corrupt("unexpected file length")
+        } else {
+            SessionCacheError::Io(err)
+        }
+    };
+    let mut header = [0u8; CHECKPOINT_FILE_HEADER_BYTES];
+    file.read_exact(&mut header).map_err(read_error)?;
     if header[0..8] != CHECKPOINT_FILE_MAGIC {
         return Err(corrupt("bad magic"));
     }
@@ -1610,8 +1670,25 @@ fn read_checkpoint_file(
     if unix_millis(now) >= expires_ms {
         return Err(corrupt("expired"));
     }
+    const BLOCK_BYTES: usize = 4 * 1024 * 1024;
+    let payload = destination(expected_len);
+    for block in payload.chunks_mut(BLOCK_BYTES) {
+        file.read_exact(block).map_err(read_error)?;
+        if cancelled() {
+            return Ok(false);
+        }
+    }
+    match file.read_exact(&mut [0]) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(e.into()),
+        Ok(()) => return Err(corrupt("unexpected file length")),
+    }
     let stored_crc = u32::from_le_bytes(header[24..28].try_into().unwrap());
-    let actual_crc = crc32c(payload);
+    let actual_crc = if payload.len() >= BLOCK_BYTES {
+        crate::state_snapshot::crc32c_parallel(payload)
+    } else {
+        crc32c(payload)
+    };
     if stored_crc != actual_crc {
         return Err(corrupt("payload CRC32C mismatch"));
     }
@@ -1619,7 +1696,7 @@ fn read_checkpoint_file(
     if header[28..60] != expected_aad {
         return Err(corrupt("authenticated prefix AAD tag mismatch"));
     }
-    Ok(payload.to_vec())
+    Ok(!cancelled())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2041,6 +2118,52 @@ mod tests {
             assert_eq!(keys[i], Some(truncated.key().unwrap()), "depth={depth}");
         }
         assert_eq!(keys[5], None);
+    }
+
+    #[test]
+    fn prefix_token_records_and_digests_match_the_legacy_byte_stream() {
+        let tokens: Vec<_> = (0..263i32).map(|i| i.wrapping_mul(-72_003_119)).collect();
+        let positions: Vec<_> = (0..263i32).map(|i| [i, 3 - i, i * 2]).collect();
+        let images = [(0, [0x11; 32]), (62, [0x22; 32]), (63, [0x33; 32]), (262, [0x44; 32])];
+        for mrope in [&positions[..], &[]] {
+            for hashes in [&images[..], &[]] {
+                let input = PrefixKeyInput {
+                    tenant_salt: b"key\0isolation",
+                    weights_fingerprint: 0x1234_5678_9abc_def0,
+                    token_ids: &tokens,
+                    image_hashes: hashes,
+                    mrope_positions: mrope,
+                };
+                let depths = [263, 62, 0, 264, 1, 63, 64, 63, 256, 262];
+                let keys = input.keys_at(&depths).unwrap();
+                for (depth, key) in depths.into_iter().zip(keys) {
+                    if depth > tokens.len() {
+                        assert!(key.is_none());
+                        continue;
+                    }
+                    let mut h = Sha256::new();
+                    h.update(b"perence.q4.prefix.v1\0");
+                    h.update(&(input.tenant_salt.len() as u64).to_le_bytes());
+                    h.update(input.tenant_salt);
+                    h.update(&input.weights_fingerprint.to_le_bytes());
+                    for (i, token) in tokens[..depth].iter().enumerate() {
+                        let image = hashes.iter().find(|(p, _)| *p == i);
+                        let mut record = token.to_le_bytes().to_vec();
+                        for p in mrope.get(i).copied().unwrap_or([i as i32; 3]) {
+                            record.extend_from_slice(&p.to_le_bytes());
+                        }
+                        record.push(u8::from(image.is_some()));
+                        assert_eq!(input.token_record(i, image.is_some()).as_slice(), record);
+                        h.update(&record);
+                        if let Some((_, hash)) = image {
+                            h.update(hash);
+                        }
+                    }
+                    h.update(&(depth as u64).to_le_bytes());
+                    assert_eq!(key, Some(Key256(h.finalize())));
+                }
+            }
+        }
     }
 
     #[test]
@@ -2766,6 +2889,164 @@ mod tests {
         assert_eq!(dir.files().len(), 2);
         assert!(cache.lookup_deepest("t", "r1", &p1, t(4)).unwrap().is_none());
         assert!(cache.lookup_deepest("t", "r4", &p4, t(4)).unwrap().is_some());
+    }
+
+    #[test]
+    fn checkpoint_file_rejects_impossible_lengths_before_allocating() {
+        let dir = TempDir::new("length");
+        let id = Key256([17; 32]);
+        let prefix = Key256([22; 32]);
+        let path = write_checkpoint_file(&dir.0, &id, 1, &prefix, t(10), b"session").unwrap();
+        for len in [6, 8, usize::MAX] {
+            assert!(matches!(
+                read_checkpoint_file(&path, &id, &prefix, len, t(1)),
+                Err(SessionCacheError::CorruptedCheckpoint { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn checkpoint_file_reads_into_the_returned_buffer_even_after_short_reads() {
+        struct PartialReader {
+            input: std::io::Cursor<Vec<u8>>,
+            payload_ptr: Option<usize>,
+        }
+        impl Read for PartialReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.input.position() == CHECKPOINT_FILE_HEADER_BYTES as u64
+                    && self.payload_ptr.is_none()
+                {
+                    self.payload_ptr = Some(buf.as_ptr() as usize);
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(5);
+                self.input.read(&mut buf[..n])
+            }
+        }
+        let dir = TempDir::new("partial");
+        let id = Key256([21; 32]);
+        let prefix = Key256([14; 32]);
+        let bytes: Vec<u8> = (0..16391).map(|n| n as u8).collect();
+        let path = write_checkpoint_file(&dir.0, &id, 4, &prefix, t(10), &bytes).unwrap();
+        let raw = fs::read(&path).unwrap();
+        let len = raw.len() as u64;
+        let mut reader = PartialReader {
+            input: std::io::Cursor::new(raw),
+            payload_ptr: None,
+        };
+        let payload: Arc<[u8]> =
+            read_checkpoint(&mut reader, len, &path, &id, &prefix, bytes.len(), t(1)).unwrap();
+        assert_eq!(&*payload, bytes.as_slice());
+        assert_eq!(reader.payload_ptr, Some(payload.as_ptr() as usize));
+        assert_eq!(Arc::strong_count(&payload), 1);
+    }
+
+    #[test]
+    fn checkpoint_file_rejects_truncation_growth_and_bad_header_or_body() {
+        let dir = TempDir::new("partial_failure");
+        let id = Key256([3; 32]);
+        let prefix = Key256([75; 32]);
+        let bytes = b"complete session";
+        let path = write_checkpoint_file(&dir.0, &id, 1, &prefix, t(10), bytes).unwrap();
+        let raw = fs::read(&path).unwrap();
+        let read = |mut data: &[u8], now| {
+            read_checkpoint(&mut data, raw.len() as u64, &path, &id, &prefix, bytes.len(), now)
+        };
+        for end in [0, CHECKPOINT_FILE_HEADER_BYTES - 1, raw.len() - 1] {
+            assert!(matches!(read(&raw[..end], t(1)), Err(SessionCacheError::CorruptedCheckpoint { .. })));
+        }
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert!(matches!(read(&extra, t(1)), Err(SessionCacheError::CorruptedCheckpoint { .. })));
+        for i in [0, 8, 16, 24, 28, raw.len() - 1] {
+            let mut altered = raw.clone();
+            altered[i] ^= 1;
+            assert!(matches!(read(&altered, t(1)), Err(SessionCacheError::CorruptedCheckpoint { .. })));
+        }
+        assert!(matches!(read(&raw, t(10)), Err(SessionCacheError::CorruptedCheckpoint { .. })));
+        assert_eq!(&*read(&raw, t(1)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn large_checkpoint_validation_reuses_the_destination_and_seals_failed_reads() {
+        let dir = TempDir::new("large-staged");
+        let id = Key256([3; 32]);
+        let prefix_key = Key256([9; 32]);
+        let n = 4 * 1024 * 1024 + 37;
+        let payload: Vec<u8> = (0..n).map(|i| (i * 37 + i / 19) as u8).collect();
+        let path = write_checkpoint_file(&dir.0, &id, 1, &prefix_key, t(10), &payload).unwrap();
+        let pending = PendingSsdRead {
+            id, path, expected_len: n, depth: 31, prefix_key, now: t(1),
+        };
+        let mut storage = vec![0xee; n + 7];
+        let addr = storage.as_ptr();
+        for cancel_at in [1, 2, 3, 4, usize::MAX] {
+            let mut checks = 0;
+            let ready = ConversationCheckpointStore::execute_ssd_read_into(&pending, &mut storage, || {
+                checks += 1;
+                checks == cancel_at
+            }).unwrap();
+            assert_eq!(ready, cancel_at == usize::MAX);
+            if ready {
+                assert_eq!(storage.as_ptr(), addr);
+                assert_eq!(&storage[..n], &payload);
+            } else {
+                assert!(storage[..n].iter().all(|&b| b == 0));
+            }
+            assert_eq!(&storage[n..], &[0xee; 7]);
+        }
+        let mut bad = fs::read(&pending.path).unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(&pending.path, bad).unwrap();
+        let read = |dst: &mut [u8]| ConversationCheckpointStore::execute_ssd_read_into(&pending, dst, || false);
+        assert!(matches!(read(&mut storage), Err(SessionCacheError::CorruptedCheckpoint { reason, .. })
+            if reason == "payload CRC32C mismatch"));
+        assert!(storage[..n].iter().all(|&b| b == 0));
+        fs::remove_file(&pending.path).unwrap();
+        assert!(matches!(read(&mut storage), Err(SessionCacheError::Io(_))));
+        assert_eq!(&storage[n..], &[0xee; 7]);
+    }
+
+    #[test]
+    fn staged_checkpoint_preserves_guards_and_rejects_every_untrusted_input() {
+        let dir = TempDir::new("staged");
+        let id = Key256([3; 32]);
+        let prefix_key = Key256([9; 32]);
+        let payload = b"session payload with odd byte count!";
+        let path = write_checkpoint_file(&dir.0, &id, 1, &prefix_key, t(10), payload).unwrap();
+        let raw = fs::read(&path).unwrap();
+        let mut pending = PendingSsdRead {
+            id, path, expected_len: payload.len(), depth: 31, prefix_key, now: t(1),
+        };
+        let read = |pending: &PendingSsdRead, dst: &mut [u8]| {
+            ConversationCheckpointStore::execute_ssd_read_into(pending, dst, || false)
+        };
+        let mut staging = vec![0xee; payload.len() + 9];
+        let n = payload.len();
+        assert!(read(&pending, &mut staging[..n - 1]).is_err());
+        assert!(staging.iter().all(|&b| b == 0xee));
+        read(&pending, &mut staging).unwrap();
+        assert_eq!(&staging[..n], payload);
+        assert_eq!(&staging[n..], &[0xee; 9]);
+        pending.now = t(10);
+        assert!(read(&pending, &mut staging).is_err());
+        pending.now = t(1);
+        pending.prefix_key = Key256([0; 32]);
+        assert!(read(&pending, &mut staging).is_err());
+        pending.prefix_key = prefix_key;
+        for index in [0, 16, 24, 28, raw.len() - 1, raw.len()] {
+            let mut data = raw.clone();
+            if index == raw.len() {
+                data.pop();
+            } else {
+                data[index] ^= 1;
+            }
+            fs::write(&pending.path, data).unwrap();
+            staging[..n].fill(0xcd);
+            assert!(read(&pending, &mut staging).is_err());
+            assert!(staging[..n].iter().all(|&b| b == 0));
+            assert_eq!(&staging[n..], &[0xee; 9]);
+        }
     }
 
     #[test]

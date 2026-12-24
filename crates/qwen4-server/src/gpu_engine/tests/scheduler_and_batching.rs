@@ -7,6 +7,300 @@ use qwen4_core::{HardwareProfile, KvCacheDType};
 use qwen4_weights::EngramCachePolicy;
 
 #[test]
+fn only_large_discrete_pro6000_passes_overlap_decode_graph_setup() {
+    let mut pro = HardwareProfile::rtx_pro_6000();
+    for rows in [0, 1, 4, 8, 11, 12, 16, 24, 124, 384] {
+        assert_eq!(overlap_decode_capture(&pro, rows), rows >= 12);
+        assert!(!overlap_decode_capture(&HardwareProfile::rtx_5090(), rows));
+    }
+    pro.unified_memory = true;
+    assert!(!overlap_decode_capture(&pro, 384));
+}
+
+#[test]
+fn recording_after_verify_does_not_reissue_gpu_work_on_failure_or_retry() {
+    use std::cell::Cell;
+
+    for failure in ["begin", "forward", "finish"] {
+        let recording = Cell::new(false);
+        let calls = Cell::new(0);
+        let queued = [13, 17, 19, 23];
+        let capture = |fail: &str| {
+            record_decode_stage(
+                || {
+                    assert!(recording.get());
+                    calls.set(calls.get() + 1);
+                    anyhow::ensure!(fail != "forward", "forward");
+                    Ok(queued)
+                },
+                || {
+                    anyhow::ensure!(fail != "begin", "begin");
+                    assert!(!recording.replace(true));
+                    Ok(())
+                },
+                || {
+                    assert!(recording.replace(false));
+                    anyhow::ensure!(fail != "finish", "finish");
+                    Ok(7)
+                },
+            )
+        };
+        assert_eq!(capture(failure).unwrap_err().to_string(), failure);
+        assert!(!recording.get());
+        assert_eq!(calls.get(), usize::from(failure != "begin"));
+        assert_eq!(capture("").unwrap(), (queued, 7));
+        assert!(!recording.get());
+        assert_eq!(calls.get(), 1 + usize::from(failure != "begin"));
+    }
+}
+
+#[test]
+fn first_decode_graph_capture_runs_the_real_stage_exactly_once() {
+    use std::cell::{Cell, RefCell};
+
+    for overlap in [false, true] {
+        for failure in ["", "begin", "record", "end", "dispatch"] {
+            let recording = Cell::new(false);
+            let calls = RefCell::new(Vec::new());
+            let call = |name| {
+                calls.borrow_mut().push(name);
+                anyhow::ensure!(failure != name, "{name}");
+                Ok(())
+            };
+            let result = capture_decode_stage(
+                overlap,
+                || {
+                    if recording.get() {
+                        call("record")?;
+                        Ok(13)
+                    } else {
+                        call("dispatch")?;
+                        Ok(17)
+                    }
+                },
+                || {
+                    call("begin")?;
+                    assert!(!recording.replace(true));
+                    Ok(())
+                },
+                || {
+                    assert!(recording.replace(false));
+                    call("end")?;
+                    Ok(19)
+                },
+                |graph| {
+                    assert_eq!(*graph, 19);
+                    call("dispatch")
+                },
+            );
+            assert!(!recording.get());
+            let mut expected = if failure == "begin" {
+                vec!["begin"]
+            } else {
+                vec!["begin", "record", "end"]
+            };
+            if overlap {
+                if failure == "dispatch" {
+                    expected.clear();
+                }
+                expected.insert(0, "dispatch");
+            } else {
+                expected.push("dispatch");
+            }
+            assert_eq!(*calls.borrow(), expected, "overlap={overlap}, failure={failure}");
+            if failure == "dispatch" {
+                assert_eq!(result.unwrap_err().to_string(), failure);
+                continue;
+            }
+            let (next, graph) = result.unwrap();
+            if failure.is_empty() {
+                assert_eq!(graph.unwrap(), 19);
+                assert_eq!(next, if overlap { 17 } else { 13 });
+            } else {
+                assert_eq!(graph.unwrap_err().to_string(), failure);
+                assert_eq!(next, 17);
+            }
+        }
+    }
+}
+
+#[test]
+fn dflash2_tap_tiles_gather_only_the_accepted_rows_in_order() {
+    let slots = (0..64).rev().collect::<Vec<_>>();
+    let base_pos = (0..64).map(|i| 1_010_000 + 73 * i).collect::<Vec<_>>();
+    let counts = (0..64).map(|i| i % 16 + 1).collect::<Vec<_>>();
+    let rows = concurrent_spec_ingest_rows(&slots, &base_pos, &counts, 16);
+    let ranges = concurrent_spec_tap_runs(&counts, 16);
+    let expected: Vec<_> = ranges.iter().flat_map(|&(src, _, n)| src..src + n).collect();
+    let bases = [0x4000_0000, 0x8000_0000, 0xa000_0000, 0xb000_0000];
+    for total in [0, 1, 255, 256, 257, rows.len()] {
+        let mut start = 0;
+        let mut calls = 0;
+        gather_dflash2_tap_tiles(&rows[..total], (1024, 64), bases, |plan, n| {
+            assert_eq!(std::mem::size_of_val(plan), 3104);
+            assert_eq!(plan.src, bases[0]);
+            assert_eq!(plan.dst, bases[1] + start as u64 * 20_480);
+            assert_eq!(plan.positions, bases[2] + start as u64 * 4);
+            assert_eq!(plan.slots, bases[3] + start as u64 * 4);
+            assert_eq!(n as usize, (total - start).min(256));
+            for &[src, position, slot] in &plan.rows[..n as usize] {
+                assert_eq!(src as usize, expected[start]);
+                assert_eq!(position, rows[start].ring_pos);
+                assert_eq!(slot, rows[start].ring_slot);
+                start += 1;
+            }
+            calls += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, total.div_ceil(256));
+        assert_eq!(start, total);
+    }
+}
+
+#[test]
+fn concurrent_pointer_tables_preserve_layer_stride_bank_order_and_zero_padding() {
+    fn compare<const N: usize>(capacity: usize, active: usize) {
+        let ptrs = |layer: usize, row: usize| {
+            std::array::from_fn::<u64, N, _>(|table| {
+                0x1020_0000_0000_0000
+                    | ((table as u64) << 32)
+                    | ((layer as u64) << 16)
+                    | ((capacity - row) as u64)
+            })
+        };
+        let tables = ConcurrentPointerTables::new(capacity, active, ptrs);
+        let bytes = tables.bytes();
+        for (table, &data) in bytes.iter().enumerate() {
+            let mut expected = vec![0u64; CONCURRENT_GDN_LAYERS * capacity];
+            for layer in 0..CONCURRENT_GDN_LAYERS {
+                for row in 0..active {
+                    expected[layer * capacity + row] = ptrs(layer, row)[table];
+                }
+            }
+            let prior: Vec<_> = expected.iter().flat_map(|p| p.to_le_bytes()).collect();
+            assert_eq!(data, prior);
+            if table > 0 {
+                assert_eq!(bytes[table - 1].as_ptr().wrapping_add(data.len()), data.as_ptr());
+            }
+        }
+    }
+    for (capacity, active) in [(1, 1), (4, 0), (8, 3), (32, 31), (64, 64)] {
+        compare::<2>(capacity, active);
+        compare::<4>(capacity, active);
+    }
+}
+
+#[test]
+fn short_prefill_scatter_frame_matches_the_physical_copy_plan_for_every_slice() {
+    let layers: [[u64; 8]; 10] = std::array::from_fn(|layer| {
+        std::array::from_fn(|plane| 0x2000_0000 + (8 * layer + plane) as u64 * 0x1000)
+    });
+    let lengths = [1, 16, 17, 39, 127, 255, 511, 512];
+    let slots: Vec<_> = lengths.iter().enumerate().map(|(i, _)| {
+        let pages: Vec<u32> = (0..32).rev().map(|page| i as u32 * 128 + page * 3).collect();
+        (63 - i, pages)
+    }).collect();
+    let base = 0x1000_0000;
+    let mut frame = vec![0xa5; 128 * 1024];
+    let (ptrs, descs) = short_prefill_scatter_frame(
+        &mut frame, base, layers.into_iter(), &slots, &lengths,
+    ).unwrap();
+    assert_eq!(ptrs, base);
+    assert_eq!(descs, base + 640);
+    for (i, layer) in layers.iter().enumerate() {
+        assert_eq!(&frame[64 * i..64 * (i + 1)], bytemuck::bytes_of(layer));
+    }
+    for (i, ((_, pages), &len)) in slots.iter().zip(&lengths).enumerate() {
+        let plan = expand_kv_copy_descs_16row(&kv_page_copy_plan(pages, len));
+        let start = 640 + 512 * i;
+        let end = start + plan.len() * 16;
+        assert_eq!(&frame[start..end], bytemuck::cast_slice::<_, u8>(&plan));
+        assert!(frame[end..start + 512].iter().all(|&b| b == 0xa5));
+    }
+    assert!(frame[640 + slots.len() * 512..].iter().all(|&b| b == 0xa5));
+}
+
+#[test]
+fn short_prefill_scatter_frame_rejects_missing_buffers_and_short_tables() {
+    let layers = [[0x2000_0000; 8]; 10];
+    let slots = [(1, vec![7, 33])];
+    let base = 0x1000_0000;
+    let mut frame = [0xa5; 1152];
+    for unmapped in [0, base + 1, u64::MAX - 15] {
+        assert!(short_prefill_scatter_frame(&mut frame, unmapped, layers.into_iter(), &slots, &[17]).is_none());
+    }
+    for lens in [&[][..], &[0], &[33], &[513]] {
+        assert!(short_prefill_scatter_frame(&mut frame, base, layers.into_iter(), &slots, lens).is_none());
+    }
+    assert!(short_prefill_scatter_frame(&mut frame[..1151], base, layers.into_iter(), &slots, &[17]).is_none());
+    assert!(short_prefill_scatter_frame(&mut frame, base, layers.into_iter().take(9), &slots, &[17]).is_none());
+    let mut missing = layers;
+    missing[9][7] = 0;
+    assert!(short_prefill_scatter_frame(&mut frame, base, missing.into_iter(), &slots, &[17]).is_none());
+}
+
+#[test]
+fn short_prefill_scatter_reusing_a_frame_never_writes_the_next_owners_pages() {
+    use qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
+    let mut scheduler = wave2c_scheduler(4, 128);
+    let layers = [[0x2000_0000; 8]; 10];
+    let mut frame = [0xa5; 640 + 2 * 512];
+    let admit = |scheduler: &mut ConcurrentScheduler, id, len| {
+        let slot = scheduler.admit_with_shared_prefix(id, Interactive, len, 8, None).unwrap().slot;
+        (slot, scheduler.slot_state(slot).unwrap().page_table.clone())
+    };
+    let old = [admit(&mut scheduler, 1, 512), admit(&mut scheduler, 2, 512)];
+    short_prefill_scatter_frame(&mut frame, 16, layers.into_iter(), &old, &[512, 512]).unwrap();
+    for (slot, _) in old {
+        scheduler.release(slot).unwrap();
+    }
+    let (_, protected) = admit(&mut scheduler, 3, 1024);
+    let fresh = [admit(&mut scheduler, 4, 17), admit(&mut scheduler, 5, 39)];
+    let lengths = [17usize, 39];
+    short_prefill_scatter_frame(&mut frame, 16, layers.into_iter(), &fresh, &lengths).unwrap();
+    let mut memory = [0x5au8; 128 * 16];
+    for (i, &len) in lengths.iter().enumerate() {
+        for page in 0..len.div_ceil(16) {
+            let offset = 640 + i * 512 + page * 16;
+            let [_, dst, n, _] = bytemuck::pod_read_unaligned::<[u32; 4]>(&frame[offset..offset + 16]);
+            memory[dst as usize..(dst + n) as usize].fill(i as u8);
+        }
+    }
+    for id in protected {
+        assert_eq!(&memory[id as usize * 16..(id as usize + 1) * 16], &[0x5a; 16]);
+    }
+    assert_eq!(memory.iter().filter(|&&b| b == 0).count(), 17);
+    assert_eq!(memory.iter().filter(|&&b| b == 1).count(), 39);
+}
+
+#[test]
+fn dflash2_tap_tiles_reject_invalid_late_rows_before_touching_the_ring() {
+    let valid = SpecIngestRow { tap_row: 511, ring_slot: 63, ring_pos: 1_010_111 };
+    let bases = [0x4000_0000, 0x8000_0000, 0xa000_0000, 0xb000_0000];
+    let never_launch = |_: &mut DFlash2TapGather, _: u32| panic!("invalid ingest reached the GPU");
+    let mut rows = [valid; 257];
+    for invalid in [
+        SpecIngestRow { tap_row: 512, ..valid },
+        SpecIngestRow { tap_row: usize::MAX, ..valid },
+        SpecIngestRow { ring_slot: 64, ..valid },
+        SpecIngestRow { ring_slot: -1, ..valid },
+        SpecIngestRow { ring_pos: -1, ..valid },
+    ] {
+        rows[256] = invalid;
+        assert!(gather_dflash2_tap_tiles(&rows, (512, 64), bases, never_launch).is_err());
+    }
+    rows.fill(SpecIngestRow { tap_row: 0, ..valid });
+    assert!(gather_dflash2_tap_tiles(&rows, (256, 64), bases, never_launch).is_err());
+    let mut calls = 0;
+    let result = gather_dflash2_tap_tiles(&rows, (512, 64), bases, |_, _| {
+        calls += 1;
+        anyhow::bail!("launch failed");
+    });
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+}
+
+#[test]
 fn v8_hc_inject_rmsnorm_2d_grid_scales_across_batch_and_exact_b_proj_selector() {
     for b in 1..=8 {
         assert_eq!(hc_inject_rmsnorm_grid(b), (4, b as u32, 1));
@@ -5168,6 +5462,7 @@ fn pr2_codex_async_prefill_completion_parks_before_preemptor_admission() {
         fn poll_dual_stream_bg_prefill(
             &mut self,
             _force_wait: bool,
+            _pending: Option<&PendingBgPrefill>,
         ) -> anyhow::Result<Option<usize>> {
             if self.bg_in_flight {
                 self.bg_in_flight = false;
@@ -5567,6 +5862,35 @@ fn wave4_4_prefill_mixed_ss_victory_tdd() {
 }
 
 #[test]
+fn pro6000_light_split_keeps_the_shared_tail_small_when_another_stream_is_busy() {
+    for readers in 1..=4 {
+        for remaining in [1024, 1410, 1792, 2047, 2048, 3057, 3199, 3361, 3745, 3823, 4095] {
+            let active = plan_green_ctx_chunk(188, false, readers, 16_384, remaining, 10_240);
+            assert!(active.use_dual_stream);
+            if remaining >= 2048 {
+                assert_eq!((active.prefill_sms, active.decode_sms), (96, 92));
+            }
+            assert_eq!(remaining - active.prefill_chunk_tokens, 64);
+        }
+    }
+    for cap in [1024, 2048, 4096, 10_240] {
+        for remaining in 1536..=8192 {
+            let plan = plan_green_ctx_chunk(188, false, 2, 16_384, remaining, cap);
+            assert!((512..=cap.min(4096)).contains(&plan.prefill_chunk_tokens));
+            let next = remaining - plan.prefill_chunk_tokens;
+            assert!(next == 64 || next >= 1024, "cap={cap}, remaining={remaining}, next={next}");
+        }
+    }
+    let plan = plan_green_ctx_chunk(188, false, 2, 8192, 4729, 10_240);
+    assert_eq!(plan.prefill_chunk_tokens, 3705);
+    assert_eq!(prefill_limit_for_decode_graph(3705, 4729, 2, 8, std::iter::empty()), 384);
+    assert_eq!(plan_green_ctx_chunk(188, false, 4, 3032, 3032, 8192).prefill_chunk_tokens, 2800);
+    assert_eq!(plan_green_ctx_chunk(188, false, 5, 8192, 3361, 8192).prefill_chunk_tokens, 1536);
+    assert_eq!(plan_green_ctx_chunk(48, true, 2, 8192, 3361, 8192).prefill_chunk_tokens, 2048);
+    assert_eq!(plan_green_ctx_chunk(170, false, 2, 8192, 3361, 8192).prefill_chunk_tokens, 2048);
+}
+
+#[test]
 fn rtx5090_avoids_stranding_a_large_final_prompt_chunk() {
     for length in [4097, 5119, 6401, 7128, 8191, 9215, 32769] {
         let mut left = length;
@@ -5632,6 +5956,143 @@ fn long_prompt_returns_burst_memory_before_prefill() {
     assert!(release_burst_reserve(128_000, 8192, true));
     assert!(!release_burst_reserve(2048, 256, true));
     assert!(!release_burst_reserve(256_231, 128, false));
+}
+
+#[test]
+fn checkpoint_tail_requires_a_warm_decode_partition_and_preserves_the_split() {
+    let log = Wave2cLogRef::default();
+    let mut job = wave2c_job(17, 4512, 16, None, None, &log);
+    job.ext.generic_prefix_cache_write = true;
+    job.ext.generic_prefix_cache_ttl_secs = Some(60);
+    let pro = HardwareProfile::rtx_pro_6000();
+    let plan = |job: &ConcurrentJob, active, start, end, cached: u32| {
+        checkpoint_tail_plan(&pro, job, active, start, end, None, |target, _| target == cached)
+    };
+    for active in 1..=4 {
+        for target in [96, 112] {
+            let p = plan(&job, active, 4448, Some(4507), target).unwrap();
+            assert!(p.use_dual_stream);
+            assert_eq!(p.prefill_sms, target);
+            assert_eq!(p.prefill_chunk_tokens, 59);
+            assert_eq!(4448 + p.prefill_chunk_tokens, 4507);
+        }
+    }
+    for (active, start, end, cached) in [
+        (0, 4448, Some(4507), 112),
+        (5, 4448, Some(4507), 112),
+        (2, 4448, Some(4507), 0),
+        (2, 4448, Some(4507), 128),
+        (2, 4448, None, 112),
+        (2, 0, Some(4507), 112),
+        (2, 3456, Some(4507), 112),
+        (2, 4448, Some(4512), 112),
+        (2, 4448, Some(4447), 112),
+        (2, 4448, Some(4448), 112),
+        (2, 4448, Some(4456), 112),
+    ] {
+        assert!(plan(&job, active, start, end, cached).is_none());
+    }
+    let static_split = |hw: &HardwareProfile, static_split| {
+        checkpoint_tail_plan(hw, &job, 2, 4448, Some(4507), static_split, |_, _| true)
+    };
+    assert!(static_split(&HardwareProfile::rtx_5090(), None).is_none());
+    assert!(static_split(&pro, Some(4464)).is_none());
+    let mut shared = HardwareProfile::rtx_pro_6000();
+    shared.unified_memory = true;
+    assert!(static_split(&shared, None).is_none());
+    let private = wave2c_job(3, 4512, 16, Some(crate::tool_routing::RequestPriority::Background), None, &log);
+    job.ext.contract = private.ext.contract;
+    assert!(plan(&job, 2, 4448, Some(4507), 112).is_none());
+    job.ext.contract = None;
+    job.ext.generic_prefix_cache_write = false;
+    assert!(plan(&job, 2, 4448, Some(4507), 112).is_none());
+    job.ext.generic_prefix_cache_write = true;
+    job.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(plan(&job, 2, 4448, Some(4507), 112).is_none());
+}
+
+#[test]
+fn checkpoint_tail_rejects_stale_and_cancelled_owners_before_copying() {
+    let log = Wave2cLogRef::default();
+    let pending = || PendingBgPrefill::from_single(
+        SingleYieldSlot { slot: 1, page_table: vec![4, 5, 6] },
+        wave2c_job(7, 2784, 16, None, None, &log),
+        2720,
+        0.0,
+    );
+    let mut bg = pending();
+    let ticket = (bg.job.job_id, Arc::clone(&bg.job.stop_flag));
+    let copies = std::cell::Cell::new(0);
+    let save = |owner: Option<&PendingBgPrefill>, state| -> anyhow::Result<()> {
+        if let Some(job) = checkpoint_tail_owner(owner, &ticket, state, 2720, 2779)? {
+            assert_eq!(job.job_id, 7);
+            copies.set(copies.get() + 1);
+        }
+        Ok(())
+    };
+    let valid = (1, 2720, 2784, Some(2779));
+    assert!(save(None, valid).is_err());
+    assert!(save(Some(&pending()), valid).is_err());
+    for stale in [
+        (0, 2720, 2784, Some(2779)),
+        (1, 2719, 2784, Some(2779)),
+        (1, 2720, 2785, Some(2779)),
+        (1, 2720, 2784, Some(2778)),
+        (1, 2720, 2784, None),
+    ] {
+        assert!(save(Some(&bg), stale).is_err());
+    }
+    bg.parked_in_slot = true;
+    assert!(save(Some(&bg), valid).is_err());
+    bg.parked_in_slot = false;
+    assert_eq!(copies.get(), 0);
+    save(Some(&bg), valid).unwrap();
+    bg.job.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    save(Some(&bg), valid).unwrap();
+    assert_eq!(copies.get(), 1);
+}
+
+#[test]
+fn checkpoint_tail_waits_for_the_submitting_stream_and_ingests_before_saving() {
+    let source = include_str!("../green_ctx_and_l2.rs");
+    let (launch, poll) = source.split_once("fn poll_dual_stream_bg_prefill_cuda(").unwrap();
+    let (poll, _) = poll.split_once("fn decode_concurrent_step_on_green_ctx(").unwrap();
+    let launch = launch.split_once("fn try_launch_dual_stream_bg_prefill_cuda(").unwrap().1;
+    let ordered = |mut body: &str, checks: &[&str]| {
+        for &check in checks {
+            body = body.split_once(check).unwrap_or_else(|| panic!("missing {check}")).1;
+        }
+    };
+    ordered(launch, &["self.dispatch_40_layers(", "prefill_done_event.record_on_raw(compute_stream)?", "rt.in_flight = Some("]);
+    ordered(poll, &[
+        "if !ready", "return Ok(None)", "rt.in_flight.take()",
+        "prefill_done_event.wait_on_raw_stream(primary_stream)?",
+        "checkpoint_tail_owner(", "self.dflash2_ingest_forward(",
+        "with_prefill_stop(", "save_bg_session_checkpoint(",
+    ]);
+    let prefill = include_str!("../prefill.rs");
+    let save = prefill.split_once("fn save_bg_session_checkpoint(").unwrap().1;
+    ordered(save, &["mrope_next_pos(", "self.save_session_state(", "self.next_rope_pos = full_rope_pos"]);
+}
+
+#[test]
+fn checkpoint_tail_rollback_drains_before_invalidating_and_rejects_late_cancellation() {
+    let source = include_str!("../green_ctx_and_l2.rs");
+    let (launch, poll) = source.split_once("fn poll_dual_stream_bg_prefill_cuda(").unwrap();
+    let (poll, _) = poll.split_once("fn decode_concurrent_step_on_green_ctx(").unwrap();
+    let launch = launch.split_once("fn try_launch_dual_stream_bg_prefill_cuda(").unwrap().1;
+    assert!(launch.split_once("match res {").unwrap().1.contains("self.rollback_checkpoint_tail("));
+    assert!(poll.split_once("if !ready").unwrap().0.contains("self.rollback_checkpoint_tail("));
+    let rollback = source.split_once("fn rollback_checkpoint_tail(").unwrap().1;
+    let rollback = rollback.split_once("\n        }").unwrap().0;
+    let drained = rollback.split_once("synchronize_raw_stream(").unwrap().1;
+    for cleared in ["rt.in_flight", "self.bg_prefill", "self.live_single_prefix", "self.vram_state_clean_key"] {
+        assert!(drained.contains(&format!("{cleared} = None;")));
+    }
+    let capture = include_str!("../prefix_and_caches.rs").split_once("fn save_session_state(").unwrap().1;
+    let capture = capture.split_once("self.capture_live_state_pinned_raw(").unwrap().1;
+    let capture = capture.split_once("dflash2_session_ring_write(").unwrap().0;
+    assert!(capture.contains("prefill_cancelled(self.single_stop.as_ref())"));
 }
 
 #[test]
@@ -5887,4 +6348,1296 @@ fn spec_reserve_ahead_does_not_evict_warm_shared_prefix() {
         sched.has_shared_prefix(77),
         "warm shared prefix 77 must remain pinned when only speculative lookahead lacks pages"
     );
+}
+
+#[test]
+fn scheduler_page_table_uploads_keep_padding_clean_and_retry_after_partial_failure() {
+    let mut shadow = Vec::new();
+    let mut device = [[u32::MAX; 8]; 64];
+    let mut apply = |tables: &[Vec<u32>], run: usize, fail: Option<usize>| {
+        let mut writes = Vec::new();
+        let uploaded = stage_decode_page_tables(
+            &mut shadow, tables.iter().map(Vec::as_slice), run, 999,
+            |row, offset, pages| {
+                device[row][offset..offset + pages.len()].copy_from_slice(pages);
+                writes.push((row, offset, pages.len()));
+                if fail == Some(row) {
+                    anyhow::bail!("upload interrupted");
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(uploaded.is_err(), fail.is_some());
+        if uploaded.is_ok() {
+            for (row, table) in tables.iter().enumerate() {
+                assert_eq!(&device[row][..table.len()], table);
+            }
+            assert!(device[tables.len()..run].iter().all(|row| row[0] == 999));
+        } else {
+            assert!(shadow.is_empty());
+        }
+        writes
+    };
+    for active in (9..=15).chain([33, 51, 63]) {
+        let run = concurrent_decode_graph_bucket(active, 8, 64).unwrap();
+        let mut tables: Vec<_> = (0..active as u32).map(|r| vec![r, 100 + r]).collect();
+        apply(&tables, run, None);
+        assert!(apply(&tables, run, None).is_empty());
+        tables[2].push(500);
+        assert_eq!(apply(&tables, run, None), [(2, 2, 1)]);
+        tables[0].clear();
+        tables[0].push(97);
+        tables[2][0] = 98;
+        apply(&tables, run, Some(2));
+        tables[0] = vec![0, 100];
+        tables[2] = vec![2, 102];
+        assert_eq!(apply(&tables, run, None).len(), run);
+    }
+}
+
+#[test]
+fn scheduler_never_pins_an_uncopied_or_cancelled_first_token() {
+    for auto in [false, true] {
+        for (tok0, cancelled, shared) in [(None, false, 0), (Some(77), true, 0), (Some(77), false, 32)] {
+            let mut sched = wave2c_scheduler(2, 4096);
+            let mut backend = ReviewSlotBackend::default();
+            let log = Wave2cLogRef::default();
+            let job = wave2c_job(1, 42, 1, None, None, &log);
+            let prefix = a3_auto_hint(Some("tenant"), None, &job.input.prompt_tokens[..32], 60);
+            let l1 = (!auto).then_some(L1PrefixHint { key: prefix.key, tokens: 32 });
+            let hint = auto.then_some(prefix);
+            let now = std::time::Instant::now();
+            let admit = |sched: &mut ConcurrentScheduler, request: &ConcurrentJob| {
+                admit_with_prefix_hints(sched, request, l1, hint.as_ref(), now).unwrap()
+            };
+            let slot = admit(&mut sched, &job).slot;
+            job.stop_flag.store(cancelled, std::sync::atomic::Ordering::Relaxed);
+            let mut live = std::collections::BTreeMap::new();
+            let out = SlotPrefillOutcome { tok0, summary: GenerateSummary::default(), rope_pos: 42 };
+            assert_eq!(out.can_handoff(&job), shared > 0);
+            finalize_admitted_slot(&mut backend, &mut sched, &mut live, (slot, l1, hint.clone()), job, out);
+            assert!(live.is_empty());
+            assert_eq!(wave2c_done(&log, 1).completion_tokens, usize::from(shared > 0));
+            let next = wave2c_job(2, 42, 1, None, None, &log);
+            let second = admit(&mut sched, &next);
+            assert_eq!(second.shared_rows, shared, "auto={auto} token={tok0:?} cancelled={cancelled}");
+            sched.release(second.slot).unwrap();
+            assert_eq!(sched.free_kv_pages(), 4096 - shared / 16);
+        }
+    }
+}
+
+#[test]
+fn scheduler_disconnect_excludes_finished_reader_before_decode() {
+    let log = Wave2cLogRef::default();
+    let mut backend = Wave2cBackend::new();
+    let mut sched = wave2c_scheduler(2, 16);
+    let mut first = wave2c_job(1, 32, 6, None, None, &log);
+    let flag = first.stop_flag.clone();
+    let mut emit = first.on_token;
+    first.on_token = Box::new(move |tok, text| {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        emit(tok, text)
+    });
+    let second = wave2c_job(2, 32, 3, None, None, &log);
+    run_concurrent_batch_with(&mut backend, Some(&mut sched), vec![first, second], || None);
+    let stopped = wave2c_done(&log, 1);
+    assert_eq!(stopped.finish_reason, "stop");
+    assert_eq!(stopped.completion_tokens, 1);
+    assert_eq!(stopped.decode_stats.decode_rounds, 0);
+    assert!(backend.ticks.iter().flatten().all(|(_, tok, _, _)| *tok >= 2000));
+    assert_eq!(wave2c_tokens(&log, 2), [2000, 2001, 2002]);
+    assert_eq!(sched.free_kv_pages(), 16);
+}
+
+#[test]
+fn scheduler_disconnect_does_not_park_cancelled_prefill_or_for_cancelled_arrival() {
+    use crate::tool_routing::RequestPriority::Background;
+    for stop_prefill in [true, false] {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend::default();
+        let mut sched = wave2c_scheduler(2, 512);
+        let first = wave2c_job(1, 4096, 1, Some(Background), None, &log);
+        let second = wave2c_job(2, 32, 1, None, None, &log);
+        let flag = if stop_prefill { &first } else { &second }.stop_flag.clone();
+        let mut next = Some(second);
+        let mut polls = 0;
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), vec![first], || {
+            polls += 1;
+            if polls == 3 {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                next.take()
+            } else {
+                None
+            }
+        });
+        assert_eq!(sched.chunked_prefill_preemptions(), 0, "{:?}", backend.work);
+        assert_eq!(wave2c_done(&log, 1).completion_tokens, usize::from(!stop_prefill));
+        assert_eq!(wave2c_done(&log, 2).completion_tokens, usize::from(stop_prefill));
+        assert_eq!(sched.free_kv_pages(), 512);
+    }
+}
+
+#[test]
+fn scheduler_oversized_prompt_publishes_idle_before_fallback_and_skips_late_cancellation() {
+    use crate::tool_routing::RequestPriority::Background;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Oversized {
+        publications: RefCell<Vec<(usize, usize, usize)>>,
+        served: Vec<u64>,
+        stop_on_lookup: usize,
+    }
+
+    impl ConcurrentSlotBackend for Oversized {
+        fn max_seq_len(&self) -> usize {
+            8192
+        }
+        fn serve_single(&mut self, job: ConcurrentJob) {
+            assert_eq!(&*self.publications.borrow(), &[(0, 0, 64)]);
+            assert!(!job.is_cancelled());
+            self.served.push(job.job_id);
+            (job.on_done)(Ok(GenerateSummary::default()));
+        }
+        fn l1_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<L1PrefixHint> {
+            if self.stop_on_lookup > 0 {
+                self.stop_on_lookup -= 1;
+                if self.stop_on_lookup == 0 {
+                    job.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            None
+        }
+        fn supports_chunked_bg_prefill(&self, _: &ConcurrentJob) -> bool {
+            true
+        }
+        fn publish_loop_shm_state(&self, active: usize, used: usize, total: usize) {
+            self.publications.borrow_mut().push((active, used, total));
+        }
+        fn prefill_slot(
+            &mut self, _: usize, _: &[u32], _: usize, _: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            unreachable!()
+        }
+        fn decode_step(&mut self, _: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            unreachable!()
+        }
+        fn token_text(&mut self, _: usize, _: i32) -> String {
+            unreachable!()
+        }
+        fn release_slot(&mut self, _: usize) {
+            unreachable!()
+        }
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            (None, None)
+        }
+        fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+    }
+
+    for priority in [None, Some(Background)] {
+        for (prompt_len, stop_on_lookup) in [(2048, 0), (2048, 1), (512, 2)] {
+            let log = Wave2cLogRef::default();
+            let mut backend = Oversized { stop_on_lookup, ..Default::default() };
+            let mut sched = wave2c_scheduler(2, 64);
+            let job = wave2c_job(1, prompt_len, 1, priority, None, &log);
+            let other = wave2c_job(2, 16, 1, None, None, &log);
+            other.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut polls = 0;
+            run_concurrent_batch_with(&mut backend, Some(&mut sched), vec![job, other], || {
+                polls += 1;
+                assert!(polls < 6, "slot cannot become available without active work");
+                None
+            });
+            assert_eq!(backend.served.len(), usize::from(stop_on_lookup == 0));
+            if stop_on_lookup != 0 {
+                assert_eq!(wave2c_done(&log, 1).completion_tokens, 0);
+            }
+            assert_eq!(log.lock().unwrap().done.len(), 2);
+            assert_eq!(sched.free_kv_pages(), 64);
+            assert_eq!(backend.publications.borrow().last(), Some(&(0, 0, 64)));
+        }
+    }
+}
+
+#[test]
+fn scheduler_decode_retains_one_prompt_and_releases_prefill_positions() {
+    for resumed in [false, true] {
+        let log = Wave2cLogRef::default();
+        let job = wave2c_job(1, 65_536, 32, None, None, &log);
+        let expected = job.input.prompt_tokens.clone();
+        let summary = GenerateSummary::default();
+        let slot = if resumed {
+            LiveConcurrentSlot::resumed(job, vec![12, 13], 65_537, summary, (None, None))
+        } else {
+            LiveConcurrentSlot::admitted(job, 65_536, summary, (None, None))
+        };
+        assert_eq!(&slot.history[..expected.len()], expected.as_slice());
+        assert_eq!(&slot.history[expected.len()..], slot.generated);
+        assert_eq!(slot.job.input.prompt_tokens.capacity(), 0);
+        assert_eq!(slot.job.input.pos_t.capacity(), 0);
+        assert_eq!(slot.job.input.pos_h.capacity(), 0);
+        assert_eq!(slot.job.input.pos_w.capacity(), 0);
+        assert!(slot.history.capacity() >= expected.len() + 32);
+        assert!(slot.history.capacity() < expected.len() * 2);
+    }
+}
+
+#[test]
+fn scheduler_disconnect_during_another_admission_stops_before_the_next_decode() {
+    for remaining in [1, 3] {
+        let log = Wave2cLogRef::default();
+        let mut backend = Wave2cBackend::new();
+        let mut sched = wave2c_scheduler(2, 16);
+        let first = wave2c_job(1, 32, 20, None, None, &log);
+        let stop = first.stop_flag.clone();
+        let mut second = wave2c_job(2, 32, remaining, None, None, &log);
+        let mut emit = second.on_token;
+        second.on_token = Box::new(move |tok, text| {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            emit(tok, text)
+        });
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), vec![first, second], || None);
+        assert_eq!(wave2c_tokens(&log, 1), [1000, 1001]);
+        assert!(backend.ticks.iter().skip(1).flatten().all(|(_, tok, _, _)| *tok >= 2000));
+        assert_eq!(wave2c_done(&log, 1).decode_stats.decode_rounds, 1);
+        assert_eq!(wave2c_done(&log, 2).completion_tokens, remaining);
+        assert_eq!(sched.free_kv_pages(), 16);
+    }
+}
+
+#[test]
+fn scheduler_disconnect_during_poll_never_reaches_speculation() {
+    let log = Wave2cLogRef::default();
+    let mut backend = W7MixedBackend::new(2);
+    let mut sched = wave2c_scheduler(4, 512);
+    let first = wave2c_job(1, 16, 20, None, None, &log);
+    let second = wave2c_job(2, 16, 20, None, None, &log);
+    let stop = first.stop_flag.clone();
+    let mut polls = 0;
+    run_concurrent_batch_with(&mut backend, Some(&mut sched), vec![first, second], || {
+        polls += 1;
+        if polls == 2 {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    });
+    let stopped = wave2c_done(&log, 1);
+    assert_eq!(stopped.finish_reason, "stop");
+    assert_eq!(stopped.completion_tokens, 3);
+    assert_eq!(stopped.decode_stats.decode_rounds, 1);
+    assert_eq!(wave2c_done(&log, 2).completion_tokens, 20);
+    assert_eq!(sched.free_kv_pages(), 512);
+}
+
+#[test]
+fn scheduler_disconnect_reaches_every_independent_prompt() {
+    let server = include_str!("../../live_server.rs");
+    let (serve, _) = server.split_once("async fn handle_connection(").unwrap();
+    let (_, serve) = serve.split_once("fn process_generate_job(").unwrap();
+    assert!(serve.contains("with_prefill_stop(&job.stop_flag"));
+    let launch = include_str!("../green_ctx_and_l2.rs").split_once("fn try_launch_dual_stream_bg_prefill_cuda(")
+        .unwrap().1.split_once("self.dispatch_40_layers(").unwrap().0;
+    let restored = launch.split_once("with_prefill_stop(&job.stop_flag").unwrap().1;
+    assert!(restored.contains("if job.is_cancelled()"));
+    for src in [include_str!("../decode_single.rs"), include_str!("../prefill.rs")] {
+        let selection = src.split_once("self.lookup_session_state(").unwrap().1
+            .split_once("let source = select_prefix_source(").unwrap().0;
+        assert!(selection.contains("prefill_cancelled(self.single_stop.as_ref())"));
+    }
+    let (_, methods) = include_str!("../scheduler.rs")
+        .split_once("impl ConcurrentSlotBackend for EngineSlotBackend")
+        .unwrap();
+    for (start, end) in [
+        ("fn prefill_slot(", "fn supports_batched_short_prefill("),
+        ("fn step_bg_prefill_chunk(", "fn park_bg_prefill_to_slot("),
+    ] {
+        let (_, body) = methods.split_once(start).unwrap();
+        let (body, _) = body.split_once(end).unwrap();
+        assert!(body.contains("with_prefill_stop(&job.stop_flag"), "{start}");
+    }
+}
+
+#[test]
+fn scheduler_interactive_prompts_chunk_when_pro6000_partition_is_unavailable() {
+    assert!(chunk_interactive_for_hw(&HardwareProfile::rtx_pro_6000(), false));
+    assert!(chunk_interactive_for_hw(&HardwareProfile::rtx_pro_6000(), true));
+    assert!(chunk_interactive_for_hw(&HardwareProfile::rtx_5090(), true));
+    assert!(!chunk_interactive_for_hw(&HardwareProfile::rtx_5090(), false));
+}
+
+#[test]
+fn scheduler_invalid_mixed_rows_retire_the_whole_launch_without_a_retry() {
+    struct Malformed {
+        returned_error: bool,
+        calls: usize,
+        released: Vec<usize>,
+    }
+
+    impl ConcurrentSlotBackend for Malformed {
+        fn max_seq_len(&self) -> usize {
+            1024
+        }
+
+        fn serve_single(&mut self, _: ConcurrentJob) {
+            panic!("no solo fallback after a mixed kernel has started");
+        }
+
+        fn supports_mixed_prefill_decode(&self) -> bool {
+            true
+        }
+
+        fn prefill_slot(
+            &mut self,
+            _: usize,
+            _: &[u32],
+            _: usize,
+            job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            Ok(SlotPrefillOutcome {
+                tok0: Some(100),
+                rope_pos: job.input.prompt_tokens.len() as i32,
+                summary: GenerateSummary::default(),
+            })
+        }
+
+        fn step_mixed_short_prefill_decode(
+            &mut self,
+            _: &[(usize, Vec<u32>)],
+            _: &mut [ConcurrentJob],
+            _: &[DecodeRow<'_>],
+        ) -> Option<anyhow::Result<(Vec<i32>, Vec<SlotPrefillOutcome>)>> {
+            self.calls += 1;
+            Some(if self.returned_error {
+                Err(anyhow::anyhow!("failed after updating recurrent state"))
+            } else {
+                Ok((Vec::new(), Vec::new()))
+            })
+        }
+
+        fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            Ok(vec![101; rows.len()])
+        }
+
+        fn token_text(&mut self, _: usize, _: i32) -> String {
+            String::new()
+        }
+
+        fn release_slot(&mut self, slot: usize) {
+            self.released.push(slot);
+        }
+
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            (None, None)
+        }
+
+        fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+    }
+
+    for returned_error in [true, false] {
+        let log = Wave2cLogRef::default();
+        let mut backend = Malformed { returned_error, calls: 0, released: Vec::new() };
+        let mut sched = wave2c_scheduler(2, 16);
+        let jobs = (1..=2).map(|id| wave2c_job(id, 16, 4, None, None, &log)).collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+        let log = log.lock().unwrap();
+        assert_eq!(log.done.len(), 2);
+        assert!(log.done.iter().all(|(_, res)| res.is_err()));
+        assert_eq!(backend.calls, 1);
+        backend.released.sort_unstable();
+        assert_eq!(backend.released, [0, 1]);
+        assert_eq!(sched.free_kv_pages(), 16);
+        assert_eq!(log.tokens.len(), 2);
+    }
+}
+
+mod private_batches {
+    use super::*;
+
+    struct PrivateBatch {
+        inner: Wave2cBackend,
+        batches: Vec<Vec<u64>>,
+        solo: Vec<u64>,
+        scrubbed: Vec<usize>,
+        globals: usize,
+        mixed: usize,
+        cancel_in_launch: Option<u64>,
+        cancel_on_fallback: Option<u64>,
+        withdrawn: usize,
+    }
+
+    impl ConcurrentSlotBackend for PrivateBatch {
+        fn max_seq_len(&self) -> usize {
+            4096
+        }
+
+        fn serve_single(&mut self, _: ConcurrentJob) {
+            panic!("private slots fit the configured pool");
+        }
+
+        fn supports_batched_short_prefill(&self) -> bool {
+            true
+        }
+
+        fn supports_mixed_prefill_decode(&self) -> bool {
+            true
+        }
+
+        fn supports_private_short_prefill(&self) -> bool {
+            true
+        }
+
+        fn prefill_slot(
+            &mut self,
+            slot: usize,
+            pages: &[u32],
+            shared: usize,
+            job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            self.solo.push(job.job_id);
+            self.inner.prefill_slot(slot, pages, shared, job)
+        }
+
+        fn prefill_slots_batched(
+            &mut self,
+            slots: &[(usize, Vec<u32>)],
+            jobs: &mut [ConcurrentJob],
+        ) -> Option<anyhow::Result<Vec<SlotPrefillOutcome>>> {
+            let mut seen = HashSet::new();
+            assert!(slots.iter().flat_map(|(_, pages)| pages).all(|page| seen.insert(*page)));
+            assert!(jobs.iter().all(|job| t3a_job_zdr(job) && job.ext.blind_cache_key.is_none()));
+            assert!(jobs.iter().all(|job| !job.is_cancelled()), "a cancelled job reached a fresh launch");
+            self.batches.push(jobs.iter().map(|job| job.job_id).collect());
+            for job in jobs.iter() {
+                if Some(job.job_id) == self.cancel_in_launch {
+                    job.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Some(slots.iter().zip(jobs).map(|((slot, pt), job)| {
+                self.inner.prefill_slot(*slot, pt, 0, job)
+            }).collect())
+        }
+
+        fn step_mixed_short_prefill_decode(
+            &mut self,
+            slots: &[(usize, Vec<u32>)],
+            jobs: &mut [ConcurrentJob],
+            rows: &[DecodeRow<'_>],
+        ) -> Option<anyhow::Result<(Vec<i32>, Vec<SlotPrefillOutcome>)>> {
+            let total = rows.len() + jobs.iter().map(|j| j.input.prompt_tokens.len()).sum::<usize>();
+            assert!(total <= 1024);
+            self.mixed += 1;
+            if let Some(cancel) = self.cancel_on_fallback.take() {
+                let target = jobs.iter().find(|job| job.job_id == cancel).unwrap();
+                target.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            let decode = self.inner.decode_step(rows).unwrap();
+            self.prefill_slots_batched(slots, jobs).map(|r| r.map(|outs| (decode, outs)))
+        }
+
+        fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            self.inner.decode_step(rows)
+        }
+
+        fn token_text(&mut self, slot: usize, token: i32) -> String {
+            self.inner.token_text(slot, token)
+        }
+
+        fn scrub_released_slot(&mut self, slot: usize, pages: &[u32], zdr: bool) {
+            assert!(zdr);
+            assert!(!pages.is_empty());
+            self.scrubbed.push(slot);
+        }
+
+        fn scrub_single_stream(&mut self) {
+            self.globals += 1;
+        }
+
+        fn release_slot(&mut self, slot: usize) {
+            assert_eq!(self.scrubbed.last(), Some(&slot));
+            if self.inner.slot_job.contains_key(&slot) {
+                self.inner.release_slot(slot);
+            } else {
+                self.withdrawn += 1;
+            }
+        }
+
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            (None, None)
+        }
+
+        fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, zdr: bool) {
+            assert!(zdr);
+        }
+    }
+
+    fn backend() -> PrivateBatch {
+        PrivateBatch {
+            inner: Wave2cBackend::new(),
+            batches: Vec::new(),
+            solo: Vec::new(),
+            scrubbed: Vec::new(),
+            globals: 0,
+            mixed: 0,
+            cancel_in_launch: None,
+            cancel_on_fallback: None,
+            withdrawn: 0,
+        }
+    }
+
+    fn private_job(id: u64, len: usize, log: &Wave2cLogRef) -> ConcurrentJob {
+        let mut job = wave2c_job(id, len, 12, None, None, log);
+        let mut contract = wave2a_contract(None, None, true, 0);
+        contract.priority = crate::tool_routing::RequestPriority::Interactive;
+        contract.tool = crate::tool_routing::ToolId::new("generic");
+        job.ext.contract = Some(contract);
+        job.input.prompt_tokens[0] = id as i32;
+        job
+    }
+
+    #[test]
+    fn scheduler_private_text_batches_use_disjoint_slots_and_scrub_every_exit() {
+        let mut backend = backend();
+        let mut sched = wave2c_scheduler(16, 1024);
+        let log = Wave2cLogRef::default();
+        let jobs = (1..=12).map(|id| {
+            let mut job = private_job(id, 180 + id as usize, &log);
+            if id == 12 {
+                job.input.tool_hint = Some(crate::tool_routing::RequestToolHint::new(
+                    crate::tool_routing::ToolId::new("calendar"), "2",
+                ));
+            }
+            job
+        }).collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+        assert_eq!(backend.solo, [12]);
+        assert!(backend.mixed > 0);
+        assert_eq!(
+            backend.batches.iter().flatten().copied().collect::<Vec<_>>(),
+            (1..=11).collect::<Vec<_>>()
+        );
+        assert_eq!(backend.globals, backend.batches.len() + backend.solo.len());
+        assert_eq!(backend.scrubbed.len(), 12);
+        assert_eq!(sched.free_kv_pages(), 1024);
+        for id in 1..=12 {
+            assert_eq!(wave2c_done(&log, id).completion_tokens, 12);
+            let expected: Vec<i32> = (0..12).map(|i| id as i32 * 1000 + i).collect();
+            assert_eq!(wave2c_tokens(&log, id), expected);
+        }
+    }
+
+    #[test]
+    fn private_prefill_preserves_active_budget_at_peak_queue_depth() {
+        let mut backend = backend();
+        let plan = SlotCapacityPlan { slots: 16, kv_pages: 2048, kv_bytes: 0, ssm_slot_bytes: 0, ssm_bytes: 0 };
+        let mut sched = ConcurrentScheduler::new(&plan, KvCacheDType::FP8E4M3, 2048).unwrap();
+        let log = Wave2cLogRef::default();
+        let jobs = (1..=16).map(|id| private_job(id, 490, &log)).collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+        assert!(backend.mixed > 0);
+        assert_eq!(backend.scrubbed.len(), 16);
+        assert_eq!(sched.free_kv_pages(), 2048);
+        for id in 1..=16 {
+            assert_eq!(wave2c_done(&log, id).completion_tokens, 12);
+        }
+    }
+
+    #[test]
+    fn private_prefill_fills_the_active_budget_during_a_short_burst() {
+        let mut backend = backend();
+        let mut sched = wave2c_scheduler(16, 1024);
+        let log = Wave2cLogRef::default();
+        let lengths = [305, 255, 221, 201, 350, 334, 320, 284, 307, 400, 248, 227, 250, 235, 310, 259];
+        let jobs = lengths.into_iter().enumerate()
+            .map(|(i, len)| private_job(i as u64 + 1, len, &log))
+            .collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+        assert!(backend.batches.len() <= 6, "{:?}", backend.batches);
+        assert!(backend.solo.is_empty());
+        assert_eq!(backend.scrubbed.len(), 16);
+        assert_eq!(backend.globals, backend.batches.len());
+        assert_eq!(sched.free_kv_pages(), 1024);
+        for id in 1..=16 {
+            assert_eq!(wave2c_done(&log, id).completion_tokens, 12);
+        }
+    }
+
+    #[test]
+    fn private_prefill_cancellation_obeys_the_launch_boundary() {
+        for withdraw in [true, false] {
+            let mut backend = backend();
+            let mut sched = wave2c_scheduler(16, 1024);
+            let log = Wave2cLogRef::default();
+            let jobs = (1..=12).map(|id| private_job(id, 130, &log)).collect();
+            if withdraw {
+                backend.cancel_on_fallback = Some(9);
+            } else {
+                backend.cancel_in_launch = Some(9);
+            }
+            run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+            assert_eq!(backend.withdrawn > 0, withdraw);
+            assert_eq!(backend.batches.iter().flatten().any(|&id| id == 9), !withdraw);
+            assert!(wave2c_tokens(&log, 9).is_empty());
+            assert_eq!(wave2c_done(&log, 9).finish_reason, "stop");
+            assert_eq!(backend.globals, backend.batches.len());
+            assert_eq!(backend.scrubbed.len(), backend.withdrawn + 12 - usize::from(withdraw));
+            assert_eq!(sched.free_kv_pages(), 1024);
+            for id in (1..=12).filter(|&id| id != 9) {
+                assert_eq!(wave2c_done(&log, id).completion_tokens, 12);
+            }
+        }
+    }
+}
+
+#[test]
+fn scheduler_short_arrival_can_interrupt_warm_single_prefill_without_replay() {
+    struct Arrival {
+        inner: Wave2cBackend,
+        events: Vec<(&'static str, usize)>,
+        cancel_on_park: Option<Arc<std::sync::atomic::AtomicBool>>,
+        resident: bool,
+        global_wipes: usize,
+    }
+
+    impl ConcurrentSlotBackend for Arrival {
+        fn max_seq_len(&self) -> usize {
+            self.inner.max_seq_len()
+        }
+
+        fn serve_single(&mut self, job: ConcurrentJob) {
+            self.inner.serve_single(job);
+        }
+
+        fn serve_single_preemptible(
+            &mut self,
+            job: ConcurrentJob,
+            gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
+        ) -> SingleServeOutcome {
+            if job.job_id == 1 {
+                self.events.push(("solo", 1024));
+                if let Some(res) = gate(0) {
+                    self.events.push(("yield", 1024));
+                    return SingleServeOutcome::Prefilling(PendingBgPrefill::from_single(
+                        res, job, 1024, 0.0,
+                    ));
+                }
+            }
+            self.serve_single(job);
+            SingleServeOutcome::Finished
+        }
+
+        fn chunk_interactive_prompts(&self) -> bool {
+            true
+        }
+
+        fn supports_chunked_bg_prefill(&self, _: &ConcurrentJob) -> bool {
+            true
+        }
+
+        fn supports_private_short_prefill(&self) -> bool {
+            self.resident
+        }
+
+        fn prefill_slots_batched(
+            &mut self,
+            slots: &[(usize, Vec<u32>)],
+            jobs: &mut [ConcurrentJob],
+        ) -> Option<anyhow::Result<Vec<SlotPrefillOutcome>>> {
+            assert!(self.resident);
+            assert_eq!(self.global_wipes, 0);
+            assert_eq!(slots.len(), 1);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].job_id, 2);
+            let (slot, pages) = &slots[0];
+            self.events.push(("spare", jobs[0].input.prompt_tokens.len()));
+            if let Some(cancel) = &self.cancel_on_park {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(self.inner.prefill_slot(*slot, pages, 0, &mut jobs[0]).map(|out| vec![out]))
+        }
+
+        fn scrub_single_stream(&mut self) {
+            self.global_wipes += 1;
+        }
+
+        fn prefill_slot(
+            &mut self,
+            slot: usize,
+            pages: &[u32],
+            shared: usize,
+            job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            self.events.push(("short", job.input.prompt_tokens.len()));
+            assert_eq!(job.job_id, 2);
+            self.inner.prefill_slot(slot, pages, shared, job)
+        }
+
+        fn park_bg_prefill_to_slot(
+            &mut self,
+            _: usize,
+            pages: &[u32],
+            rows: usize,
+            shared: usize,
+        ) -> anyhow::Result<()> {
+            self.events.push(("park", rows));
+            assert_eq!(pages.len(), rows.div_ceil(16));
+            assert_eq!(shared, 0);
+            if let Some(cancel) = &self.cancel_on_park {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        fn resume_bg_prefill_from_slot(
+            &mut self,
+            _: usize,
+            _: &[u32],
+            rows: usize,
+        ) -> anyhow::Result<()> {
+            self.events.push(("resume", rows));
+            Ok(())
+        }
+
+        fn step_bg_prefill_chunk(
+            &mut self,
+            slot: usize,
+            pages: &[u32],
+            shared: usize,
+            job: &mut ConcurrentJob,
+            cursor: usize,
+            limit: usize,
+        ) -> anyhow::Result<BgPrefillStep> {
+            self.events.push(("chunk", cursor));
+            if self.resident {
+                assert_eq!(self.global_wipes, 0);
+            }
+            assert_eq!(job.job_id, 1);
+            assert!(cursor >= 1024);
+            let next_cursor = cursor + limit;
+            if next_cursor < job.input.prompt_tokens.len() {
+                return Ok(BgPrefillStep::InProgress { next_cursor });
+            }
+            self.inner.prefill_slot(slot, pages, shared, job)
+                .map(|out| BgPrefillStep::Finished(Box::new(out)))
+        }
+
+        fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            self.inner.decode_step(rows)
+        }
+
+        fn token_text(&mut self, slot: usize, token: i32) -> String {
+            self.inner.token_text(slot, token)
+        }
+
+        fn release_slot(&mut self, slot: usize) {
+            if self.inner.slot_job.contains_key(&slot) {
+                self.inner.release_slot(slot);
+            } else {
+                assert!(self.cancel_on_park.is_some());
+            }
+        }
+
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            self.inner.think_ids()
+        }
+
+        fn record_turn_trace(&mut self, trace: Arc<crate::telemetry::TurnTrace>, zdr: bool) {
+            self.inner.record_turn_trace(trace, zdr);
+        }
+    }
+
+    for (slots, pages, arrival_len, cancel, interrupt, resident) in [
+        (2, 196, 32, false, true, true),
+        (2, 196, 32, true, true, true),
+        (2, 196, 32, false, true, false),
+        (2, 196, 32, true, true, false),
+        (2, 195, 32, false, false, false),
+        (1, 512, 32, false, false, false),
+        (2, 512, 0, false, false, false),
+        (2, 512, 2048, false, false, false),
+    ] {
+        let log = Wave2cLogRef::default();
+        let make_job = |id, len| {
+            let mut job = wave2c_job(id, len, 8, None, None, &log);
+            if resident {
+                let mut contract = wave2a_contract(None, None, true, 0);
+                contract.priority = crate::tool_routing::RequestPriority::Interactive;
+                contract.tool = crate::tool_routing::ToolId::new("generic");
+                job.ext.contract = Some(contract);
+            }
+            job
+        };
+        let long = make_job(1, 3072);
+        let mut backend = Arrival {
+            inner: Wave2cBackend::new(),
+            events: Vec::new(),
+            cancel_on_park: cancel.then(|| long.stop_flag.clone()),
+            resident,
+            global_wipes: 0,
+        };
+        let mut scheduler = wave2c_scheduler(slots, pages);
+        let mut polls = 0;
+        run_concurrent_batch_with(&mut backend, Some(&mut scheduler), vec![long], || {
+            polls += 1;
+            (polls == 2 && arrival_len > 0).then(|| make_job(2, arrival_len))
+        });
+        assert_eq!(scheduler.free_kv_pages(), pages);
+        assert_eq!(scheduler.active_slots(), 0);
+        if interrupt {
+            let mut expected = vec![("solo", 1024), ("yield", 1024)];
+            if resident {
+                expected.push(("spare", 32));
+            } else {
+                expected.extend([("park", 1024), ("short", 32)]);
+                if !cancel {
+                    expected.push(("resume", 1024));
+                }
+            }
+            if !cancel {
+                expected.extend([("chunk", 1024), ("chunk", 2048)]);
+            }
+            assert_eq!(backend.events, expected);
+            assert_eq!(backend.global_wipes, usize::from(resident));
+            assert_eq!(scheduler.chunked_prefill_preemptions(), 1);
+            let first = wave2c_done(&log, 1);
+            assert_eq!(first.prompt_tokens, 3072);
+            assert_eq!(first.completion_tokens, if cancel { 0 } else { 8 });
+            assert_eq!(wave2c_done(&log, 2).completion_tokens, 8);
+            assert_eq!(log.lock().unwrap().tokens.first().unwrap().0, 2);
+            assert!(backend.inner.single.is_empty());
+        } else {
+            assert_eq!(backend.events, [("solo", 1024)]);
+            assert_eq!(backend.inner.single, if arrival_len == 0 { vec![1] } else { vec![1, 2] });
+        }
+    }
+}
+
+#[test]
+fn scheduler_declined_spare_slot_scrubs_private_pages_even_with_a_positive_ttl() {
+    for ttl in [0, 60] {
+        let mut job = wave2c_job(1, 32, 4, None, None, &Wave2cLogRef::default());
+        let mut contract = wave2a_contract(None, None, true, ttl);
+        contract.tool = crate::tool_routing::ToolId::new("generic");
+        job.ext.contract = Some(contract);
+        let mut backend = e3_backend();
+        backend.inner.slot_job.insert(0, (1, 32));
+        let mut sched = wave2c_scheduler(1, 16);
+        assert!(prefill_spare_slot(&mut backend, &mut sched, &mut job).is_none());
+        assert!(matches!(backend.scrubs.as_slice(), [(0, pages, true)] if pages.len() == 2));
+        assert_eq!(sched.free_kv_pages(), 16);
+    }
+}
+
+#[test]
+fn scheduler_partial_prefill_only_moves_ordinary_text_without_cache_writes() {
+    let log = Wave2cLogRef::default();
+    let mut job = wave2c_job(1, 3072, 80, None, None, &log);
+    assert!(job.can_yield_prefill());
+    job.ext.generic_prefix_cache_ttl_secs = Some(30);
+    job.ext.generic_prefix_cache_write = true;
+    assert!(!job.can_yield_prefill());
+    job.ext.generic_prefix_cache_write = false;
+    let mut contract = wave2a_contract(None, None, true, 0);
+    contract.priority = crate::tool_routing::RequestPriority::Interactive;
+    contract.tool = crate::tool_routing::ToolId::new("generic");
+    job.ext.contract = Some(contract);
+    assert!(job.can_yield_prefill());
+    assert!(job.private_short_text());
+    job.ext.contract.as_mut().unwrap().zdr = false;
+    assert!(job.can_yield_prefill());
+    assert!(!job.private_short_text());
+    job.ext.tools_json = Some("[]".to_owned());
+    assert!(!job.can_yield_prefill());
+    job.ext.tools_json = None;
+    job.ext.final_turn = true;
+    assert!(!job.can_yield_prefill());
+    job.ext.final_turn = false;
+    job.ext.cache_turn = Some(2);
+    assert!(!job.can_yield_prefill());
+}
+
+#[test]
+fn scheduler_partial_prefill_checks_the_queue_only_at_a_stable_chunk_boundary() {
+    let order = std::cell::RefCell::new(Vec::new());
+    let wait = || {
+        order.borrow_mut().push("wait");
+        Ok(())
+    };
+    let mut reserve = |n| {
+        assert_eq!(n, 0);
+        order.borrow_mut().push("reserve");
+        Some(3)
+    };
+    let mut gate = Some(SingleStreamGate { reserve: &mut reserve, allow_prefill: false });
+    assert_eq!(prefill_yield_slot(&mut gate, 10, 50, false, false, None, wait).unwrap(), None);
+    gate.as_mut().unwrap().allow_prefill = true;
+    for (cursor, split, mtp) in [(0, false, false), (10, true, false), (10, false, true), (50, false, false)] {
+        assert_eq!(prefill_yield_slot(&mut gate, cursor, 50, split, mtp, None, wait).unwrap(), None);
+    }
+    assert!(prefill_yield_slot(&mut gate, 10, 50, false, false, None, || anyhow::bail!("sync")).is_err());
+    assert_eq!(prefill_yield_slot(&mut gate, 10, 50, false, false, None, wait).unwrap(), Some(3));
+    assert_eq!(prefill_yield_slot(&mut None, 10, 50, false, false, None, wait).unwrap(), None);
+    assert_eq!(*order.borrow(), ["wait", "reserve"]);
+}
+
+#[test]
+fn scheduler_resident_attention_keeps_every_overwritten_key_value_and_scale() {
+    for rows in [1, 42, 511, MAX_BATCHED_SHORT_PROMPT_LEN] {
+        let mut saved = vec![0u8; rows * 1040 * 10];
+        let mut original = Vec::new();
+        let mut end = 0;
+        for (layer, ranges) in resident_prefill_kv_ranges(rows).unwrap().enumerate() {
+            assert_eq!(ranges.each_ref().map(|range| range.len()), [rows * 512, rows * 512, rows * 8, rows * 8]);
+            for (i, range) in ranges.into_iter().enumerate() {
+                assert_eq!(range.start, end);
+                end = range.end;
+                assert!(end <= CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES);
+                let marker = (1 + layer * 4 + i) as u8;
+                original.push(vec![marker; range.len()]);
+                saved[range].copy_from_slice(original.last().unwrap());
+            }
+        }
+        assert_eq!(end, saved.len());
+        assert_eq!(original.len(), 40);
+        for (index, range) in resident_prefill_kv_ranges(rows).unwrap().flatten().enumerate() {
+            let mut next = vec![0xAA; range.len()];
+            next.copy_from_slice(&saved[range.clone()]);
+            saved[range].fill(0);
+            assert_eq!(next, original[index]);
+        }
+        assert!(saved.iter().all(|&x| x == 0));
+    }
+    for rows in [0, MAX_BATCHED_SHORT_PROMPT_LEN + 1, usize::MAX] {
+        assert!(resident_prefill_kv_ranges(rows).is_none());
+    }
+}
+
+#[test]
+fn scheduler_private_short_ring_never_inherits_another_requests_unused_rows() {
+    let log = Wave2cLogRef::default();
+    let mut bytes = vec![0x91; CONCURRENT_SPEC_RING_BYTES];
+    let mut coverage = Dflash2Coverage { from: 0, end: 510 };
+    for (id, len, cancelled) in [(1, 377, true), (2, 35, false), (3, 1, false)] {
+        let mut job = wave2c_job(id, len, 12, None, None, &log);
+        job.ext.contract = Some(wave2a_contract(None, None, true, 0));
+        reset_short_prefill_ring(&job, &mut coverage, || {
+            bytes.fill(0);
+            Ok(())
+        }).unwrap();
+        assert_eq!(coverage, Dflash2Coverage::default());
+        assert!(bytes.iter().all(|&b| b == 0));
+        coverage.advance(0, len);
+        for range in dflash2_ring_copy_plan(coverage).copies {
+            bytes[range].fill(id as u8);
+        }
+        if cancelled {
+            job.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        assert!(bytes.iter().all(|&b| b == 0 || b == id as u8));
+    }
+    let mut job = wave2c_job(4, 50, 12, None, None, &log);
+    job.ext.contract = Some(wave2a_contract(None, None, true, 0));
+    assert!(reset_short_prefill_ring(&job, &mut coverage, || anyhow::bail!("wipe failed")).is_err());
+    assert_eq!(coverage, Dflash2Coverage::default());
+}
+
+#[test]
+fn scheduler_dual_stream_fallback_reuses_only_the_current_admissions_cursor() {
+    let prompt = 1075;
+    let slot = 4;
+    let plan = |remaining| plan_green_ctx_chunk(188, false, 13, prompt, remaining, 10240);
+    assert!(plan(prompt).use_dual_stream);
+    assert!(!plan(prompt - 846).use_dual_stream);
+    for restored in [846, 0] {
+        let mut resident = None;
+        let mut restores = 0;
+        for expected in [0, 0, restored] {
+            if needs_bg_prefill_init(resident, slot, prompt, expected).unwrap() {
+                resident = Some((slot, prompt, restored));
+                restores += 1;
+            }
+        }
+        assert_eq!(restores, 1);
+        assert!(needs_bg_prefill_init(resident, slot + 1, prompt, 0).is_err());
+        assert!(needs_bg_prefill_init(resident, slot, prompt + 1, 0).is_err());
+        assert!(needs_bg_prefill_init(resident, slot, prompt, restored + 1).is_err());
+        assert!(needs_bg_prefill_init(None, slot, prompt, 0).unwrap());
+    }
+    for src in [include_str!("../green_ctx_and_l2.rs"), include_str!("../prefill.rs")] {
+        assert!(src.contains("if needs_bg_prefill_init("));
+        assert!(!src.contains("if expected_cursor == 0 || self.bg_prefill"));
+    }
+    let scheduler = include_str!("../scheduler.rs");
+    let start = scheduler.split("fn start_chunked_bg_prefill<").nth(1).unwrap();
+    assert!(start.split("backend.try_launch_dual_stream_bg_prefill(").next().unwrap()
+        .contains("backend.begin_bg_prefill();"));
+}
+
+#[test]
+fn scheduler_cancel_before_chunk_launch_never_admits_or_touches_cache() {
+    let log = Wave2cLogRef::default();
+    let job = wave2c_job(2, 4096, 32, None, None, &log);
+    job.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut sched = wave2c_scheduler(2, 512);
+    let mut backend = ReviewSlotBackend::default();
+    let mut live = std::collections::BTreeMap::new();
+    let outcome = start_chunked_bg_prefill(&mut backend, &mut sched, &mut live, job, (1024, false));
+    assert!(matches!(outcome, Ok(None)));
+    assert!(backend.work.is_empty());
+    assert_eq!(sched.free_kv_pages(), 512);
+    assert_eq!(wave2c_done(&log, 2).completion_tokens, 0);
+}
+
+#[test]
+fn scheduler_cancel_in_flight_waits_only_when_last_decoder_finishes() {
+    #[derive(Default)]
+    struct DelayedPrefill {
+        inner: ReviewSlotBackend,
+        writing: Option<usize>,
+        cancel_at: Option<usize>,
+        polls: Vec<(bool, usize)>,
+        scrubs: Vec<usize>,
+        global_scrubs: usize,
+    }
+
+    impl ConcurrentSlotBackend for DelayedPrefill {
+        fn max_seq_len(&self) -> usize {
+            self.inner.max_seq_len()
+        }
+        fn serve_single(&mut self, _: ConcurrentJob) {
+            panic!("two jobs must take the concurrent path");
+        }
+        fn prefill_slot(
+            &mut self, slot: usize, pages: &[u32], shared: usize, job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            assert!(!job.is_cancelled(), "cancelled disk lookup reached a synchronous launch");
+            self.inner.prefill_slot(slot, pages, shared, job)
+        }
+        fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
+            job.job_id == 2
+        }
+        fn try_launch_dual_stream_bg_prefill(
+            &mut self, slot: usize, _: &[u32], _: usize, job: &mut ConcurrentJob,
+            cursor: usize, _: usize,
+        ) -> Option<anyhow::Result<usize>> {
+            if self.cancel_at == Some(cursor) {
+                job.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            assert_eq!(cursor, 0);
+            assert!(self.writing.replace(slot).is_none());
+            if self.cancel_at.is_none() {
+                job.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(Ok(cursor))
+        }
+        fn dual_stream_prefill_in_flight(&self) -> bool {
+            self.writing.is_some()
+        }
+        fn poll_dual_stream_bg_prefill(&mut self, force_wait: bool, pending: Option<&PendingBgPrefill>) -> anyhow::Result<Option<usize>> {
+            assert_eq!(pending.map(|bg| bg.slot), self.writing);
+            self.polls.push((force_wait, self.inner.ticks.get()));
+            if !force_wait && self.polls.len() < 3 {
+                return Ok(None);
+            }
+            self.writing.take().expect("one outstanding write");
+            Ok(Some(1024))
+        }
+        fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            self.inner.decode_step(rows)
+        }
+        fn token_text(&mut self, slot: usize, token: i32) -> String {
+            self.inner.token_text(slot, token)
+        }
+        fn scrub_single_stream(&mut self) {
+            assert!(self.writing.is_none());
+            self.global_scrubs += 1;
+        }
+        fn scrub_released_slot(&mut self, slot: usize, pages: &[u32], zdr: bool) {
+            if zdr {
+                assert!(self.writing.is_none());
+                self.scrubs.push(pages.len());
+            }
+            assert_ne!(self.writing, Some(slot));
+        }
+        fn release_slot(&mut self, slot: usize) {
+            assert_ne!(self.writing, Some(slot));
+        }
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            self.inner.think_ids()
+        }
+        fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+    }
+
+    use crate::tool_routing::RequestPriority::Background;
+    for (budget, cancel_at) in [(12, None), (3, None), (12, Some(0)), (12, Some(1024))] {
+        let log = Wave2cLogRef::default();
+        let mut backend = DelayedPrefill { cancel_at, ..Default::default() };
+        let mut sched = wave2c_scheduler(2, 512);
+        let jobs = vec![
+            wave2c_job(1, 32, budget, None, None, &log),
+            wave2c_job(2, 4096, 32, Some(Background), None, &log),
+        ];
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+        assert_eq!(wave2c_done(&log, 1).completion_tokens, budget);
+        assert_eq!(wave2c_done(&log, 2).completion_tokens, 0);
+        assert_eq!(backend.global_scrubs, 1);
+        assert_eq!(backend.scrubs, [256]);
+        assert_eq!(sched.free_kv_pages(), 512);
+        if cancel_at == Some(0) {
+            assert!(backend.polls.is_empty());
+            continue;
+        }
+        assert!(!backend.polls.is_empty());
+        for &(force_wait, steps) in &backend.polls {
+            assert_eq!(force_wait, steps + 1 == budget, "{:?}", backend.polls);
+        }
+        if budget == 12 {
+            assert_eq!(backend.polls.len(), 3);
+            assert_eq!(backend.polls[2].1 - backend.polls[0].1, 2);
+        }
+    }
+}
+
+#[test]
+fn scheduler_short_prefill_clears_only_adjacent_new_slots() {
+    let layouts = [
+        (Vec::new(), 0),
+        (vec![0], 1),
+        ((0..MAX_BATCHED_SHORT_PREFILL).collect(), 1),
+        (vec![1, 2, 4, 5, 8], 3),
+        (vec![5, 6, 0, 2, 3], 3),
+        (vec![6, 5, 4, 3, 2, 1], 6),
+    ];
+    let bytes = CONCURRENT_GDN_LAYERS * (CONCURRENT_SSM_LAYER_BYTES + CONCURRENT_CONV_LAYER_BYTES)
+        + CONCURRENT_PLE_CONV_BYTES;
+    for (order, expected_calls) in layouts {
+        let slots: Vec<_> = order.iter().map(|&slot| (slot, vec![17])).collect();
+        let runs: Vec<_> = short_prefill_slot_runs(&slots).collect();
+        assert_eq!(runs.len(), expected_calls);
+        let mut written = Vec::new();
+        for (slot, len) in runs {
+            assert_eq!(len % bytes, 0);
+            written.extend(slot..slot + len / bytes);
+        }
+        assert_eq!(written, order);
+    }
+}
+
+#[test]
+fn scheduler_both_short_paths_prepare_state_in_contiguous_runs() {
+    let source = include_str!("../prefill.rs");
+    for (method, next) in [
+        ("fn prefill_slots_batched_cuda(", "fn step_mixed_short_prefill_decode_cuda("),
+        ("fn step_mixed_short_prefill_decode_cuda(", "fn step_mixed_prefill_decode_cuda("),
+    ] {
+        let body = source.split_once(method).unwrap().1.split_once(next).unwrap().0;
+        assert!(body.contains("self.prepare_short_prefill_slots(pool, slots)"), "{method}");
+        assert!(!body.contains("memset_zero_async(ssm_ptr"), "{method}");
+    }
+}
+
+#[test]
+fn scheduler_cancelled_waiter_never_moves_a_solo_stream() {
+    for replacement in [false, true] {
+        let log = Wave2cLogRef::default();
+        let mut backend = e3_backend();
+        let mut sched = wave2c_scheduler(4, 4096);
+        let first = wave2c_job(1, 20, 12, None, None, &log);
+        let cancelled = wave2c_job(2, 30, 12, None, None, &log);
+        cancelled.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut cancelled = Some(cancelled);
+        let mut later = replacement.then(|| wave2c_job(3, 40, 8, None, None, &log));
+        let mut polls = 0;
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), vec![first], || {
+            polls += 1;
+            match polls {
+                2 => cancelled.take(),
+                3 => later.take(),
+                _ => None,
+            }
+        });
+        assert_eq!(wave2c_done(&log, 2).completion_tokens, 0);
+        assert_eq!(wave2c_done(&log, 1).completion_tokens, 12);
+        assert_eq!(wave2c_tokens(&log, 1), (1000..1012).collect::<Vec<_>>());
+        if replacement {
+            assert_eq!(backend.yields, [(1, 2)]);
+            assert_eq!(wave2c_done(&log, 3).completion_tokens, 8);
+        } else {
+            assert!(backend.yields.is_empty());
+            assert!(backend.inner.ticks.is_empty());
+        }
+        assert_eq!(sched.free_kv_pages(), 4096);
+    }
+}
+
+#[test]
+fn scheduler_piecewise_prefill_stops_before_replay_and_capture() {
+    let source = include_str!("../moe_and_layers.rs");
+    let forward = source.split_once("fn dispatch_40_layers(").unwrap().1;
+    for (start, end) in [
+        ("let mut piece_idx = 0usize;", "g.launch_on(&self.backend)?"),
+        ("let mut prev_full: Option<usize>", "self.backend.begin_graph_capture()"),
+    ] {
+        let branch = forward.split_once(start).unwrap().1.split_once(end).unwrap().0;
+        let layers = branch.split_once("for l in 1..self.layers.len()").unwrap().1;
+        assert!(layers.contains("prefill_cancelled(self.single_stop.as_ref())"), "{start}");
+    }
+    assert!((4097..=10_240).all(|b| piecewise_prefill_graph_bucket(b).is_none()));
+}
+
+#[test]
+fn scheduler_busy_prefill_event_advances_the_in_flight_count() {
+    let source = include_str!("../moe_and_layers.rs");
+    let forward = source.split_once("fn dispatch_40_layers(").unwrap().1;
+    let busy = forward.split_once("let ready = progress.is_ready()?").unwrap().1;
+    let before_action = busy.split_once("match prefill_progress_action(").unwrap().0;
+    assert!(before_action.contains("prefill_progress_intervals("));
+}
+
+#[test]
+fn scheduler_busy_prefill_never_queues_a_third_unfinished_interval() {
+    use PrefillProgressAction::*;
+    for (ready, expected) in [
+        ([false, false], [Record, SyncAndRecord, SyncAndRecord]),
+        ([true, false], [Record, Record, SyncAndRecord]),
+        ([false, true], [Record, SyncAndRecord, Record]),
+        ([true, true], [Record, Record, Record]),
+    ] {
+        let mut outstanding = 0;
+        for (i, expected) in expected.into_iter().enumerate() {
+            let complete = i == 0 || ready[i - 1];
+            if outstanding > 0 {
+                outstanding = prefill_progress_intervals(outstanding, complete);
+            }
+            let layer = (i + 1) * PREFILL_PROGRESS_CHECK_INTERVAL;
+            let action = prefill_progress_action(layer, outstanding, complete, false);
+            assert_eq!(action, expected);
+            assert_eq!(prefill_progress_action(layer, outstanding, complete, true), Cancel);
+            match action {
+                SyncAndRecord => outstanding = 1,
+                Record => outstanding += 1,
+                _ => panic!("missing progress checkpoint"),
+            }
+            assert_eq!(outstanding, 1);
+        }
+    }
+}
+
+#[test]
+fn scheduler_disconnected_single_prefill_skips_reservation_during_or_before_wait() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for disconnected in [true, false] {
+        let stop = Arc::new(AtomicBool::new(disconnected));
+        let mut reserve = |_| panic!("a cancelled long prompt must not move into a slot");
+        let mut gate = Some(SingleStreamGate { reserve: &mut reserve, allow_prefill: true });
+        let result = prefill_yield_slot(&mut gate, 1024, 4096, false, false, Some(&stop), || {
+            assert!(!disconnected);
+            stop.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), None);
+        assert!(stop.load(Ordering::Relaxed));
+    }
 }

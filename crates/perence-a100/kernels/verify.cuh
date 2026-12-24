@@ -62,8 +62,14 @@ __device__ __forceinline__ int offset(int base,int layer,int width) {
     return (pos>Layers?pos-(Layers+1):pos)*width;
 }
 
+#if __CUDA_ARCH__ >= 900
+constexpr int single_blocks=2;
+#else
+constexpr int single_blocks=3;
+#endif
+
 template<int Layers>
-__global__ __launch_bounds__(320,3) void single(const Row *__restrict__ rows,int len,
+__global__ __launch_bounds__(320,single_blocks) void single(const Row *__restrict__ rows,int len,
             const float *__restrict__ x,const BF *__restrict__ filter,const float *__restrict__ history,
             float *__restrict__ saved,const float *__restrict__ ab,const BF *__restrict__ decay,
             const BF *__restrict__ bias,float *__restrict__ state,float *__restrict__ output,
@@ -201,7 +207,7 @@ __device__ __forceinline__ void advance(float4 (&h)[V],int lane,int head,int v,c
     }
 }
 
-template<int Layers,int V,int Unroll,int Warps=4,bool Rolling=false>
+template<int Layers,int V,int Unroll,int Warps=4,bool Rolling=false,int Pending=1>
 __global__ __launch_bounds__(Warps*32,1) void predict(const Row *__restrict__ rows,int len,const float *__restrict__ qv,
                         float *__restrict__ state,float *__restrict__ output,Transition *__restrict__ trace,
                         const Schedule *__restrict__ plan=nullptr,int layer=0) {
@@ -216,7 +222,7 @@ __global__ __launch_bounds__(Warps*32,1) void predict(const Row *__restrict__ ro
         auto *old=trace+offset<Layers>(plan->base,layer+1,plan->width)+span.x;
         trace+=offset<Layers>(plan->base,layer,plan->width);
         if(span.y) {
-            advance<V,1>(h,lane,head,v,old,span.y);
+            advance<V,Pending>(h,lane,head,v,old,span.y);
             #pragma unroll
             for(int j=0;j<V;j++) __stcs(reinterpret_cast<float4*>(p+j*128),h[j]);
         }
@@ -334,9 +340,13 @@ public:
         }
         prepare<Layers><<<dim3(33,len,batch),64,0,s>>>(rows,len,x,filter,history,qv,saved,ab,decay,bias,
                                                         data,device,layer);
-        if(batch<12)
+        if(batch<12) {
+#ifdef PERENCE_HOPPER
+            predict<Layers,8,2,2,true,2><<<dim3(8,32,batch),64,0,s>>>(rows,len,qv,state,out,data,device,layer);
+#else
             predict<Layers,4,4,2,true><<<dim3(16,32,batch),64,0,s>>>(rows,len,qv,state,out,data,device,layer);
-        else
+#endif
+        } else
             predict<Layers,8,1,4,true><<<dim3(4,32,batch),128,0,s>>>(rows,len,qv,state,out,data,device,layer);
     }
 
